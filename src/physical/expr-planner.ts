@@ -10,7 +10,7 @@ import { fieldOf } from '../logical/types.ts';
 import { execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
 import {
   Binary, Case, Column, HigherOrderCall, InList, IsNull, Lambda, LambdaVariable, Like, Literal, Negative, Not, type PhysicalExpr, PhysicalSortKey, ScalarCall, SimilarPattern, SubqueryResults, SubqueryValue,
-  castExpr, similarPattern,
+  castExpr, similarPattern, walk,
 } from './expr.ts';
 import type { SortKey } from '../logical/expr.ts';
 
@@ -100,7 +100,9 @@ function plan(e: Expr, s: DFSchema, arrow: Schema, ctx: ExprContext, lambdas: Sc
         if (fields === undefined) throw planErr(`${e.func.name} lambda_parameters returned only ${params.length} values for ${e.args.filter((x) => x.kind === 'lambda').length} lambdas`);
         const mine = a.params.map((name, i) => fields[i]!.withName(name)), at = arrow.fields.length;
         const inner = new Schema([...arrow.fields, ...mine], arrow.metadata);
-        return new Lambda(mine, plan(a.body, s, inner, ctx, new Map([...lambdas, ...a.params.map((p, i) => [p, at + i] as const)])));
+        const body = plan(a.body, s, inner, ctx, new Map([...lambdas, ...a.params.map((p, i) => [p, at + i] as const)]));
+        walk(body, (x) => { if (x.kind === 'call' && x.func.invokeAsync !== undefined) throw planErr("Async functions in lambdas aren't supported, see https://github.com/apache/datafusion/issues/22091"); });
+        return new Lambda(mine, body);
       });
       return HigherOrderCall.of(e.func, args, arrow, ctx.session);
     }

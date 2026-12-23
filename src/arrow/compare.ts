@@ -35,21 +35,21 @@ export function cmpNum(a: number, b: number): number { return a < b ? -1 : a > b
 export function cmpInterval(a: IntervalValue, b: IntervalValue): number { return a.months - b.months || a.days - b.days || (a.nanos < b.nanos ? -1 : a.nanos > b.nanos ? 1 : 0); }
 
 /** Total order over two non-null values of one type. `nulls` says where nulls inside nested values go: 1 is last, as in sorting, and -1 first, as for the operators. */
-export function cmpRaw(t: DataType, a: Raw, b: Raw, nulls: 1 | -1 = 1): number {
+export function cmpRaw(t: DataType, a: Raw, b: Raw, nulls: 1 | -1 = 1, total = false): number {
   if (a === null || b === null) return a === b ? 0 : a === null ? nulls : -nulls;
   if (typeof a === 'string') return cmpStr(a, b as string);
-  if (typeof a === 'number' && typeof b === 'number') return cmpNum(a, b);
+  if (typeof a === 'number' && typeof b === 'number') return total ? cmpTotal(a, b) : cmpNum(a, b);
   if (typeof a === 'bigint' || typeof b === 'bigint' || typeof a === 'boolean') return (a as bigint) < (b as bigint) ? -1 : (a as bigint) > (b as bigint) ? 1 : 0;
   if (a instanceof Uint8Array) return cmpBytes(a, b as Uint8Array);
   if (a instanceof IntervalValue) return cmpInterval(a, b as IntervalValue);
   if (a instanceof Vector) {
     const v = b as Vector, n = Math.min(a.length, v.length);
-    for (let i = 0; i < n; i++) { const c = cmpRaw(a.type, a.get(i), v.get(i), nulls); if (c !== 0) return c; }
+    for (let i = 0; i < n; i++) { const c = cmpRaw(a.type, a.get(i), v.get(i), nulls, total); if (c !== 0) return c; }
     return a.length - v.length;
   }
-  if (a instanceof UnionValue) { const o = b as UnionValue; return a.typeId - o.typeId || cmpRaw((t as UnionType).fields.find((f) => f[0] === a.typeId)?.[1].type ?? D.Null, a.value, o.value, nulls); }
+  if (a instanceof UnionValue) { const o = b as UnionValue; return a.typeId - o.typeId || cmpRaw((t as UnionType).fields.find((f) => f[0] === a.typeId)?.[1].type ?? D.Null, a.value, o.value, nulls, total); }
   const x = a as readonly Raw[], y = b as readonly Raw[];
-  for (let i = 0; i < x.length; i++) { const c = cmpRaw(D.Null, x[i]!, y[i]!, nulls); if (c !== 0) return c; }
+  for (let i = 0; i < x.length; i++) { const c = cmpRaw(D.Null, x[i]!, y[i]!, nulls, total); if (c !== 0) return c; }
   return 0;
 }
 export const eqRaw = (a: Raw, b: Raw): boolean => (a === b ? true : a === null || b === null ? false : cmpRaw(D.Null, a, b) === 0);

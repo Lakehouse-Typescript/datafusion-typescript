@@ -159,7 +159,7 @@ export abstract class ExprPlanner {
         return new CastExpr(literal(text), this.typeField(e.type), false);
       }
       case 'interval': return this.interval(false, e);
-      case 'extract': return this.call('date_part', literal(e.field), go(e.expr));
+      case 'extract': return new ScalarFnExpr(this.src.syntax.extract ?? this.fn('date_part'), [literal(e.field), go(e.expr)]);
       case 'atTimeZone': {
         const z = isString(e.zone);
         if (z === null) throw notImpl('Unsupported ast node in sqltorel: AT TIME ZONE needs a string literal');
@@ -170,7 +170,7 @@ export abstract class ExprPlanner {
         if (e.from === null && e.for === null) throw planErr('Substring without for/from is not valid');
         const args = [go(e.expr), e.from === null ? new LiteralExpr(Scalar.int64(1)) : go(e.from)];
         if (e.for !== null) args.push(go(e.for));
-        return this.call('substr', ...args);
+        return new ScalarFnExpr(this.src.syntax.substring ?? this.fn('substr'), args);
       }
       case 'trim': {
         const arg = go(e.expr);

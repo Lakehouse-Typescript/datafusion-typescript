@@ -1,8 +1,8 @@
 /* Finding all pairs of rows that a condition holds for by trying each row of one input with all rows of the other. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { Schema } from '../arrow/datatype.ts';
-import { Scalar } from '../arrow/vector.ts';
-import { Column, type PhysicalExpr, SubqueryResults, SubqueryValue, mapUp } from '../physical/expr.ts';
+import { Scalar, Vector } from '../arrow/vector.ts';
+import { Column, type PhysicalExpr, SubqueryResults, SubqueryValue, mapUp, some } from '../physical/expr.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { type JoinFilter, type Side, passing } from './join-utils.ts';
 
@@ -13,7 +13,11 @@ class RowTest {
   private readonly fixed: readonly { readonly at: number; readonly from: number }[];
   private readonly schema: Schema;
   private readonly columns: readonly number[];
+  /** Lambdas find their parameters behind the columns: then the one row is repeated instead of filled in. */
+  private readonly repeats: boolean;
   constructor(f: JoinFilter, one: Side) {
+    this.repeats = some(f.expr, (x) => x.kind === 'lambda');
+    if (this.repeats) { this.expr = f.expr; this.schema = f.schema; this.fixed = f.columns.flatMap((c, i) => (c.side === one ? [{ at: i, from: c.index }] : [])); this.columns = f.columns.map((c) => (c.side === one ? -1 : c.index)); return; }
     const { fields } = f.schema, position = new Map<number, number>(), fixed: { at: number; from: number }[] = [], columns: number[] = [];
     f.columns.forEach((c, i) => { if (c.side === one) fixed.push({ at: i, from: c.index }); else { position.set(i, columns.length); columns.push(c.index); } });
     this.expr = mapUp(f.expr, (x) => { if (x.kind !== 'column') return x; const at = position.get(x.index); return at === undefined ? new SubqueryValue(x.index, fields[x.index]!, this.values) : new Column(x.name, at); });
@@ -21,10 +25,15 @@ class RowTest {
     this.schema = new Schema(f.columns.flatMap((c, i) => (c.side === one ? [] : [fields[i]!])), f.schema.metadata);
   }
   /** The columns of the many rows that the condition reads. */
-  view(b: RecordBatch): RecordBatch { return new RecordBatch(this.schema, this.columns.map((i) => b.columns[i]!), b.numRows); }
+  view(b: RecordBatch): RecordBatch { return new RecordBatch(this.schema, this.columns.map((i, at) => (i < 0 ? Vector.empty(this.schema.fields[at]!.type) : b.columns[i]!)), b.numRows); }
   use(b: RecordBatch, row: number): void { for (const { at, from } of this.fixed) this.values.set(at, Scalar.fromVector(b.columns[from]!, row)); }
   /** Positions of the rows that pass; null for all. */
-  test(view: RecordBatch): Int32Array | null { return passing(this.expr.evaluate(view)); }
+  test(view: RecordBatch): Int32Array | null {
+    if (!this.repeats) return passing(this.expr.evaluate(view));
+    const columns = view.columns.slice();
+    for (const { at } of this.fixed) columns[at] = this.values.get(at)!.toVector(view.numRows);
+    return passing(this.expr.evaluate(new RecordBatch(this.schema, columns, view.numRows)));
+  }
 }
 /** Receives pairs of rows in order: by left row, then by right row. The arrays are used again afterwards. */
 export type PairSink = (li: Int32Array, ri: Int32Array) => void;

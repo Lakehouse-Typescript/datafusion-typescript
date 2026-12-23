@@ -1,7 +1,7 @@
 /* Helpers for operators that produce, collect or merge batches. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
-import { sizeAs } from '../arrow/size.ts';
+import { sizeAs, sizeFor } from '../arrow/size.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
 
 /**
@@ -35,7 +35,9 @@ export class Coalescer {
   private add(b: RecordBatch): void { this.waiting.push(b); this.rows += b.numRows; }
   private flush(): void {
     if (this.rows === 0) return;
-    this.ready.push(concatBatches(this.schema, this.waiting));
+    const b = concatBatches(this.schema, this.waiting);
+    if (this.waiting.length > 1) for (const c of b.columns) sizeFor(c, this.size);
+    this.ready.push(b);
     this.waiting = [];
     this.rows = 0;
   }

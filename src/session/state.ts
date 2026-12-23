@@ -6,7 +6,8 @@ import type { TableProvider } from '../catalog/provider.ts';
 import { type FileStore, LOCAL } from '../datasource/store.ts';
 import { datetimeFunctions, datetimeFunctionsFor } from '../functions/datetime.ts';
 import { FunctionRegistry } from '../functions/registry.ts';
-import type { FunctionSession, ScalarFunction } from '../functions/types.ts';
+import { sparkFunctions, sparkFunctionsFor, sparkPlanner } from '../functions/spark/index.ts';
+import type { FunctionSession, ScalarFunction, SyntaxFunctions } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
@@ -39,8 +40,10 @@ export class SessionState {
   /** Asked for the statistics of an operator before the operator itself; the first answer counts. */
   readonly statistics: StatisticsProvider[] = [];
   readonly variables: { user: VariableProvider | null; system: VariableProvider | null } = { user: null, system: null };
-  /** The functions whose result type contains the session time zone, and the zone they were made for. */
-  private zoned: { readonly zone: string | null; readonly functions: readonly ScalarFunction[] } = { zone: null, functions: datetimeFunctions };
+  /** What EXTRACT and SUBSTRING call, when it is not a built-in function. */
+  syntax: SyntaxFunctions = {};
+  /** The functions whose result type contains the session time zone, the zone they were made for, and what makes them for another. */
+  private zoned: { readonly zone: string | null; readonly functions: readonly ScalarFunction[]; readonly make: (zone: string | null) => readonly ScalarFunction[] } = { zone: null, functions: datetimeFunctions, make: datetimeFunctionsFor };
   constructor(config: Config = new Config(), functions: FunctionRegistry = new FunctionRegistry()) {
     this.config = config;
     this.functions = functions;
@@ -82,11 +85,23 @@ export class SessionState {
   }
   /** Makes the date and time functions follow the session time zone, except those a user replaced. */
   private followTimeZone(): void {
-    const zone = this.config.get('execution.time_zone'), old = this.zoned, { scalar } = this.functions;
+    const zone = this.config.get('execution.time_zone'), old = this.zoned;
     if (zone === old.zone) return;
-    const functions = datetimeFunctionsFor(zone);
-    functions.forEach((f, i) => { if (scalar.get(f.name) === old.functions[i]) scalar.add(f); });
-    this.zoned = { zone, functions };
+    const functions = old.make(zone);
+    functions.forEach((f, i) => this.functions.scalar.replace(old.functions[i]!, f));
+    this.zoned = { ...old, zone, functions };
+  }
+  /** Adds the functions that behave as in Apache Spark. They replace functions of the same name, also where EXTRACT and SUBSTRING call them. */
+  useSparkFunctions(): void {
+    this.followTimeZone();
+    const { zone, functions, make } = this.zoned, own = sparkFunctionsFor(zone), to = this.functions;
+    for (const f of [...sparkFunctions.scalar, ...own]) to.scalar.add(f);
+    for (const f of sparkFunctions.aggregate) to.aggregate.add(f);
+    for (const f of sparkFunctions.higherOrder) to.higherOrder.add(f);
+    for (const f of sparkFunctions.window) to.window.add(f);
+    for (const f of sparkFunctions.table) to.table.add(f);
+    this.syntax = sparkPlanner;
+    this.zoned = { zone, functions: [...functions, ...own], make: (z) => [...make(z), ...sparkFunctionsFor(z)] };
   }
   /** Plans a statement without optimizing it. */
   async plan(s: Statement): Promise<LogicalPlan> {
@@ -122,6 +137,7 @@ class SessionSource implements PlanSource {
   higherOrder(name: string): ReturnType<PlanSource['higherOrder']> { return this.state.functions.higherOrder.get(name); }
   aggregate(name: string): ReturnType<PlanSource['aggregate']> { return this.state.functions.aggregate.get(name); }
   window(name: string): ReturnType<PlanSource['window']> { return this.state.functions.window.get(name); }
+  get syntax(): SyntaxFunctions { return this.state.syntax; }
   functionNames(kind: 'scalar' | 'higherOrder' | 'aggregate' | 'window'): readonly string[] { return this.state.functions[kind].names(); }
   variable(names: readonly string[]): Field | null { return (names[0]?.startsWith('@@') ? this.state.variables.system : this.state.variables.user)?.type(names) ?? null; }
   setting(key: string): string | null { return this.state.config.get(key); }

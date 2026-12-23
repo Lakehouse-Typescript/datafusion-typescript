@@ -33,12 +33,37 @@ export function arrowSize(v: Vector): number {
 }
 /** A slice shares the memory of the whole. */
 export function sizeAs(slice: Vector, whole: Vector): void { known.set(slice, arrowSize(whole)); }
-/** A column that was made with room for `rows` values. */
-export function sizeFor(v: Vector, rows: number): void { known.set(v, 96 + rows * (widthOf(v.type) ?? 8)); }
-function measure(v: Vector): number {
+/** A column that was made with room for `rows` values. Types whose memory grows with their contents stay as they are. */
+export function sizeFor(v: Vector, rows: number): void {
+  const width = widthOf(v.type) ?? (v.type.kind === 'Utf8View' || v.type.kind === 'BinaryView' ? 16 : null);
+  if (width === null || v.length > rows) return;
+  const long = width === 16 && widthOf(v.type) === null ? textBytes(v, 12) : 0;
+  known.set(v, overhead(v) + rows * width + (long === 0 ? 0 : doubled(long, 16384)) + (v.nullCount > 0 ? block(rows / 8) : 0));
+}
+/** The part of a column's memory that is not data. */
+function overhead(v: Vector): number {
+  const inner = v.children.reduce((s, c) => s + overhead(c), 0);
+  switch (v.type.kind) {
+    case 'Null': return 32;
+    case 'Boolean': return 88;
+    case 'Utf8': case 'Binary': case 'LargeUtf8': case 'LargeBinary': return 120;
+    case 'Utf8View': case 'BinaryView': case 'List': case 'Map': case 'Struct': case 'LargeList': return 112 + inner;
+    case 'Dictionary': return 160 + (v.dict === null ? 0 : overhead(v.dict));
+    default: return 96 + inner;
+  }
+}
+/** Bytes of data in a batch. Columns that are there twice count once. */
+export function batchBytes(columns: readonly Vector[]): number {
+  let sum = 0;
+  for (const v of new Set(columns)) sum += Math.max(0, arrowSize(v) - overhead(v));
+  return sum;
+}
+/** A column that was collected value by value, so that its memory doubled whenever it was full. */
+export function sizeGrown(v: Vector): void { known.set(v, measure(v, true)); }
+function measure(v: Vector, grown = false): number {
   const { type: t, length: n } = v, nulls = v.nullCount > 0 ? block(n / 8) : 0, width = widthOf(t);
-  if (width !== null) return 96 + room(n) * width + nulls;
-  const inner = (): number => v.children.reduce((s, c) => s + arrowSize(c), 0);
+  if (width !== null) return 96 + (grown ? room(n) * width : block(n * width)) + nulls;
+  const inner = (): number => v.children.reduce((s, c) => s + measure(c, true), 0);
   switch (t.kind) {
     case 'Null': return 32;
     case 'Boolean': return 88 + block(n / 8) + nulls;

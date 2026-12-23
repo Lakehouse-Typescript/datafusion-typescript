@@ -1,6 +1,6 @@
 import type { Field } from '../arrow/datatype.ts';
 import type { TableProvider } from '../catalog/provider.ts';
-import type { AggregateFunction, HigherOrderFunction, ScalarFunction, WindowFunction } from '../functions/types.ts';
+import type { AggregateFunction, HigherOrderFunction, ScalarFunction, SyntaxFunctions, WindowFunction } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, type TableRef } from '../logical/schema.ts';
@@ -15,6 +15,8 @@ export interface PlanSource {
   higherOrder(name: string): HigherOrderFunction | undefined;
   aggregate(name: string): AggregateFunction | undefined;
   window(name: string): WindowFunction | undefined;
+  /** What EXTRACT and SUBSTRING call, when it is not a built-in function. */
+  readonly syntax: SyntaxFunctions;
   /** Names for "did you mean" hints. */
   functionNames(kind: 'scalar' | 'higherOrder' | 'aggregate' | 'window'): readonly string[];
   /** Type of `@name`, or null when the variable is unknown. */

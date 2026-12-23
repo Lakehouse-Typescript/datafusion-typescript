@@ -70,13 +70,16 @@ class Variance implements Accumulator {
 }
 
 const NAMES = ['n', 'mx', 'my', 'sxx', 'syy', 'sxy'] as const;
+/** What a covariance needs of them. */
+const COVARIANCE = ['n', 'mx', 'my', 'sxy'] as const;
 /** Means and co-moments of pairs. */
 class Pairs implements Accumulator {
   private readonly result: PairResult;
   /** Position of x among the arguments: regr_* functions are called as f(y, x). */
   private readonly x: 0 | 1;
   n = NONE; mx = NONE; my = NONE; sxx = NONE; syy = NONE; sxy = NONE;
-  constructor(result: PairResult, x: 0 | 1) { this.result = result; this.x = x; }
+  private readonly kept: readonly (typeof NAMES)[number][];
+  constructor(result: PairResult, x: 0 | 1, kept: readonly (typeof NAMES)[number][]) { this.result = result; this.x = x; this.kept = kept; }
   private resize(n: number): void { if (n > this.n.length) for (const k of NAMES) this[k] = fit(this[k], n); }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.resize(numGroups);
@@ -107,10 +110,10 @@ class Pairs implements Accumulator {
     const { n, mx, my, sxx, syy, sxy, result: f } = this;
     return results(numGroups, (i) => f(n[i]!, mx[i]!, my[i]!, sxx[i]!, syy[i]!, sxy[i]!));
   }
-  state(numGroups: number): Vector[] { this.resize(numGroups); return [counts(this.n, numGroups), ...NAMES.slice(1).map((k) => doubles(this[k], numGroups))]; }
+  state(numGroups: number): Vector[] { this.resize(numGroups); return [counts(this.n, numGroups), ...this.kept.slice(1).map((k) => doubles(this[k], numGroups))]; }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.resize(numGroups);
-    const [bn, bmx, bmy, bxx, byy, bxy] = state.map(column), { n, mx, my, sxx, syy, sxy } = this;
+    const none = new Float64Array(state[0]!.length), [bn, bmx, bmy, bxx, byy, bxy] = NAMES.map((k) => { const at = this.kept.indexOf(k); return at < 0 ? none : column(state[at]!); }), { n, mx, my, sxx, syy, sxy } = this;
     for (let i = 0; i < bn!.length; i++) {
       const g = groups[i]!, a = n[g]!, b = bn![i]!, k = a + b, dx = bmx![i]! - mx[g]!, dy = bmy![i]! - my[g]!;
       if (b === 0) continue;
@@ -132,14 +135,14 @@ const one = (name: string, aliases: string[], less: 0 | 1, root: boolean, sectio
   stateTypes: () => [D.UInt64, D.Float64, D.Float64],
   doc: doc(section, text, `${name}(expression)`),
 });
-const pair = (name: string, aliases: string[], x: 0 | 1, result: PairResult, text: string): AggregateFunction => ({
+const pair = (name: string, aliases: string[], x: 0 | 1, result: PairResult, text: string, kept: readonly (typeof NAMES)[number][] = NAMES): AggregateFunction => ({
   name, aliases,
   signature: signature(sig.exact(D.Float64, D.Float64), 'immutable', name === 'corr' ? ['y', 'x'] : undefined),
   returnType: () => (result === null ? D.UInt64 : D.Float64),
   ...(result === null ? { returnField: () => new Field(name, D.UInt64, false), emptyValue: () => Scalar.uint64(0) } : {}),
-  create(a) { noDistinct(a, name); return new Pairs(result, x); },
+  create(a) { noDistinct(a, name); return new Pairs(result, x, kept); },
   rejectsDistinct: true,
-  stateTypes: () => [D.UInt64, D.Float64, D.Float64, D.Float64, D.Float64, D.Float64],
+  stateTypes: () => kept.map((k) => (k === 'n' ? D.UInt64 : D.Float64)),
   doc: doc('Statistical', text, x === 1 ? `${name}(expression_y, expression_x)` : `${name}(expression1, expression2)`),
 });
 
@@ -149,8 +152,8 @@ export const statistics: readonly AggregateFunction[] = [
   one('var_pop', ['var_population'], 0, false, 'General', 'Returns the statistical population variance of a set of numbers.'),
   one('stddev', ['stddev_samp'], 1, true, 'Statistical', 'Returns the standard deviation of a set of numbers.'),
   one('stddev_pop', [], 0, true, 'Statistical', 'Returns the population standard deviation of a set of numbers.'),
-  pair('covar_samp', ['covar'], 0, (n, _mx, _my, _sxx, _syy, sxy) => (n <= 1 ? undefined : sxy / (n - 1)), 'Returns the sample covariance of a set of number pairs.'),
-  pair('covar_pop', [], 0, (n, _mx, _my, _sxx, _syy, sxy) => (n === 0 ? undefined : sxy / n), 'Returns the population covariance of a set of number pairs.'),
+  pair('covar_samp', ['covar'], 0, (n, _mx, _my, _sxx, _syy, sxy) => (n <= 1 ? undefined : sxy / (n - 1)), 'Returns the sample covariance of a set of number pairs.', COVARIANCE),
+  pair('covar_pop', [], 0, (n, _mx, _my, _sxx, _syy, sxy) => (n === 0 ? undefined : sxy / n), 'Returns the population covariance of a set of number pairs.', COVARIANCE),
   pair('corr', [], 0, (n, mx, my, sxx, syy, sxy) => {
     if (mx !== mx && my !== my) return NaN;
     if (n < 2 || mx !== mx || my !== my) return undefined;

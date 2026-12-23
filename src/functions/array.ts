@@ -98,8 +98,8 @@ export function idsOf(vs: readonly Vector[]): [Int32Array[], number] {
 
 const array = (...args: ('element' | 'index' | 'array' | 'string')[]): TypeSignature => sig.array(args);
 type Rest = Omit<ScalarFunction, 'name' | 'aliases' | 'signature' | 'doc'>;
-function fn(name: string, aliases: readonly string[], s: TypeSignature | Signature, description: string, syntax: string, rest: Rest): ScalarFunction {
-  return { name, aliases, signature: 'types' in s && 'volatility' in s ? s : signature(s), ...rest, doc: { description, syntax, section } };
+function fn(name: string, aliases: readonly string[], s: TypeSignature | Signature, description: string, syntax: string, rest: Rest, args?: readonly string[]): ScalarFunction {
+  return { name, aliases, signature: 'types' in s && 'volatility' in s ? s : signature(s), ...rest, doc: { description, syntax, section, ...(args !== undefined && { args }) } };
 }
 const sameAsFirst: Rest['returnType'] = ({ types }) => types[0]!;
 const always = (t: DataType) => (): DataType => t;
@@ -123,7 +123,7 @@ function reshape(name: string, alias: string, description: string, f: (l: Lists,
 
 // ------------------------------------------------------------------------------------------------------ making and joining
 
-const makeArray = fn('make_array', ['make_list'], sig.userDefined, 'Makes a list out of the arguments.', 'make_array([expression1, ..., expression_n])', {
+const makeArray = fn('make_array', ['make_list'], sig.userDefined, 'Returns an array using the specified input expressions.', 'make_array([expression1, ..., expression_n])', {
   coerceTypes(types) {
     if (types.length === 0) return [];
     try { return tryTypeUnionResolution(types); } catch { /* not struct-like */ }
@@ -178,7 +178,7 @@ function concatType(types: readonly DataType[]): DataType {
   if (u === null) throw planErr(`Failed to unify argument types of array_concat: [${joinTypes(types)}]`);
   return max === 1 ? wrap(u) : u;
 }
-const arrayConcat = fn('array_concat', ['array_cat', 'list_concat', 'list_cat'], sig.userDefined, 'Joins lists end to end. Null lists are skipped; the result is null when all of them are.', 'array_concat(array[, ..., array_n])', {
+const arrayConcat = fn('array_concat', ['array_cat', 'list_concat', 'list_cat'], sig.userDefined, 'Concatenates arrays.', 'array_concat(array[, ..., array_n])', {
   coerceTypes(types) {
     const t = concatType(types), d = depth(t);
     return types.map((x) => { let y = t; const own = depth(x); if (own > 0) for (let k = own; k < d; k++) y = itemType(y); return y; });
@@ -205,7 +205,7 @@ const arrayConcat = fn('array_concat', ['array_cat', 'list_concat', 'list_cat'],
   }),
 });
 
-const arraysZip = fn('arrays_zip', ['list_zip'], sig.variadicAny, 'Combines lists into one list of structs, whose field k holds the elements of the k-th list. Shorter lists are filled up with nulls.', 'arrays_zip(array1[, ..., array_n])', {
+const arraysZip = fn('arrays_zip', ['list_zip'], sig.variadicAny, 'Returns an array of structs created by combining the elements of each input array at the same index. If the arrays have different lengths, shorter arrays are padded with NULLs.', 'arrays_zip(array1[, ..., array_n])', {
   returnType({ types }) {
     if (types.length === 0) throw execErr('arrays_zip requires at least one argument');
     return D.List(D.Struct(types.map((t, i) => {
@@ -233,7 +233,7 @@ const arraysZip = fn('arrays_zip', ['list_zip'], sig.variadicAny, 'Combines list
 });
 
 const LENGTH_LIMIT = 'array_repeat: requested length exceeds maximum array size';
-const arrayRepeat = fn('array_repeat', ['list_repeat'], sig.coercible(exactly('Any'), implicitly(native.Int64, ['Integer'], native.Int64)), 'Makes a list holding one element a number of times.', 'array_repeat(element, count)', {
+const arrayRepeat = fn('array_repeat', ['list_repeat'], sig.coercible(exactly('Any'), implicitly(native.Int64, ['Integer'], native.Int64)), 'Returns an array containing element `count` times.', 'array_repeat(element, count)', {
   returnType: ({ types }) => (types[0]!.kind === 'LargeList' ? D.LargeList(types[0]!) : D.List(types[0]!)),
   invoke: kernel(([e, c], n, ctx) => {
     const [v, step] = column(e!), count = reader(c!), offsets = new Int32Array(n + 1), valid = new Uint8Array(n), inner = isPlainList(v.type) ? lists(v, v.length) : null;
@@ -260,7 +260,7 @@ const arrayRepeat = fn('array_repeat', ['list_repeat'], sig.coercible(exactly('A
   }),
 });
 
-const arrayResize = fn('array_resize', ['list_resize'], sig.oneOf(array('array', 'index'), array('array', 'index', 'element')), 'Cuts a list to a length, or fills it up with a value (null by default).', 'array_resize(array, size, value)', {
+const arrayResize = fn('array_resize', ['list_resize'], sig.oneOf(array('array', 'index'), array('array', 'index', 'element')), 'Resizes the list to contain size elements.', 'array_resize(array, size[, value])', {
   returnType: ({ types }) => (types[0]!.kind === 'Null' ? D.List(D.Int64) : types[0]!),
   invoke: kernel(([a, c, e], n, ctx) => {
     if (!isPlainList(a!.type)) throw badQuoted('array_resize', a!.type, '.');
@@ -296,7 +296,7 @@ function descend(l: Lists): Lists {
   }
   return { child: inner.child, start, end, valid };
 }
-const arrayDims = fn('array_dims', ['list_dims'], sig.array(['array'], false), 'Lists the size of every dimension of a list, going by first elements. Null for an empty list.', 'array_dims(array)', {
+const arrayDims = fn('array_dims', ['list_dims'], sig.array(['array'], false), 'Returns an array of the array\'s dimensions.', 'array_dims(array)', {
   returnType: always(D.List(D.UInt64)),
   invoke: kernel(([a], n, ctx) => {
     if (!isList(a!.type)) throw badType('array_dims', a!.type);
@@ -310,11 +310,11 @@ const arrayDims = fn('array_dims', ['list_dims'], sig.array(['array'], false), '
     return Vector.list(ctx.returnType, offsets, numbers(D.UInt64, Float64Array.from(out), null), valid);
   }),
 });
-const arrayNdims = fn('array_ndims', ['list_ndims'], sig.array(['array'], false), 'Number of dimensions of a list, counted from its type.', 'array_ndims(array)', {
+const arrayNdims = fn('array_ndims', ['list_ndims'], sig.array(['array'], false), 'Returns the number of dimensions of the array.', 'array_ndims(array)', {
   returnType: always(D.UInt64),
   invoke: kernel(([a], n) => (a!.type.kind === 'Null' ? Vector.nulls(D.UInt64, n) : numbers(D.UInt64, new Float64Array(n).fill(depth(a!.type)), lists(a!, n).valid))),
 });
-const arrayLength = fn('array_length', ['list_length'], sig.oneOf(sig.array(['array'], false), sig.array(['array', 'index'], false)), 'Length of a list, or of one of its dimensions (going by first elements).', 'array_length(array, dimension)', {
+const arrayLength = fn('array_length', ['list_length'], sig.oneOf(sig.array(['array'], false), sig.array(['array', 'index'], false)), 'Returns the length of the array dimension.', 'array_length(array[, dimension])', {
   returnType: always(D.UInt64),
   invoke: kernel(([a, d], n) => {
     if (!isList(a!.type)) throw badQuoted('array_length', a!.type);
@@ -337,11 +337,11 @@ function leafCounts(d: Datum, n: number): Float64Array {
   for (let i = 0; i < n; i++) { let c = l.end[i]! - l.start[i]!; if (inner !== null) { c = 0; for (let p = l.start[i]!; p < l.end[i]!; p++) c += inner[p]!; } out[i] = c; }
   return out;
 }
-const cardinality = fn('cardinality', [], sig.oneOf(array('array'), sig.mapArray), 'Number of elements in a list, counting those of nested lists, or number of entries in a map.', 'cardinality(array)', {
+const cardinality = fn('cardinality', [], sig.oneOf(array('array'), sig.mapArray), 'Returns the total number of elements in the array.', 'cardinality(array)', {
   returnType: always(D.UInt64),
   invoke: kernel(([a], n) => (a!.type.kind === 'Null' ? Vector.nulls(D.UInt64, n) : numbers(D.UInt64, leafCounts(a!, n), lists(a!, n).valid))),
 });
-const empty = fn('empty', ['array_empty', 'list_empty'], sig.array(['array'], false), 'Whether a list has no elements.', 'empty(array)', {
+const empty = fn('empty', ['array_empty', 'list_empty'], sig.array(['array'], false), 'Returns true for an empty array or false for a non-empty array.', 'empty(array)', {
   returnType: always(D.Boolean),
   invoke: kernel(([a], n) => {
     if (!isList(a!.type)) throw badType('array_empty', a!.type);
@@ -353,7 +353,7 @@ const empty = fn('empty', ['array_empty', 'list_empty'], sig.array(['array'], fa
 
 // --------------------------------------------------------------------------------------------------------------- membership
 
-const arrayHas = fn('array_has', ['list_has', 'array_contains', 'list_contains'], array('array', 'element'), 'Whether a list contains an element. Null elements never match.', 'array_has(array, element)', {
+const arrayHas = fn('array_has', ['list_has', 'array_contains', 'list_contains'], array('array', 'element'), 'Returns true if the array contains the element.', 'array_has(array, element)', {
   returnType: always(D.Boolean),
   simplify([list, needle], info) {
     if (list === undefined || needle === undefined) return null;
@@ -389,7 +389,7 @@ const arrayHas = fn('array_has', ['list_has', 'array_contains', 'list_contains']
 });
 
 function hasSome(name: string, aliases: readonly string[], description: string, all: boolean): ScalarFunction {
-  return fn(name, aliases, sig.array(['array', 'array'], false), description, `${name}(array${all ? ', sub-array' : '1, array2'})`, {
+  return fn(name, aliases, sig.array(['array', 'array'], false), description, `${name}(array${all ? ', sub_array' : '1, array2'})`, {
     returnType: always(D.Boolean),
     invoke(args, ctx) {
       if (!all) {
@@ -417,7 +417,7 @@ function hasSome(name: string, aliases: readonly string[], description: string, 
 }
 
 const IS_NOT = 'IS NOT DISTINCT FROM';
-const arrayPosition = fn('array_position', ['list_position', 'array_indexof', 'list_indexof'], sig.oneOf(array('array', 'element'), array('array', 'element', 'index')), 'Position (from 1) of the first element equal to a value, starting at an index. Null matches null.', 'array_position(array, element, index)', {
+const arrayPosition = fn('array_position', ['list_position', 'array_indexof', 'list_indexof'], sig.oneOf(array('array', 'element'), array('array', 'element', 'index')), 'Returns the position of the first occurrence of the specified element in the array, or NULL if not found. Comparisons are done using `IS DISTINCT FROM` semantics, so NULL is considered to match NULL.', 'array_position(array, element[, index])', {
   returnType: always(D.UInt64),
   invoke: kernel(([a, e, f], n) => {
     if (f instanceof Scalar && f.value === null && e instanceof Scalar && !isNested(e.type)) throw execErr('array_position expected Int64 for start_from, got NULL');
@@ -437,7 +437,7 @@ const arrayPosition = fn('array_position', ['list_position', 'array_indexof', 'l
     return numbers(D.UInt64, out, valid);
   }),
 });
-const arrayPositions = fn('array_positions', ['list_positions'], array('array', 'element'), 'Positions (from 1) of all elements equal to a value. Null matches null.', 'array_positions(array, element)', {
+const arrayPositions = fn('array_positions', ['list_positions'], array('array', 'element'), 'Searches for an element in the array, returns all occurrences.', 'array_positions(array, element)', {
   returnType: always(D.List(D.UInt64)),
   invoke: kernel(([a, e], n, ctx) => {
     if (!isPlainList(a!.type)) throw badQuoted('array_positions', a!.type);
@@ -503,7 +503,7 @@ function index(name: string, t: DataType, x: number | bigint): number {
   if (t.kind === 'List' && (x > 2147483647 || x < -2147483648)) throw execErr(`${name} got invalid index: ${x}`);
   return Number(x);
 }
-const arrayElement = fn('array_element', ['array_extract', 'list_element', 'list_extract'], array('array', 'index'), 'The element at an index, counting from 1, or from the end when negative. Null when there is no such element.', 'array_element(array, index)', {
+const arrayElement = fn('array_element', ['array_extract', 'list_element', 'list_extract'], array('array', 'index'), 'Extracts the element with the index n from the array.', 'array_element(array, index)', {
   returnType({ types: [t] }) {
     if (t!.kind === 'Null') return D.Null;
     if (!isPlainList(t!)) throw planErr(`array_element does not support type ${typeToString(t!)}`);
@@ -527,7 +527,7 @@ const arrayElement = fn('array_element', ['array_extract', 'list_element', 'list
     return l.child.take(idx, true);
   }),
 });
-const arraySlice = fn('array_slice', ['list_slice'], sig.oneOf(array('array', 'index', 'index'), array('array', 'index', 'index', 'index')), 'The elements between two indexes, both included, optionally by steps. Indexes count from 1, or from the end when negative.', 'array_slice(array, begin, end)', {
+const arraySlice = fn('array_slice', ['list_slice'], sig.oneOf(array('array', 'index', 'index'), array('array', 'index', 'index', 'index')), 'Returns a slice of the array based on 1-indexed start and end positions.', 'array_slice(array, begin, end[, stride])', {
   returnType: sameAsFirst,
   schemaName(args) {
     if (args.length === 0) return 'array_slice()';
@@ -560,7 +560,7 @@ const popped = (first: number, last: number) => (l: Lists, t: DataType): Vector 
 };
 const noPop = (name: string) => (t: DataType): Error => execErr(`${name} does not support type: ${typeToString(t)}`);
 
-const arrayAnyValue = fn('array_any_value', ['list_any_value'], array('array'), 'The first element that is not null.', 'array_any_value(array)', {
+const arrayAnyValue = fn('array_any_value', ['list_any_value'], array('array'), 'Returns the first non-null element in the array. Returns NULL if the array is empty or NULL.', 'array_any_value(array)', {
   returnType({ types: [t] }) {
     if (!isPlainList(t!) && t!.kind !== 'FixedSizeList') throw planErr('array_any_value can only accept List, LargeList or FixedSizeList as the argument');
     return t!.item.type;
@@ -612,7 +612,12 @@ function flatType(t: DataType): DataType {
   const inner = t.item.type;
   return t.kind === 'LargeList' || inner.kind === 'LargeList' ? D.LargeList(inner.item) : D.List(inner.item);
 }
-const flatten = fn('flatten', [], array('array'), 'Joins the lists inside a list, removing one level of nesting. A flat list stays as it is.', 'flatten(array)', {
+const flatten = fn('flatten', [], array('array'), `Converts an array of arrays to a flat array.
+
+- Applies to any depth of nested arrays
+- Does not change arrays that are already flat
+
+The flattened array contains all the elements from all source arrays.`, 'flatten(array)', {
   returnType: ({ types }) => flatType(types[0]!),
   invoke: kernel(([a], n, ctx) => {
     const t = ctx.returnType;
@@ -667,7 +672,7 @@ function sortRows(l: Lists, t: DataType, desc: boolean, nullsFirst: boolean): Ve
     return at;
   });
 }
-const arraySort = fn('array_sort', ['list_sort'], sig.oneOf(array('array'), array('array', 'string'), array('array', 'string', 'string')), "Sorts a list. The second argument is 'ASC' (default) or 'DESC', the third 'NULLS FIRST' (default) or 'NULLS LAST'; both are read from the first row.", 'array_sort(array, desc, nulls_first)', {
+const arraySort = fn('array_sort', ['list_sort'], sig.oneOf(array('array'), array('array', 'string'), array('array', 'string', 'string')), 'Sort array.', 'array_sort(array[, order[, nulls_order]])', {
   returnType: sameAsFirst,
   invoke: kernel(([a, ...opts], n) => {
     const t = a!.type, v = toVector(a!, n);
@@ -749,7 +754,7 @@ function walker(v: Vector): Walk {
   const leaf = leafTexts(v.plain());
   return (from, to, nullText, out) => { if (leaf.length > 0) for (let p = from; p < to; p++) { const x = leaf[p] ?? nullText; if (x !== null) out.push(x); } };
 }
-const arrayToString = fn('array_to_string', ['list_to_string', 'array_join', 'list_join'], sig.oneOf(array('array', 'string', 'string'), array('array', 'string')), 'Joins the elements of a list into text. Nulls are skipped unless a text for them is given; nested lists are walked through.', 'array_to_string(array, delimiter[, null_string])', {
+const arrayToString = fn('array_to_string', ['list_to_string', 'array_join', 'list_join'], sig.oneOf(array('array', 'string', 'string'), array('array', 'string')), 'Converts each element to its text representation.', 'array_to_string(array, delimiter[, null_string])', {
   returnType: always(D.Utf8),
   invoke: kernel(([a, d, z], n) => {
     if (!isPlainList(a!.type)) throw execErr('array_to_string expects list as first argument');
@@ -766,7 +771,7 @@ const arrayToString = fn('array_to_string', ['list_to_string', 'array_join', 'li
   }),
 });
 const text = exactly(native.String);
-const stringToArray = fn('string_to_array', ['string_to_list'], sig.oneOf(sig.coercible(text, text), sig.coercible(text, text, text)), 'Splits text at a delimiter. A null delimiter splits it into characters. Parts equal to the third argument become null.', 'string_to_array(str, delimiter[, null_str])', {
+const stringToArray = fn('string_to_array', ['string_to_list'], sig.oneOf(sig.coercible(text, text), sig.coercible(text, text, text)), 'Splits a string into an array of substrings based on a delimiter. Any substrings matching the optional `null_str` argument are replaced with NULL.', 'string_to_array(str, delimiter[, null_str])', {
   returnType: ({ types }) => D.List(types[0]!),
   invoke: kernel(([a, d, z], n, ctx) => {
     const str = reader(a!), delim = reader(d!), nullText = z === undefined ? (): Raw => null : reader(z), offsets = new Int32Array(n + 1), valid = new Uint8Array(n), out: Raw[] = [];
@@ -861,9 +866,10 @@ function range(name: string, inclusive: boolean): ScalarFunction {
       at = next;
     }
   });
-  const end = inclusive ? 'included' : 'left out';
   return fn(name, [], sig.oneOf(sig.coercible(int), sig.coercible(int, int), sig.coercible(int, int, int), sig.coercible(date, date, interval), sig.coercible(ts, ts, interval)),
-    `Lists the integers, dates or timestamps from a start (0 by default) to a stop, which is ${end}, by steps of a number or an interval.`, `${name}(stop) or ${name}(start, stop[, step])`, {
+    inclusive ? 'Similar to the range function, but it includes the upper bound.'
+      : 'Returns an Arrow array between start and stop with step. The range start..end contains all values with start <= x < end. It is empty if start >= end. Step cannot be 0.',
+    `${name}(stop)\n${name}(start, stop[, step])`, {
       returnType({ types }) {
         if (types.some((t) => t.kind === 'Null')) return D.Null;
         const t = types[0]!;
@@ -875,38 +881,38 @@ function range(name: string, inclusive: boolean): ScalarFunction {
         const k = args[0]!.type.kind;
         return (k === 'Int64' ? ints : k === 'Timestamp' ? times : dates)(args, ctx);
       },
-    });
+    }, ['start', 'end', 'step']);
 }
 
 export const arrayFunctions: readonly ScalarFunction[] = [
   makeArray,
-  extend('array_append', ['list_append', 'array_push_back', 'list_push_back'], 'Adds an element to the end of a list.', false),
-  extend('array_prepend', ['list_prepend', 'array_push_front', 'list_push_front'], 'Adds an element to the front of a list.', true),
+  extend('array_append', ['list_append', 'array_push_back', 'list_push_back'], 'Appends an element to the end of an array.', false),
+  extend('array_prepend', ['list_prepend', 'array_push_front', 'list_push_front'], 'Prepends an element to the beginning of an array.', true),
   arrayConcat, arraysZip, arrayRepeat, arrayResize,
   arrayDims, arrayNdims, arrayLength, cardinality, empty,
   arrayHas,
-  hasSome('array_has_all', ['list_has_all'], 'Whether the first list contains every element of the second. Null counts as an element.', true),
-  hasSome('array_has_any', ['list_has_any', 'arrays_overlap'], 'Whether two lists have an element in common. Null counts as an element.', false),
+  hasSome('array_has_all', ['list_has_all'], 'Returns true if all elements of sub_array exist in array.', true),
+  hasSome('array_has_any', ['list_has_any', 'arrays_overlap'], 'Returns true if the arrays have any elements in common.', false),
   arrayPosition, arrayPositions,
-  remove('array_remove', 'Removes the first element equal to a value.', 1),
-  remove('array_remove_n', 'Removes the first elements equal to a value, up to a number of them.', 'argument'),
-  remove('array_remove_all', 'Removes every element equal to a value.', Infinity),
-  replace('array_replace', 'Replaces the first element equal to a value.', 1),
-  replace('array_replace_n', 'Replaces the first elements equal to a value, up to a number of them.', 'argument'),
-  replace('array_replace_all', 'Replaces every element equal to a value.', Infinity),
+  remove('array_remove', 'Removes the first element from the array equal to the given value. NULL elements already in the array are preserved when removing a non-NULL value. If `element` evaluates to NULL, the result is NULL rather than removing NULL entries.', 1),
+  remove('array_remove_n', 'Removes the first `max` elements from the array equal to the given value. NULL elements already in the array are preserved when removing a non-NULL value. If `element` evaluates to NULL, the result is NULL rather than removing NULL entries.', 'argument'),
+  remove('array_remove_all', 'Removes all elements from the array equal to the given value. NULL elements already in the array are preserved when removing a non-NULL value. If `element` evaluates to NULL, the result is NULL rather than removing NULL entries.', Infinity),
+  replace('array_replace', 'Replaces the first occurrence of the specified element with another specified element.', 1),
+  replace('array_replace_n', 'Replaces the first `max` occurrences of the specified element with another specified element.', 'argument'),
+  replace('array_replace_all', 'Replaces all occurrences of the specified element with another specified element.', Infinity),
   arrayElement, arraySlice,
-  reshape('array_pop_front', 'list_pop_front', 'The list without its first element.', popped(1, 0), noPop('array_pop_front')),
-  reshape('array_pop_back', 'list_pop_back', 'The list without its last element.', popped(0, 1), noPop('array_pop_back')),
+  reshape('array_pop_front', 'list_pop_front', 'Returns the array without the first element.', popped(1, 0), noPop('array_pop_front')),
+  reshape('array_pop_back', 'list_pop_back', 'Returns the array without the last element.', popped(0, 1), noPop('array_pop_back')),
   arrayAnyValue,
-  extreme('array_max', ['list_max'], 'The largest element of a list, skipping nulls.', true),
-  extreme('array_min', [], 'The smallest element of a list, skipping nulls.', false),
-  reshape('array_reverse', 'list_reverse', 'The list in reverse order.', reverseRows),
-  reshape('array_compact', 'list_compact', 'The list without its null elements.', compactRows),
-  reshape('array_distinct', 'list_distinct', 'The list without repeated elements, keeping the first of each.', distinctRows),
+  extreme('array_max', ['list_max'], 'Returns the maximum value in the array.', true),
+  extreme('array_min', [], 'Returns the minimum value in the array.', false),
+  reshape('array_reverse', 'list_reverse', 'Returns the array with the order of the elements reversed.', reverseRows),
+  reshape('array_compact', 'list_compact', 'Removes null values from the array.', compactRows),
+  reshape('array_distinct', 'list_distinct', 'Returns distinct values from the array after removing duplicates, in the order they first appear.', distinctRows),
   flatten, arraySort,
-  setOperation('array_union', 'The distinct elements of two lists together.', 'array_union(array1, array2)', unionRow),
-  setOperation('array_intersect', 'The distinct elements that two lists share.', 'array_intersect(array1, array2)', intersectRow),
-  setOperation('array_except', 'The distinct elements of the first list that the second does not have.', 'array_except(array1, array2)', exceptRow),
+  setOperation('array_union', 'Returns an array of elements that are present in both arrays (all elements from both arrays) without duplicates.', 'array_union(array1, array2)', unionRow),
+  setOperation('array_intersect', 'Returns an array of elements in the intersection of array1 and array2.', 'array_intersect(array1, array2)', intersectRow),
+  setOperation('array_except', 'Returns an array of the elements that appear in the first array but not in the second.', 'array_except(array1, array2)', exceptRow),
   arrayToString, stringToArray,
   range('range', false), range('generate_series', true),
   ...arrayMathFunctions,

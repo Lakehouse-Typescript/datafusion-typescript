@@ -243,7 +243,7 @@ test('min and max of nested and dictionary columns', () => {
 test('errors', () => {
   const fails = (sql: string, text: string): void => assert.throws(() => run(sql), (e: Error) => e.message.includes(text) || assert.fail(`${sql}: ${e.message}`), sql);
   fails('percentile_cont(1.5) WITHIN GROUP (ORDER BY f)', 'Error during planning: Percentile value must be between 0.0 and 1.0 inclusive, 1.5 is invalid');
-  fails('percentile_cont(f) WITHIN GROUP (ORDER BY f)', 'Percentile value must be between 0.0 and 1.0 inclusive, 1.5 is invalid');
+  fails('percentile_cont(f) WITHIN GROUP (ORDER BY f)', "Percentile value for 'PERCENTILE_CONT' must be constant across the aggregation, found differing values -2 and 1.5");
   fails('approx_percentile_cont(0.5, 0) WITHIN GROUP (ORDER BY f)', "Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be UInt > 0 literal (got data type Int64).");
   fails('nth_value(i, 0)', 'Nth value indices are 1 based. 0 is invalid index');
   fails('string_agg(s, s)', 'This feature is not implemented: string_agg delimiter must be a string literal');

@@ -12,6 +12,7 @@ import { type Statistics, type StatisticsOf, UNKNOWN_COLUMN, exactly } from '../
 import { EMPTY_COLUMN } from './filter.ts';
 
 abstract class Leaf extends ExecutionPlan {
+  protected override get measured(): boolean { return false; }
   readonly out: Schema;
   readonly count: number;
   constructor(schema: Schema, count: number) { super(); this.out = schema; this.count = count; }

@@ -34,6 +34,8 @@ export class FunctionTable<F extends Named> {
     for (const a of f.aliases ?? []) this.byName.set(a, f);
     return old;
   }
+  /** Puts `f` in the place of `old`, under every name that still stands for it. */
+  replace(old: F, f: F): void { for (const [name, g] of this.byName) if (g === old) this.byName.set(name, f); }
   remove(name: string): F | undefined {
     const f = this.byName.get(name);
     if (f === undefined) return undefined;

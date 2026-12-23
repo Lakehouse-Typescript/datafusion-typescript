@@ -28,7 +28,11 @@ function checkKeys(l: Lists): void {
   }
 }
 /** Lists of keys and lists of values side by side. */
-const map = fn('map', [], sig.variadicAny, 'Makes a map out of a list of keys and a list of values of the same length. Keys must be unique and not null.', 'map(key_list, value_list)', {
+const map = fn('map', [], sig.variadicAny, `Returns an Arrow map with the specified key-value pairs.
+
+The \`make_map\` function creates a map from two lists: one for keys and one for values. Each key must be unique and non-null.`, `map(key, value)
+map {key: value}
+make_map(['key1', 'key2'], ['value1', 'value2'])`, {
   returnType({ types }) {
     checkCount('map', types, 2);
     const [k, v] = types.map((t) => { if (!isListType(t)) throw execErr(`Expected list, large_list or fixed_size_list, got ${typeToString(t)}`); return (t as { item: Field }).item.type; });
@@ -69,7 +73,7 @@ function part(name: string, description: string, item: (t: MapType) => Field, pi
 }
 const valueItem = (t: MapType): Field => mapValueField(t).withName('item');
 
-const mapExtract = fn('map_extract', ['element_at'], sig.userDefined, 'A list with the value stored under a key, or an empty list when the key is missing.', 'map_extract(map, key)', {
+const mapExtract = fn('map_extract', ['element_at'], sig.userDefined, 'Returns a list containing the value for the given key or an empty list if the key is not present in the map.', 'map_extract(map, key)', {
   coerceTypes(types) { checkCount('map_extract', types, 2); return types[0]!.kind === 'Null' ? [...types] : [types[0]!, mapKeyField(asMap(types[0]!)).type]; },
   returnType({ types }) { checkCount('map_extract', types, 2); return types[0]!.kind === 'Null' ? D.Null : D.List(mapValueField(asMap(types[0]!)).type); },
   invoke: kernel(([m, key], n, ctx) => {
@@ -91,9 +95,9 @@ const mapExtract = fn('map_extract', ['element_at'], sig.userDefined, 'A list wi
 
 export const mapFunctions: readonly ScalarFunction[] = [
   map, mapExtract,
-  part('map_keys', 'The keys of a map, as a list.', (t) => new Field('item', mapKeyField(t).type, true), (e) => e.children[0]!),
-  part('map_values', 'The values of a map, as a list.', valueItem, (e) => e.children[1]!,
+  part('map_keys', 'Returns a list of all keys in the map.', (t) => new Field('item', mapKeyField(t).type, true), (e) => e.children[0]!),
+  part('map_values', 'Returns a list of all values in the map.', valueItem, (e) => e.children[1]!,
     ({ fields }) => new Field('map_values', D.List(valueItem(asMap(fields[0]!.type))), fields.some((f) => f.nullable))),
-  part('map_entries', 'The entries of a map, as a list of structs with the fields `key` and `value`.', (t) => new Field('item', D.Struct([new Field('key', mapKeyField(t).type, false), new Field('value', mapValueField(t).type, true)]), false),
+  part('map_entries', 'Returns a list of all entries in the map.', (t) => new Field('item', D.Struct([new Field('key', mapKeyField(t).type, false), new Field('value', mapValueField(t).type, true)]), false),
     (e, t) => Vector.struct(t as StructType, e.children, e.length)),
 ];

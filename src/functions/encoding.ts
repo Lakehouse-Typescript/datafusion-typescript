@@ -88,7 +88,7 @@ export const encodingFunctions: readonly ScalarFunction[] = [
   {
     name: 'encode', signature: SIGNATURE, returnType: (a) => (large(a.types[0]!) ? D.LargeUtf8 : D.Utf8),
     invoke: ([value, encoding], ctx) => mapValues(value!, ctx.returnType, ENCODE[encodingOf(encoding!)]),
-    doc: { description: 'Encodes binary data as text. The formats are `base64` (without padding), `base64pad` and `hex`.', syntax: 'encode(expression, format)', example: "encode('Azure', 'hex') = '417a757265'", section: SECTION },
+    doc: { description: 'Encode binary data into a textual representation.', syntax: 'encode(expression, format)', example: "encode('Azure', 'hex') = '417a757265'", section: SECTION },
   },
   {
     name: 'decode', signature: SIGNATURE, returnType: (a) => (large(a.types[0]!) ? D.LargeBinary : D.Binary),
@@ -97,6 +97,6 @@ export const encodingFunctions: readonly ScalarFunction[] = [
       const where = value instanceof Scalar ? `value using ${name}: ` : `from ${name === 'hex' ? 'hex: ' : 'base64: DecodeError: '}`;
       return mapValues(value!, ctx.returnType, (b: Uint8Array) => { try { return run(b); } catch (e) { throw typeof e === 'string' ? execErr(`Failed to decode ${where}${e}`) : e; } });
     },
-    doc: { description: 'Decodes text to binary data. The formats are `base64`, `base64pad` (both accept missing padding) and `hex`.', syntax: 'decode(expression, format)', example: "decode('417a757265', 'hex') = 'Azure'", section: SECTION },
+    doc: { description: 'Decode binary data from textual representation in string.', syntax: 'decode(expression, format)', example: "decode('417a757265', 'hex') = 'Azure'", section: SECTION },
   },
 ];

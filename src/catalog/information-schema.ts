@@ -164,7 +164,8 @@ function parameterRows({ state }: Scope): Row[] {
   });
 }
 /** Names of the parameters, taken from the example of a call. */
-function argumentNames(doc: FunctionDoc | undefined): string[] {
+function argumentNames(doc: FunctionDoc | undefined): readonly string[] {
+  if (doc?.args !== undefined) return doc.args;
   const inner = /\((.*)\)/s.exec(doc?.syntax ?? '')?.[1] ?? '';
   return inner.replace(/[[\]]/g, '').split(',').map((x) => x.trim()).filter((x) => x !== '' && x !== '...');
 }

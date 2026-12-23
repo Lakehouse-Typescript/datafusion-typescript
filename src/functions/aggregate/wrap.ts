@@ -5,6 +5,7 @@ import { sortIndices } from '../../arrow/sort.ts';
 import { Vector, concat } from '../../arrow/vector.ts';
 import { execErr, notImpl } from '../../util/errors.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
+import { median, percentileCont } from './collect.ts';
 import { avg, count, sum } from './numeric.ts';
 
 /** Row positions arranged by group, keeping the order of `from` within each. Group `g` has those from `offsets[g]` to `offsets[g + 1]`. */
@@ -72,6 +73,8 @@ function distinctTypes(fn: AggregateFunction, a: AggregateArgs): DataType[] {
   if (fn === avg) return [fn.stateTypes!(a)[1]!];
   return varying(a).map((i) => (fn === count ? valueType(a.argTypes[i]!) : a.argTypes[i]!));
 }
+/** Percentiles tell their fraction next to the values. */
+const hasFraction = (fn: AggregateFunction): boolean => fn === median || fn === percentileCont;
 /** Passes each value on once per group. */
 class Distinct implements Accumulator {
   private readonly fn: AggregateFunction;
@@ -123,7 +126,8 @@ class Distinct implements Accumulator {
   }
   state(numGroups: number): Vector[] {
     const { cols, groups } = this.rows(), { rows, offsets } = byGroup(groups, numGroups);
-    return [listOf(this.type, pack(this.type, cols.map((c) => c.take(rows)), rows.length), offsets)];
+    const values = listOf(this.type, pack(this.type, cols.map((c) => c.take(rows)), rows.length), offsets);
+    return hasFraction(this.fn) ? [values, Vector.constant(D.Float64, this.fn === median ? 0.5 : this.args.scalars[1]?.value ?? null, numGroups)] : [values];
   }
   byteSize(): number { return this.values.byteSize() + this.pairs.size * 16 + (this.base.byteSize?.() ?? 0); }
 }
@@ -242,7 +246,7 @@ export function accumulatorFor(fn: AggregateFunction, args: AggregateArgs, s: Ca
 /** Types of the state columns of such an accumulator. */
 export function stateTypesFor(fn: AggregateFunction, args: AggregateArgs, s: CallShape): DataType[] {
   const item = (): DataType => packed(varying(args).map((i) => args.argTypes[i]!));
-  if (s.distinct) return [D.List(packed(distinctTypes(fn, args)))];
+  if (s.distinct) return [D.List(packed(distinctTypes(fn, args))), ...(hasFraction(fn) ? [D.Float64] : [])];
   if (fn.orderSensitive === true && args.orderBy.length > 0) return [D.List(item()), D.List(orderingType(s.keyNames, args.orderByTypes))];
   return fn.stateTypes === undefined ? [D.List(packed([...varying(args).map((i) => args.argTypes[i]!), ...args.orderByTypes]))] : fn.stateTypes(args);
 }

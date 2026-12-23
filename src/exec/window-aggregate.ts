@@ -1,7 +1,7 @@
 // Ported from Apache DataFusion's physical-expr/window/{aggregate,sliding_aggregate}.rs (Apache-2.0).
 /* Aggregates over frames. Rows enter and leave the state one after the other, so that no frame is computed from scratch. */
 import { KeyTable } from '../arrow/intern.ts';
-import { DataType as D, type DataType, isDecimal, isFloat, valueType } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, isDecimal, isFloat, typeToString, valueType } from '../arrow/datatype.ts';
 import { type Raw, Vector, concat, maskToIndices } from '../arrow/vector.ts';
 import { aggregateFunctions, createSliding } from '../functions/aggregate/index.ts';
 import { avg, count, sum } from '../functions/aggregate/numeric.ts';
@@ -20,6 +20,8 @@ interface Bounds { readonly start: Int32Array; readonly end: Int32Array; readonl
 abstract class Moving {
   protected from = 0;
   protected to = 0;
+  /** Whether arguments may come dictionary-coded. */
+  readonly coded: boolean = false;
   /** Starts a partition at row `at`. */
   begin(at: number): void { this.from = this.to = at; this.clear(); }
   protected abstract clear(): void;
@@ -296,14 +298,14 @@ function hasOdd(d: Float64Array): boolean { for (let i = 0; i < d.length; i++) i
 class Numbering {
   private readonly table: KeyTable;
   private readonly signed: boolean;
-  constructor(types: readonly DataType[]) { const t = types.map(valueType); this.signed = t.length === 1 && isFloat(t[0]!); this.table = new KeyTable(this.signed ? [...t, D.Boolean] : t); }
+  constructor(type: DataType) { const t = valueType(type); this.signed = isFloat(t); this.table = new KeyTable(this.signed ? [t, D.Boolean] : [t]); }
   get size(): number { return this.table.size; }
-  of(args: readonly Vector[], n: number): Int32Array {
-    const plain = args.map((v) => v.plain());
-    if (!this.signed) return this.table.intern(plain, n) as Int32Array;
-    const d = plain[0]!.data as Float64Array, minus = new Uint8Array(n);
+  of(v: Vector): Int32Array {
+    const { length: n } = v;
+    if (!this.signed) return this.table.intern([v], n) as Int32Array;
+    const d = v.data as Float64Array, minus = new Uint8Array(n);
     for (let i = 0; i < n; i++) if (d[i] === 0 && Object.is(d[i], -0)) minus[i] = 1;
-    return this.table.intern([...plain, new Vector(D.Boolean, n, minus)], n) as Int32Array;
+    return this.table.intern([v, new Vector(D.Boolean, n, minus)], n) as Int32Array;
   }
 }
 /** count(DISTINCT …): how often each value is in the frame. */
@@ -317,11 +319,12 @@ class MovingDistinct extends Moving {
   private part = 0;
   private count = 0;
   private out = new Float64Array(0);
-  constructor(types: readonly DataType[]) { super(); this.numbers = new Numbering(types); }
+  constructor(type: DataType) { super(); this.numbers = new Numbering(type); }
   protected clear(): void { this.part++; this.count = 0; }
-  protected load(args: readonly Vector[], n: number): void {
-    this.ids = this.numbers.of(args, args[0]!.length);
-    this.valid = allValid(args);
+  /** Counts the values of the first argument, whatever follows. */
+  protected load([v]: readonly Vector[], n: number): void {
+    this.ids = this.numbers.of(v!);
+    this.valid = v!.validBytes();
     this.uses = fit(this.uses, this.numbers.size); this.seen = fit(this.seen, this.numbers.size);
     this.out = new Float64Array(n);
   }
@@ -345,6 +348,7 @@ class MovingDistinct extends Moving {
 
 /** Any other aggregate, by way of its accumulator. */
 class MovingAny extends Moving {
+  override readonly coded = true;
   private readonly call: AggregateWindow;
   private readonly session: FunctionSession;
   private readonly slides: boolean;
@@ -376,6 +380,7 @@ class MovingAny extends Moving {
 }
 /** Computes each frame by itself, for aggregates that cannot take rows out again. */
 class EachFrame extends Moving {
+  override readonly coded = true;
   private readonly call: AggregateWindow;
   private readonly session: FunctionSession;
   private args: readonly Vector[] = [];
@@ -406,7 +411,8 @@ function sliding(call: AggregateWindow, session: FunctionSession): Accumulator |
 
 function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
   const { aggregate: a, grows } = call, { func, distinct } = a, type = a.argFields[0]!.type, to = a.returnField.type, input = valueType(type);
-  if (func === count) return distinct ? new MovingDistinct(a.argFields.map((f) => f.type)) : new MovingCount();
+  if (func === count && !distinct) return new MovingCount();
+  if (func === count) { if (grows && a.argFields.length > 1) throw notImpl('COUNT DISTINCT with multiple arguments'); return new MovingDistinct(type); }
   if ((func === min || func === max) && (numbersOf(Vector.empty(input)) !== null || ['Utf8', 'LargeUtf8', 'Utf8View'].includes(input.kind))) return new MovingExtreme(to, func === max, grows);
   if (!distinct && (func === sum || func === avg) && to.kind === 'Float64') return new MovingFloatSum(func === avg);
   if (!distinct && func === sum && (isDecimal(to) || to.kind === 'Int64' || to.kind === 'UInt64' || to.kind === 'Duration')) return new MovingSum(to, null);
@@ -419,6 +425,8 @@ function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
     return new MovingSum(func.stateTypes!(a.accumulatorArgs(session))[1]!, finish);
   }
   if (grows) return new MovingAny(call, session, false);
+  if (distinct && func === sum && to.kind !== 'Int64') throw notImpl(`SUM(DISTINCT) over sliding window frames is only supported for Int64, got ${typeToString(type)}`);
+  if (cannotSlide(call)) a.createAccumulator(session, false); // it may have more to complain about
   if (cannotSlide(call)) throw notImpl(`Aggregate can not be used as a sliding accumulator because \`retract_batch\` is not implemented: ${a.name}`);
   return sliding(call, session) === null ? new EachFrame(call, session) : new MovingAny(call, session, true);
 }
@@ -447,7 +455,7 @@ export function aggregateEvaluator(call: AggregateWindow, session: FunctionSessi
         const map = (a: Int32Array): Int32Array => { const out = new Int32Array(rows.n); for (let i = from; i < to; i++) out[i] = before![Math.max(0, a[i]!)]!; return out; };
         start = rows.anchored ? new Int32Array(rows.n).fill(NEVER) : map(start); end = map(end);
       }
-      args = args.map((v) => v.plain());
+      if (!state.coded) args = args.map((v) => v.plain());
       state.bind(args, before === null ? entered : before[Math.max(0, entered)]!, to - from);
       const bounds: Bounds = { start, end, base: from };
       for (let i = from; i < to;) {

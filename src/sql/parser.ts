@@ -345,7 +345,7 @@ export class Parser {
         if (unbounded) throw sqlErr('UNBOUNDED is not supported for CREATE EXTERNAL CATALOG');
         return this.createExternalCatalog(orReplace);
       }
-      return this.createExternalTable(unbounded, orReplace, start);
+      return this.createExternalTable(unbounded, orReplace);
     }
     this.pos = p;
     orReplace = this.kws('OR', 'REPLACE');
@@ -538,14 +538,14 @@ export class Parser {
     if (type === null) throw sqlErr('Missing STORED AS clause in CREATE EXTERNAL CATALOG statement');
     return { k: 'createExternalCatalog', name, type, location, ifNotExists, orReplace, options: options ?? [] };
   }
-  private createExternalTable(unbounded: boolean, orReplace: boolean, start: number): Statement {
+  private createExternalTable(unbounded: boolean, orReplace: boolean): Statement {
     const temporary = this.oneOf('TEMP', 'TEMPORARY') !== null;
     this.expectKw('TABLE');
     const ifNotExists = this.kws('IF', 'NOT', 'EXISTS');
     if (ifNotExists && orReplace) throw sqlErr("'IF NOT EXISTS' cannot coexist with 'REPLACE'");
     const name = this.objectName(), [columns, constraints] = this.columns();
     let fileType: string | null = null, locations: string[] | null = null, partitionColumns: string[] | null = null, options: OptionList | null = null;
-    const orders: OrderKey[][] = [];
+    const orders: OrderKey[][] = [], keyTexts: string[] = [], orderKey = (): OrderKey => { const at = this.pos, k = this.orderKey(); keyTexts.push(this.textFrom(at)); return k; };
     for (;;) {
       if (this.kw('STORED')) { this.expectKw('AS'); this.once(fileType, 'STORED AS'); fileType = this.fileFormat(); }
       else if (this.kw('LOCATION')) {
@@ -553,7 +553,7 @@ export class Parser {
         if (!this.op('(')) locations = [this.literalString()];
         else for (locations = []; ;) { locations.push(this.literalString()); const comma = this.op(','); if (this.op(')')) break; if (!comma) this.fail("',' or ')' after location definition"); }
       } else if (this.kw('WITH')) {
-        if (this.kw('ORDER')) orders.push(this.parens(() => this.commaList(() => this.orderKey(), false)));
+        if (this.kw('ORDER')) orders.push(this.parens(() => this.commaList(orderKey, false)));
         else { this.expectKw('HEADER', 'ROW'); throw sqlErr("WITH HEADER ROW clause is no longer in use. Please use the OPTIONS clause with 'format.has_header' set appropriately, e.g., OPTIONS ('format.has_header' 'true')"); }
       } else if (this.kw('DELIMITER')) throw sqlErr("DELIMITER clause is no longer in use. Please use the OPTIONS clause with 'format.delimiter' set appropriately, e.g., OPTIONS ('format.delimiter' ',')");
       else if (this.kw('COMPRESSION')) { this.expectKw('TYPE'); throw sqlErr("COMPRESSION TYPE clause is no longer in use. Please use the OPTIONS clause with 'format.compression' set appropriately, e.g., OPTIONS ('format.compression' 'gzip')"); }
@@ -567,7 +567,9 @@ export class Parser {
     }
     if (fileType === null) throw sqlErr('Missing STORED AS clause in CREATE EXTERNAL TABLE statement');
     if (locations === null) throw sqlErr('Missing LOCATION clause in CREATE EXTERNAL TABLE statement');
-    return { k: 'createExternalTable', name, columns, fileType, locations, partitionColumns: partitionColumns ?? [], orders, ifNotExists, orReplace, temporary, unbounded, options: options ?? [], constraints, text: this.textFrom(start) };
+    const places = locations.map((l) => `'${l.replaceAll("'", "''")}'`);
+    const text = `CREATE ${orReplace ? 'OR REPLACE ' : ''}EXTERNAL TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${nameText(name)} STORED AS ${fileType} ${keyTexts.length === 0 ? '' : `WITH ORDER (${keyTexts.join(', ')}) `}LOCATION ${places.length === 1 ? places[0] : `(${places.join(', ')})`}`;
+    return { k: 'createExternalTable', name, columns, fileType, locations, partitionColumns: partitionColumns ?? [], orders, ifNotExists, orReplace, temporary, unbounded, options: options ?? [], constraints, text };
   }
   private createFunction(orReplace: boolean, temporary: boolean): Statement {
     const name = this.objectName();

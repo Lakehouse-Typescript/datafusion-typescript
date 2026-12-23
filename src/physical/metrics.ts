@@ -1,6 +1,7 @@
 // Ported from Apache DataFusion's physical-expr-common/metrics (Apache-2.0).
 /* Counts and times that operators record while they run, shown by EXPLAIN ANALYZE. */
 import type { RecordBatch } from '../arrow/batch.ts';
+import { batchBytes } from '../arrow/size.ts';
 
 export type { MetricCategory } from '../logical/explain-options.ts';
 import type { MetricCategory } from '../logical/explain-options.ts';
@@ -93,6 +94,8 @@ export class MetricSet {
   count(name: string, partition: number | null, o: MetricOptions = {}): Metric { return this.make(name, 'count', { partition, ...o }); }
   gauge(name: string, partition: number | null, o: MetricOptions = {}): Metric { return this.make(name, 'gauge', { partition, ...o }); }
   time(name: string, partition: number | null, o: MetricOptions = {}): Metric { return this.make(name, 'subset', { partition, category: 'timing', ...o }); }
+  /** For operators that have no other baseline metrics. */
+  elapsed(partition: number): Metric { return this.make('elapsed_compute', 'time', { partition, category: 'timing' }); }
   bytes(name: string, partition: number | null, o: MetricOptions = {}): Metric { return this.make(name, 'count', { partition, category: 'bytes', ...o }); }
   peak(name: string, partition: number | null, o: MetricOptions = {}): Metric { return this.make(name, 'peak', { partition, category: 'bytes', ...o }); }
   memory(partition: number | null, o: MetricOptions = {}): Metric { return this.make('mem_used', 'memory', { partition, category: 'bytes', ...o }); }
@@ -146,6 +149,6 @@ export class Baseline {
     this.batches = make('output_batches', 'batches', { category: 'rows' });
     this.start.value = Date.now();
   }
-  record(b: RecordBatch): void { this.rows.value += b.numRows; this.batches.value++; this.bytes.value += b.byteSize(); }
+  record(b: RecordBatch): void { this.rows.value += b.numRows; this.batches.value++; this.bytes.value += batchBytes(b.columns); }
   done(): void { if (this.end.value === 0) this.end.value = Date.now(); }
 }

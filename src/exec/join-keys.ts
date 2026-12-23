@@ -14,7 +14,7 @@ function columnOrder(l: Vector, r: Vector, { descending, nullsFirst }: SortOptio
     switch (s) {
       case 'null': return () => 0;
       case 'str': { const x = a.data as readonly string[], y = b.data as readonly string[]; return (i, j) => { const p = x[i]!, q = y[j]!; return p === q ? 0 : sign * cmpStr(p, q); }; }
-      case 'bin': case 'interval': case 'list': case 'struct': case 'union': case 'code': { const t = valueType(a.type); return (i, j) => sign * cmpRaw(t, a.get(i), b.get(j)); }
+      case 'bin': case 'interval': case 'list': case 'struct': case 'union': case 'code': { const t = valueType(a.type), inside = nullsFirst !== descending ? -1 : 1; return (i, j) => sign * cmpRaw(t, a.get(i), b.get(j), inside); }
       default: {
         const x = a.data as ArrayLike<number>, y = b.data as ArrayLike<number>;
         // Wide columns may hold numbers on one side and bigints on the other, which `<` and `>` can compare.

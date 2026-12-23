@@ -92,7 +92,7 @@ const arrowTypeof: ScalarFunction = {
   signature: signature(sig.any(1)),
   returnType: () => D.Utf8,
   invoke: (args) => Scalar.utf8(typeToString(args[0]!.type)),
-  doc: doc(OTHER, 'Returns the name of the Arrow data type of an expression.', 'arrow_typeof(expression)', "arrow_typeof('foo')"),
+  doc: doc(OTHER, 'Returns the name of the underlying [Arrow data type](https://docs.rs/arrow/latest/arrow/datatypes/enum.DataType.html) of the expression.', 'arrow_typeof(expression)', "arrow_typeof('foo')"),
 };
 
 const ENTRIES = D.Struct([new Field('keys', D.Utf8, false), new Field('values', D.Utf8, true)]);
@@ -105,7 +105,7 @@ const arrowField: ScalarFunction = {
   signature: signature(sig.any(1)),
   returnType: () => FIELD,
   invoke: (_, ctx) => { const f = ctx.argFields[0]!; return new Scalar(FIELD, [f.name, typeToString(f.type), f.nullable, metadataEntries(f.metadata)]); },
-  doc: doc(OTHER, 'Returns a struct with the Arrow field of an expression: its name, data type, nullability and metadata.', 'arrow_field(expression)', "arrow_field(1)['data_type']"),
+  doc: doc(OTHER, 'Returns a struct containing the Arrow field information of the expression, including name, data type, nullability, and metadata.', 'arrow_field(expression)', "arrow_field(1)['data_type']"),
 };
 const arrowMetadata: ScalarFunction = {
   name: 'arrow_metadata',
@@ -118,7 +118,7 @@ const arrowMetadata: ScalarFunction = {
     if (key === null) throw execErr('Second argument to arrow_metadata must be a string literal key');
     return new Scalar(D.Utf8, m[key] ?? null);
   },
-  doc: doc(OTHER, 'Returns the metadata of an expression as a map, or the value of one key.', 'arrow_metadata(expression[, key])', "arrow_metadata(col, 'key')"),
+  doc: doc(OTHER, 'Returns the metadata of the input expression. If a key is provided, returns the value for that key. If no key is provided, returns a Map of all metadata.', 'arrow_metadata(expression[, key])', "arrow_metadata(col, 'key')"),
 };
 const withMetadata: ScalarFunction = {
   name: 'with_metadata',
@@ -138,7 +138,7 @@ const withMetadata: ScalarFunction = {
     return input.withMetadata(m);
   },
   invoke: (args) => args[0]!,
-  doc: doc(OTHER, 'Adds key/value pairs to the Arrow field metadata of an expression. The values stay the same.', 'with_metadata(expression, key1, value1[, key2, value2, ...])', "with_metadata(col, 'unit', 'ms')"),
+  doc: doc(OTHER, 'Attaches Arrow field metadata (key/value pairs) to the input expression. Keys must be non-empty constant strings and values must be constant strings (empty values are allowed). Existing metadata on the input field is preserved; new keys overwrite on collision. This is the inverse of `arrow_metadata`.', 'with_metadata(expression, key1, value1[, key2, value2, ...])', "with_metadata(col, 'unit', 'ms')"),
 };
 
 // -------------------------------------------------------------------------------------------------- conditionals
@@ -199,7 +199,7 @@ const coalesce: ScalarFunction = {
   invoke: firstNonNull,
   simplify: coalesceToCase,
   shortCircuits: 'afterFirst',
-  doc: doc(CONDITIONAL, 'Returns the first argument that is not null, or null when all are.', 'coalesce(expression1[, ..., expression_n])', "coalesce(NULL, NULL, 'datafusion')"),
+  doc: doc(CONDITIONAL, 'Returns the first of its arguments that is not _null_. Returns _null_ if all arguments are _null_. This function is often used to substitute a default value for _null_ values.', 'coalesce(expression1[, ..., expression_n])', "coalesce(NULL, NULL, 'datafusion')"),
 };
 
 const NVL_TYPES: readonly DataType[] = [D.Boolean, D.UInt8, D.UInt16, D.UInt32, D.UInt64, D.Int8, D.Int16, D.Int32, D.Int64, D.Float32, D.Float64, D.Utf8View, D.Utf8, D.LargeUtf8];
@@ -213,7 +213,7 @@ const nvl: ScalarFunction = {
     if (!types.every((t) => isNull(t) || NVL_TYPES.some((x) => x.kind === t.kind))) { try { return coalesceTypes(types); } catch { /* fall back to the listed types */ } }
     return verifyArguments({ name: 'coalesce', signature: signature(sig.uniform(2, ...NVL_TYPES)) }, types.map((t) => new Field('', t))).map((f) => f.type);
   },
-  doc: doc(CONDITIONAL, 'Returns the second argument if the first is null, and the first otherwise.', 'nvl(expression1, expression2)', "nvl(NULL, 'a')"),
+  doc: doc(CONDITIONAL, 'Returns _expression2_ if _expression1_ is NULL otherwise it returns _expression1_ and _expression2_ is not evaluated. This function can be used to substitute a default value for NULL values.', 'nvl(expression1, expression2)', "nvl(NULL, 'a')"),
 };
 const nvl2: ScalarFunction = {
   name: 'nvl2',
@@ -239,7 +239,7 @@ const nvl2: ScalarFunction = {
     return new CaseExpr(null, [[new UnaryExpr('isNotNull', args[0]!), args[1]!]], args[2]!);
   },
   shortCircuits: true,
-  doc: doc(CONDITIONAL, 'Returns the second argument if the first is not null, and the third otherwise.', 'nvl2(expression1, expression2, expression3)', "nvl2(NULL, 'a', 'b')"),
+  doc: doc(CONDITIONAL, 'Returns _expression2_ if _expression1_ is not NULL; otherwise it returns _expression3_.', 'nvl2(expression1, expression2, expression3)', "nvl2(NULL, 'a', 'b')"),
 };
 const nullif: ScalarFunction = {
   name: 'nullif',
@@ -255,7 +255,8 @@ const nullif: ScalarFunction = {
     for (let i = 0; i < keep.length; i++) keep[i] = same[i] === 1 && (valid === null || valid[i] === 1) ? 0 : 1;
     return masked(toVector(l, ctx.n), keep);
   },
-  doc: doc(CONDITIONAL, 'Returns null if the two arguments are equal, and the first argument otherwise. It undoes `coalesce`.', 'nullif(expression1, expression2)', "nullif('datafusion', 'data')"),
+  doc: doc(CONDITIONAL, `Returns _null_ if _expression1_ equals _expression2_; otherwise it returns _expression1_.
+This can be used to perform the inverse operation of [\`coalesce\`](#coalesce).`, 'nullif(expression1, expression2)', "nullif('datafusion', 'data')"),
 };
 /** `v` with nulls where `keep` is 0. */
 function masked(v: Vector, keep: Uint8Array | null): Vector {
@@ -341,7 +342,11 @@ const struct: ScalarFunction = {
   returnField: (a) => new Field('struct', structType(a), false),
   invoke: makeStruct,
   structFields: (args) => args.map((_, arg) => ({ name: `c${arg}`, arg })),
-  doc: doc(STRUCT, 'Makes a struct from the arguments. The fields are named `c0`, `c1` and so on.', 'struct(expression1[, ..., expression_n])', 'struct(a, b)'),
+  doc: doc(STRUCT, `Returns an Arrow struct using the specified input expressions optionally named.
+Fields in the returned struct use the optional name or the \`cN\` naming convention.
+For example: \`c0\`, \`c1\`, \`c2\`, etc.
+For information on comparing and ordering struct values (including \`NULL\` handling),
+see [Comparison and Ordering](struct_coercion.md#comparison-and-ordering).`, 'struct(expression1[, ..., expression_n])', 'struct(a, b)'),
 };
 const namedStructType = (a: ReturnArgs): DataType => {
   const n = a.scalars.length;
@@ -373,7 +378,9 @@ const namedStruct: ScalarFunction = {
     }
     return out;
   },
-  doc: doc(STRUCT, 'Makes a struct from pairs of field names and values.', 'named_struct(expression1_name, expression1_input[, ..., expression_n_name, expression_n_input])', "named_struct('field_a', a, 'field_b', b)"),
+  doc: doc(STRUCT, `Returns an Arrow struct using the specified name and input expressions pairs.
+For information on comparing and ordering struct values (including \`NULL\` handling),
+see [Comparison and Ordering](struct_coercion.md#comparison-and-ordering).`, 'named_struct(expression1_name, expression1_input[, ..., expression_n_name, expression_n_input])', "named_struct('field_a', a, 'field_b', b)"),
 };
 
 const atLeast2 = (got: readonly unknown[]): void => { if (got.length < 2) throw execErr(`get_field requires at least 2 arguments, got ${got.length}`); };
@@ -472,7 +479,13 @@ export const getField: ScalarFunction = {
     return nested ? new ScalarFnExpr(getField, [base, ...path]) : null;
   },
   placement: ([base, ...keys]) => ((base === 'column' || base === 'leaf') && keys.every((k) => k === 'literal') ? 'leaf' : 'keep'),
-  doc: doc(OTHER, 'Returns the value of a struct field or map key. Several names reach into nested values. `struct_column[\'field\']` does the same.', 'get_field(expression, field_name[, field_name2, ...])', "get_field(my_struct, 'field_a')"),
+  doc: doc(OTHER, `Returns a field within a map or a struct with the given key.
+    Supports nested field access by providing multiple field names.
+    Note: most users invoke \`get_field\` indirectly via field access
+    syntax such as \`my_struct_col['field_name']\` which results in a call to
+    \`get_field(my_struct_col, 'field_name')\`.
+    Nested access like \`my_struct['a']['b']\` is optimized to a single call:
+    \`get_field(my_struct, 'a', 'b')\`.`, 'get_field(expression, field_name[, field_name2, ...])', "get_field(my_struct, 'field_a')"),
 };
 
 // --------------------------------------------------------------------------------------------------------- unions
@@ -504,7 +517,7 @@ const unionExtract: ScalarFunction = {
     for (let i = 0; i < idx.length; i++) idx[i] = ids[i] !== id ? -1 : p.offsets === null ? i : p.offsets[i]!;
     return take(p.children[u.type.fields.findIndex((x) => x[0] === id)]!, idx, true);
   },
-  doc: doc(UNION, 'Returns the value of a union field when it is the selected one, and null otherwise.', 'union_extract(union, field_name)', "union_extract(union_column, 'a')"),
+  doc: doc(UNION, 'Returns the value of the given field in the union when selected, or NULL otherwise.', 'union_extract(union, field_name)', "union_extract(union_column, 'a')"),
 };
 const TAG = D.Dictionary(D.Int8, D.Utf8);
 const unionTag: ScalarFunction = {
@@ -523,7 +536,7 @@ const unionTag: ScalarFunction = {
     if (!f) throw execErr(`union_tag: union scalar with unknown type_id ${id}`);
     return new Scalar(TAG, f[1].name);
   },
-  doc: doc(UNION, 'Returns the name of the selected field of a union.', 'union_tag(union_expression)', 'union_tag(union_column)'),
+  doc: doc(UNION, 'Returns the name of the currently selected field in the union', 'union_tag(union_expression)', 'union_tag(union_column)'),
 };
 
 // --------------------------------------------------------------------------------------------------- about the run
@@ -535,7 +548,7 @@ const version: ScalarFunction = {
   signature: signature(sig.nullary),
   returnType: () => D.Utf8,
   invoke: () => Scalar.utf8(`Apache DataFusion 56.0.0, ${ARCH[process.arch] ?? process.arch} on ${OS[process.platform] ?? process.platform}`),
-  doc: doc(OTHER, 'Returns the version of DataFusion and the platform it runs on.', 'version()'),
+  doc: doc(OTHER, 'Returns the version of DataFusion.', 'version()'),
 };
 /** Functions that only a file scan can answer. A plan replaces the call with a column of the scan. */
 function fromScan(name: string, t: DataType, d: FunctionDoc): ScalarFunction {
@@ -544,16 +557,31 @@ function fromScan(name: string, t: DataType, d: FunctionDoc): ScalarFunction {
 
 export const coreFunctions: readonly ScalarFunction[] = [
   nullif,
-  castByName('arrow_cast', false, doc(OTHER, 'Casts a value to a named Arrow data type.', 'arrow_cast(expression, datatype)', "arrow_cast(-5, 'Int8')")),
+  castByName('arrow_cast', false, doc(OTHER, 'Casts a value to a specific Arrow data type.', 'arrow_cast(expression, datatype)', "arrow_cast(-5, 'Int8')")),
   arrowField,
-  castByName('arrow_try_cast', true, doc(OTHER, 'Casts a value to a named Arrow data type. Values that cannot be converted become null.', 'arrow_try_cast(expression, datatype)', "arrow_try_cast('abc', 'Int64')")),
-  castLike('cast_to_type', false, doc(OTHER, 'Casts the first argument to the data type of the second. Only the type of the second argument matters.', 'cast_to_type(expression, reference)', "cast_to_type('42', NULL::INTEGER)")),
-  castLike('try_cast_to_type', true, doc(OTHER, 'Casts the first argument to the data type of the second. Values that cannot be converted become null.', 'try_cast_to_type(expression, reference)', "try_cast_to_type('abc', NULL::INTEGER)")),
+  castByName('arrow_try_cast', true, doc(OTHER, 'Casts a value to a specific Arrow data type, returning NULL if the cast fails.', 'arrow_try_cast(expression, datatype)', "arrow_try_cast('abc', 'Int64')")),
+  castLike('cast_to_type', false, doc(OTHER, 'Casts the first argument to the data type of the second argument. Only the type of the second argument is used; its value is ignored.', 'cast_to_type(expression, reference)', "cast_to_type('42', NULL::INTEGER)")),
+  castLike('try_cast_to_type', true, doc(OTHER, 'Casts the first argument to the data type of the second argument, returning NULL if the cast fails. Only the type of the second argument is used; its value is ignored.', 'try_cast_to_type(expression, reference)', "try_cast_to_type('abc', NULL::INTEGER)")),
   arrowMetadata, withMetadata, nvl, nvl2, arrowTypeof, namedStruct, getField, coalesce,
-  extreme('greatest', doc(CONDITIONAL, 'Returns the greatest argument, ignoring nulls. The result is null only when every argument is.', 'greatest(expression1[, ..., expression_n])', 'greatest(4, 7, 5)')),
-  extreme('least', doc(CONDITIONAL, 'Returns the smallest argument, ignoring nulls. The result is null only when every argument is.', 'least(expression1[, ..., expression_n])', 'least(4, 7, 5)')),
+  extreme('greatest', doc(CONDITIONAL, 'Returns the greatest value in a list of expressions. Returns _null_ if all expressions are _null_.', 'greatest(expression1[, ..., expression_n])', 'greatest(4, 7, 5)')),
+  extreme('least', doc(CONDITIONAL, 'Returns the smallest value in a list of expressions. Returns _null_ if all expressions are _null_.', 'least(expression1[, ..., expression_n])', 'least(4, 7, 5)')),
   unionExtract, unionTag, version,
-  fromScan('input_file_name', D.Utf8, doc(OTHER, 'Returns the path of the file that a row was read from.', 'input_file_name()')),
+  fromScan('input_file_name', D.Utf8, doc(OTHER, `Returns the path of the input file that produced the current row.
+
+Note: file paths/URIs may be sensitive metadata depending on your environment.
+
+This function is intended to be rewritten at file-scan time (when the file is
+known). If the input file is not known (for example, if this function is
+evaluated outside a file scan, or was not pushed down into one), direct evaluation returns an error.
+`, 'input_file_name()')),
   struct,
-  fromScan('file_row_index', D.Int64, doc(OTHER, 'Returns the position of a row in the file that it was read from, starting at 0.', 'file_row_index()')),
+  fromScan('file_row_index', D.Int64, doc(OTHER, `Returns the zero-based row offset within the source file
+that produced the current row.
+
+The value is scoped to one file, so rows from different files in the same scan
+can have the same row index. This function is intended to be rewritten at
+file-scan time. If the input file is not known (for example, if this function
+is evaluated outside a file scan, or was not pushed down into one), direct
+evaluation returns an error.
+`, 'file_row_index()')),
 ];

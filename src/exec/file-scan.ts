@@ -91,6 +91,7 @@ export class FileScan extends DataSource {
   readonly schema: Schema;
   override readonly fetch: number | null;
   override readonly cooperative = true;
+  override readonly measured = true;
   private eq: EquivalenceProperties | null = null;
   private valid_: readonly Ordering[] | null = null;
   constructor({ groups, source, known = null, limit = null, preserveOrder = false, orderings = [], outputPartitioning = null, compression = 'uncompressed', constraints = [], store = LOCAL }: FileScanOptions) {

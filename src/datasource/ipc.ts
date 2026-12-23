@@ -897,7 +897,7 @@ export class IpcWriter {
     this.compression = options.compression ?? 'uncompressed';
     this.alignment = options.alignment ?? 64;
     this.metadata = options.metadata ?? NO_META;
-    if (options.compressionLevel !== undefined && options.compressionLevel !== null && this.compression !== 'zstd') throw arrowErr(`Invalid argument error: Compression level is not supported for ${this.compression === 'lz4_frame' ? 'LZ4_FRAME' : 'uncompressed data'}`);
+    if (options.compressionLevel !== undefined && options.compressionLevel !== null && this.compression === 'lz4_frame') throw arrowErr('Invalid argument error: LZ4 Frame compression does not support configurable compression levels');
     this.level = options.compressionLevel ?? 3;
     if (![8, 16, 32, 64].includes(this.alignment)) throw arrowErr('Invalid argument error: Alignment should be 8, 16, 32, or 64.');
     const { bytes, layouts } = schemaMessage(schema, this.alignment);

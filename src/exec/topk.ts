@@ -13,7 +13,8 @@ import { splitBatch } from './batches.ts';
 export type RawOrder = (a: Raw, b: Raw) => number;
 /** Orders values of a sort key. With `sql`, -0.0 equals 0.0 as in `<` and `=`; sorting puts it first. */
 export function rawOrder(k: PhysicalSortKey, type: DataType, sql = false): RawOrder {
-  const t = valueType(type), sign = k.descending ? -1 : 1, nulls = k.nullsFirst ? -1 : 1, values: RawOrder = isFloat(t) ? (sql ? cmpNum : cmpTotal) as RawOrder : (a, b) => cmpRaw(t, a, b);
+  const t = valueType(type), sign = k.descending ? -1 : 1, nulls = k.nullsFirst ? -1 : 1, inside = nulls === sign ? 1 : -1; // nulls inside nested values go where the outer ones go
+  const values: RawOrder = isFloat(t) ? (sql ? cmpNum : cmpTotal) as RawOrder : (a, b) => cmpRaw(t, a, b, inside, !sql);
   return (a, b) => (a === null || b === null ? (a === b ? 0 : a === null ? nulls : -nulls) : sign * values(a, b));
 }
 export const compareRows = (orders: readonly RawOrder[], n = orders.length) => (a: readonly Raw[], b: readonly Raw[]): number => {

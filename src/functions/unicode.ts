@@ -125,7 +125,7 @@ export const unicodeFunctions: readonly ScalarFunction[] = [
   textFunction('character_length', {
     aliases: ['length', 'char_length'], types: sig.coercible(implicitly(native.String, ['Any'], native.String, true)),
     returns: (t) => mapLeaf(t[0]!, lengthType), bind: () => charCount,
-    doc: { description: 'Gives the number of characters in a string.', syntax: 'character_length(str)', example: "character_length('Ångström') = 8" },
+    doc: { description: 'Returns the number of characters in a string.', syntax: 'character_length(str)', example: "character_length('Ångström') = 8" },
   }),
   textFunction('find_in_set', {
     types: exactEach(alike), returns: (t) => lengthType(t[0]!),
@@ -134,31 +134,31 @@ export const unicodeFunctions: readonly ScalarFunction[] = [
       list.split(',').forEach((x, i) => { if (!at.has(x)) at.set(x, i + 1); });
       return (s: string) => at.get(s) ?? 0;
     },
-    doc: { description: 'Gives the position, from 1, of a string in a comma-separated list, or 0 when it is not there.', syntax: 'find_in_set(str, strlist)', example: "find_in_set('b', 'a,b,c,d') = 2" },
+    doc: { description: 'Returns a value in the range of 1 to N if the string str is in the string list strlist consisting of N substrings.', syntax: 'find_in_set(str, strlist)', example: "find_in_set('b', 'a,b,c,d') = 2" },
   }),
   textFunction('initcap', {
     types: sig.coercible(STR_DICT), returns: same, bind: () => initcap,
-    doc: { description: 'Capitalizes the first character of each word and lowers the others. Anything that is not a letter or digit separates words.', syntax: 'initcap(str)', example: "initcap('apache datafusion') = 'Apache Datafusion'" },
+    doc: { description: 'Capitalizes the first character in each word in the input string. Words are delimited by non-alphanumeric characters.', syntax: 'initcap(str)', example: "initcap('apache datafusion') = 'Apache Datafusion'" },
   }),
   textFunction('left', {
     types: exactEach(int64), returns: same, bind: left,
-    doc: { description: 'Gives the first `n` characters of a string. A negative `n` leaves out that many characters at the end.', syntax: 'left(str, n)', example: "left('datafusion', 4) = 'data'" },
+    doc: { description: 'Returns a specified number of characters from the left side of a string.', syntax: 'left(str, n)', example: "left('datafusion', 4) = 'data'" },
   }),
-  pad('lpad', true, 'Fills the left side of a string up to `n` characters with another string (a space by default). Longer strings are cut on the right.'),
+  pad('lpad', true, 'Pads the left side of a string with another string to a specified string length.'),
   textFunction('reverse', {
     types: sig.coercible(implicitly(native.String, ['Any'], native.String, true)), returns: same, bind: () => reverse,
-    doc: { description: 'Reverses the order of the characters of a string.', syntax: 'reverse(str)', example: "reverse('datafusion') = 'noisufatad'" },
+    doc: { description: 'Reverses the character order of a string.', syntax: 'reverse(str)', example: "reverse('datafusion') = 'noisufatad'" },
   }),
   textFunction('right', {
     types: exactEach(int64), returns: same, bind: right,
-    doc: { description: 'Gives the last `n` characters of a string. A negative `n` leaves out that many characters at the start.', syntax: 'right(str, n)', example: "right('datafusion', 6) = 'fusion'" },
+    doc: { description: 'Returns a specified number of characters from the right side of a string.', syntax: 'right(str, n)', example: "right('datafusion', 6) = 'fusion'" },
   }),
-  pad('rpad', false, 'Fills the right side of a string up to `n` characters with another string (a space by default). Longer strings are cut.'),
+  pad('rpad', false, 'Pads the right side of a string with another string to a specified string length.'),
   textFunction('strpos', {
     aliases: ['instr', 'position'], types: sig.coercible(STR, STR), returns: (t) => lengthType(t[0]!),
     returnField: (a) => new Field('strpos', lengthType(a.types[0]!), a.fields.some((f) => f.nullable)),
     bind: (find: string) => (s: string) => { const i = s.indexOf(find); return i <= 0 || !astral(s) ? i + 1 : charCount(s.slice(0, i)) + 1; },
-    doc: { description: 'Gives the position, from 1, where a substring first occurs in a string, or 0 when it does not.', syntax: 'strpos(str, substr)', example: "strpos('datafusion', 'fus') = 5" },
+    doc: { description: 'Returns the starting position of a specified substring in a string. Positions begin at 1. If the substring does not exist in the string, the function returns 0.', syntax: 'strpos(str, substr)', example: "strpos('datafusion', 'fus') = 5" },
   }),
   {
     name: 'substr', aliases: ['substring'],
@@ -169,14 +169,16 @@ export const unicodeFunctions: readonly ScalarFunction[] = [
     // A dictionary with small keys might not have room for the new values.
     returnType: ({ types: [t] }) => (t!.kind === 'Dictionary' && !wideKey(t!.key) ? t!.value : t!),
     invoke(args, ctx): Datum { return mapBound(args, ctx, substr); },
-    doc: { description: 'Gives `length` characters of a string from a position counted from 1, or all that follow. A start before 1 uses up some of the length.', syntax: 'substr(str, start_pos[, length])', example: "substr('datafusion', 5, 3) = 'fus'", section: STRING_SECTION },
+    doc: { description: 'Extracts a substring of a specified number of characters from a specific starting position in a string.', syntax: 'substr(str, start_pos[, length])', example: "substr('datafusion', 5, 3) = 'fus'", section: STRING_SECTION },
   },
   textFunction('substr_index', {
     aliases: ['substring_index'], types: exactEach(alike, int64), returns: same, bind: substrIndex,
-    doc: { description: 'Gives what comes before the `count`-th occurrence of a delimiter. A negative count works from the end and gives what comes after.', syntax: 'substr_index(str, delim, count)', example: "substr_index('www.apache.org', '.', 2) = 'www.apache'" },
+    doc: { description: `Returns the substring from str before count occurrences of the delimiter delim.
+If count is positive, everything to the left of the final delimiter (counting from the left) is returned.
+If count is negative, everything to the right of the final delimiter (counting from the right) is returned.`, syntax: 'substr_index(str, delim, count)', example: "substr_index('www.apache.org', '.', 2) = 'www.apache'" },
   }),
   textFunction('translate', {
     types: exactEach(utf8, utf8), returns: same, bind: translate,
-    doc: { description: 'Replaces each character found in `from` by the one at the same position in `to`, or removes it when `to` is shorter.', syntax: 'translate(str, from, to)', example: "translate('twice', 'wic', 'her') = 'there'" },
+    doc: { description: 'Performs character-wise substitution based on a mapping.', syntax: 'translate(str, from, to)', example: "translate('twice', 'wic', 'her') = 'there'" },
   }),
 ];

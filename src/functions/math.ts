@@ -253,7 +253,8 @@ const nanvl: ScalarFunction = {
   name: 'nanvl',
   signature: signature(sig.oneOf(sig.coercible(f64OfExact, f64OfAny), sig.coercible(f64OfAny, f64OfExact), sig.exact(D.Float16, D.Float16), sig.exact(D.Float32, D.Float32), sig.exact(D.Float64, D.Float64))),
   returnType: ({ types: [a, b] }) => (a!.kind === b!.kind && (a!.kind === 'Float16' || a!.kind === 'Float32') ? a! : D.Float64),
-  doc: doc("Returns the first argument if it's not _NaN_. Returns the second argument otherwise.", 'nanvl(expression_x, expression_y)'),
+  doc: doc(`Returns the first argument if it's not _NaN_.
+Returns the second argument otherwise.`, 'nanvl(expression_x, expression_y)'),
   invoke([x, y], ctx) {
     if (x instanceof Scalar) return Number.isNaN(x.value) ? y! : x;
     const a = x!.plain(), src = a.data as NumData, n = ctx.n;
@@ -290,7 +291,7 @@ const log: ScalarFunction = {
     sig.coercible(exactly('Decimal')), sig.coercible(asFloat), sig.coercible(asFloat, exactly('Decimal')),
     sig.coercible(f16, f16), sig.coercible(f32, f32), sig.coercible(f64OfAny, f64OfAny))),
   returnType: (a) => logType(a.types),
-  doc: doc('Returns the base-x logarithm of a number. Can either provide a specified base, or if omitted then takes the base-10 of a number.', 'log(base, numeric_expression)\nlog(numeric_expression)'),
+  doc: { ...doc('Returns the base-x logarithm of a number. Can either provide a specified base, or if omitted then takes the base-10 of a number.', 'log(base, numeric_expression)\nlog(numeric_expression)'), args: ['base', 'numeric_expression'] },
   invoke(args, ctx) {
     const t = ctx.returnType;
     if (args.some((a) => a.type.kind === 'Null')) return Scalar.null(t);
@@ -385,7 +386,7 @@ const round: ScalarFunction = {
   signature: signature(sig.oneOf(
     sig.coercible(exactly('Decimal'), places), sig.coercible(exactly('Decimal')), sig.coercible(exactly('Integer'), places), sig.coercible(exactly('Integer')),
     sig.coercible(exactly(native.Float32), places), sig.coercible(exactly(native.Float32)), sig.coercible(f64OfAny, places), sig.coercible(f64OfAny))),
-  doc: doc('Rounds a number to the nearest integer, or to the given number of decimal places. Halves are rounded away from zero.', 'round(numeric_expression[, decimal_places])'),
+  doc: doc('Rounds a number to the nearest integer.', 'round(numeric_expression[, decimal_places])'),
   returnType(a) { return this.returnField!(a).type; },
   returnField(a) {
     const t = a.types[0]!, s = a.scalars[1];
@@ -485,7 +486,8 @@ const nullary = (volatility: Signature['volatility']): Signature => signature(si
 const pi: ScalarFunction = { name: 'pi', ordering: constant, signature: nullary('immutable'), returnType: () => D.Float64, invoke: () => Scalar.float64(Math.PI), doc: doc('Returns an approximate value of π.', 'pi()') };
 const random: ScalarFunction = {
   name: 'random', aliases: ['rand'], signature: nullary('volatile'), returnType: () => D.Float64,
-  doc: doc('Returns a random float value in the range [0, 1). Each row gets its own value.', 'random()'),
+  doc: doc(`Returns a random float value in the range [0, 1).
+The random seed is unique to each row.`, 'random()'),
   invoke(_, { n }) { const out = new Float64Array(n); for (let i = 0; i < n; i++) out[i] = Math.random(); return new Vector(D.Float64, n, out); },
 };
 
@@ -521,7 +523,10 @@ export const mathFunctions: readonly ScalarFunction[] = [
   unary('radians', 'Converts degrees to radians.', (x) => x * RAD, (x) => x * RAD32),
   random,
   round,
-  unary('signum', 'Returns the sign of a number: `-1` for negative numbers, `0` for zero and `1` for positive numbers.', (x) => (x > 0 ? 1 : x < 0 ? -1 : x === 0 ? 0 : x)),
+  unary('signum', `Returns the sign of a number.
+Negative numbers return \`-1\`.
+Zero returns \`0\`.
+Positive numbers return \`1\`.`, (x) => (x > 0 ? 1 : x < 0 ? -1 : x === 0 ? 0 : x)),
   unary('sin', 'Returns the sine of a number.', Math.sin),
   unary('sinh', 'Returns the hyperbolic sine of a number.', Math.sinh),
   sqrt,

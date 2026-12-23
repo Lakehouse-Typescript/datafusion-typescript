@@ -80,10 +80,12 @@ export async function testContext(file: string): Promise<TestContext> {
   const config = new Config();
   config.set('datafusion.execution.target_partitions', '4');
   config.set('datafusion.execution.parquet.created_by', 'datafusion');
-  if (file.startsWith('spark/')) config.set('datafusion.sql_parser.dialect', 'Spark');
+  const spark = file.startsWith('spark/');
+  if (spark) config.set('datafusion.sql_parser.dialect', 'Spark');
   const state = new SessionState(config), engine = new Engine(state), main = state.catalogs.get('datafusion')!, folders: string[] = [];
   const add = (name: string, t: TableProvider): void => { main.schema('public')!.register!(name, t); };
   const folder = (): string => { const d = mkdtempSync(join(tmpdir(), 'datafusion-slt-')); folders.push(d); return d; };
+  if (spark) state.useSparkFunctions();
   for (const f of countingFunctions()) state.functions.scalar.add(f);
   switch (file) {
     case 'statistics_registry.slt':

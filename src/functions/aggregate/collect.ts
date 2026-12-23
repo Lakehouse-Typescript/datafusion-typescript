@@ -100,7 +100,8 @@ export const arrayAgg: AggregateFunction = {
   stateTypes: (a) => [a.returnField.type],
   orderSensitive: true,
   nullTreatment: true,
-  doc: doc('General', 'Returns an array created from the expression elements. If ordering is required, elements are inserted in the specified order.', 'array_agg(expression [ORDER BY expression])'),
+  doc: doc('General', `Returns an array created from the expression elements. If ordering is required, elements are inserted in the specified order.
+This aggregation function can only mix DISTINCT and ORDER BY if the ordering expression is exactly the same as the argument expression.`, 'array_agg(expression [ORDER BY expression])'),
 };
 
 class StringAgg implements Accumulator {
@@ -135,8 +136,8 @@ export const stringAgg: AggregateFunction = {
   },
   stateTypes: () => [D.LargeUtf8],
   orderSensitive: true,
-  doc: doc('General', 'Concatenates the values of string expressions and places separator values between them. If ordering is required, strings are concatenated in the specified order.',
-    'string_agg([DISTINCT] expression, delimiter [ORDER BY expression])'),
+  doc: doc('General', 'Concatenates the values of string expressions and places separator values between them. If ordering is required, strings are concatenated in the specified order. This aggregation function can only mix DISTINCT and ORDER BY if the ordering expression is exactly the same as the first argument expression.',
+    'string_agg([DISTINCT] expression, delimiter [ORDER BY expression])', ['expression', 'delimiter']),
 };
 
 class NthValue implements Accumulator {
@@ -370,7 +371,7 @@ export const percentileCont: AggregateFunction = {
     const descending = e.orderBy.length > 0 && !e.orderBy[0]!.asc;
     return e.with({ func: (p.value.value === 0) !== descending ? min : max, args: [e.args[0]!], orderBy: [] });
   },
-  doc: doc('General', 'Returns the exact percentile of input values, interpolating between values if needed.', 'percentile_cont(percentile) WITHIN GROUP (ORDER BY expression)'),
+  doc: doc('General', 'Returns the exact percentile of input values, interpolating between values if needed.', 'percentile_cont(percentile) WITHIN GROUP (ORDER BY expression)', ['expression', 'percentile']),
 };
 export const median: AggregateFunction = {
   name: 'median',

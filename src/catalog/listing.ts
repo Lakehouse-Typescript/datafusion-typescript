@@ -10,6 +10,7 @@ import { EmptyExec } from '../exec/basic.ts';
 import { FileGroup, PartitionedFile, groupByOrder, groupStatistics, splitByPartition, splitFiles } from '../exec/file-group.ts';
 import { FileScan, TableSchema } from '../exec/file-scan.ts';
 import { GlobalLimitExec } from '../exec/limit.ts';
+import { checkInsert } from '../exec/sink.ts';
 import { DataSourceExec } from '../exec/source.ts';
 import type { Constraint } from '../logical/deps.ts';
 import { type Expr, type SortKey, walk } from '../logical/expr.ts';
@@ -20,7 +21,7 @@ import { planExpr, planSortKey } from '../physical/expr-planner.ts';
 import { type Partitioning, RangePartitioning } from '../physical/partitioning.ts';
 import type { ExecutionPlan, SessionState } from '../physical/plan.ts';
 import { type Statistics, isKnownEmpty, unknownStatistics } from '../physical/statistics.ts';
-import { notImpl, planErr } from '../util/errors.ts';
+import { planErr } from '../util/errors.ts';
 import type { FilterSupport, ScanRequest, TableProvider } from './provider.ts';
 import { type TableUrl, storeOf } from './url.ts';
 
@@ -258,5 +259,13 @@ export class ListingTable implements TableProvider {
     const all = await this.format.source(this.columns, state, first, store), source = projection === null ? all : all.withProjection(projection.map((i) => ({ expr: new Column(this.schema.fields[i]!.name, i), name: this.schema.fields[i]!.name })));
     return new DataSourceExec(new FileScan({ ...o, source, store, compression: this.format.compression ?? 'uncompressed' }));
   }
-  async insertInto(): Promise<ExecutionPlan> { throw notImpl('Inserting into files'); }
+  async insertInto(state: SessionState, input: ExecutionPlan, op: 'append' | 'overwrite' | 'replace'): Promise<ExecutionPlan> {
+    checkInsert(this.schema, input.schema);
+    const target = this.urls[0]!;
+    if (!target.isCollection) throw planErr('Inserting into a ListingTable backed by a single file is not supported, URL is possibly missing a trailing `/`. To append to an existing file use StreamTable, e.g. by using CREATE UNBOUNDED EXTERNAL TABLE');
+    const existing = new FileGroup(await partitionedFiles(state, target, [], this.extension, this.partitionColumns));
+    return this.format.planWrite(input, state, op, {
+      existing, target, store: () => storeOf(state, target), schema: this.schema, partitionBy: this.partitionColumns.map((c) => c.name), keepPartitionColumns: state.config.bool('execution.keep_partition_by_columns'), extension: this.format.extension, single: false,
+    }, this.orderings(state, [])[0] ?? null);
+  }
 }

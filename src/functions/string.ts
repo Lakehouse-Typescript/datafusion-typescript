@@ -362,7 +362,7 @@ const CONCAT: ScalarFunction = {
   returnType: (a) => a.types[0]!,
   simplify: simplerConcat,
   invoke: (args, ctx) => concatWith(new Scalar(ctx.returnType, storageOf(ctx.returnType) === 'bin' ? EMPTY_BYTES : ''), args, ctx),
-  doc: { description: 'Joins its arguments into one string. Nulls are skipped.', syntax: 'concat(str[, ..., str_n])', example: "concat('data', 'f', 'us', 'ion') = 'datafusion'", section: STRING_SECTION },
+  doc: { description: 'Concatenates multiple strings together.', syntax: 'concat(str[, ..., str_n])', example: "concat('data', 'f', 'us', 'ion') = 'datafusion'", section: STRING_SECTION },
 };
 const CONCAT_WS: ScalarFunction = {
   name: 'concat_ws', signature: signature(sig.userDefined),
@@ -370,69 +370,69 @@ const CONCAT_WS: ScalarFunction = {
   returnType: (a) => a.types[0]!,
   simplify: ([sep, ...args]) => simplerConcatWs(sep!, args),
   invoke: ([sep, ...args], ctx) => concatWith(sep!, args, ctx),
-  doc: { description: 'Joins strings with a separator between them. Nulls are skipped, and a null separator gives null.', syntax: 'concat_ws(separator, str[, ..., str_n])', example: "concat_ws('_', 'data', 'fusion') = 'data_fusion'", section: STRING_SECTION },
+  doc: { description: 'Concatenates multiple strings together with a specified separator.', syntax: 'concat_ws(separator, str[, ..., str_n])', example: "concat_ws('_', 'data', 'fusion') = 'data_fusion'", section: STRING_SECTION },
 };
 export const stringFunctions: readonly ScalarFunction[] = [
   textFunction('ascii', {
     types: sig.coercible(STR_DICT), returns: (t) => mapLeaf(t[0]!, () => D.Int32), bind: () => (s: string) => s.codePointAt(0) ?? 0,
-    doc: { description: 'Gives the Unicode code point of the first character of a string, or 0 for an empty string.', syntax: 'ascii(str)', example: "ascii('abc') = 97" },
+    doc: { description: 'Returns the first Unicode scalar value of a string.', syntax: 'ascii(str)', example: "ascii('abc') = 97" },
   }),
   textFunction('bit_length', {
     types: sig.coercible(STR_DICT), returns: (t) => mapLeaf(t[0]!, lengthType), bind: () => (s: string) => Buffer.byteLength(s) * 8,
-    doc: { description: 'Gives the number of bits a string takes in UTF-8.', syntax: 'bit_length(str)', example: "bit_length('datafusion') = 80" },
+    doc: { description: 'Returns the bit length of a string.', syntax: 'bit_length(str)', example: "bit_length('datafusion') = 80" },
   }),
-  trim('btrim', true, true, 'Removes the given characters from both ends of a string. Spaces are removed when none are given.', ['trim']),
+  trim('btrim', true, true, 'Trims the specified trim string from the start and end of a string. If no trim string is provided, all spaces are removed from the start and end of the input string.', ['trim']),
   {
     name: 'chr', signature: signature(sig.uniform(1, D.Int64)), returnType: () => D.Utf8,
     invoke: ([code]) => mapValues(code!, D.Utf8, (v: Int) => {
       if (v < 0 || v > 0x10ffff || (v >= 0xd800 && v <= 0xdfff)) throw execErr(`invalid Unicode scalar value: ${v}`);
       return String.fromCodePoint(Number(v));
     }),
-    doc: { description: 'Gives the character with the given Unicode code point.', syntax: 'chr(expression)', example: "chr(128640) = '🚀'", section: STRING_SECTION },
+    doc: { description: 'Returns a string containing the character with the specified Unicode scalar value.', syntax: 'chr(expression)', example: "chr(128640) = '🚀'", section: STRING_SECTION },
   },
   CONCAT,
   CONCAT_WS,
   textFunction('contains', {
     types: sig.coercible(STR, STR), returns: bool, bind: (find: string) => (s: string) => s.includes(find),
-    doc: { description: 'Tests whether a string contains another. Letter case matters.', syntax: 'contains(str, search_str)', example: "contains('the quick brown fox', 'row') = true" },
+    doc: { description: 'Return true if search_str is found within string (case-sensitive).', syntax: 'contains(str, search_str)', example: "contains('the quick brown fox', 'row') = true" },
   }),
   textFunction('ends_with', {
     types: sig.coercible(STR, STR), returns: bool, bind: (find: string) => (s: string) => s.endsWith(find),
-    doc: { description: 'Tests whether a string ends with another.', syntax: 'ends_with(str, substr)', example: "ends_with('datafusion', 'soin') = false" },
+    doc: { description: 'Tests if a string ends with a substring.', syntax: 'ends_with(str, substr)', example: "ends_with('datafusion', 'soin') = false" },
   }),
   textFunction('levenshtein', {
     types: sig.coercible(STR, STR), returns: (t) => lengthType(stringCoercion(t[0]!, t[1]!)!), bind: (b: string) => (a: string) => levenshtein(a, b),
-    doc: { description: 'Gives the number of single-character edits that turn one string into the other (Levenshtein distance).', syntax: 'levenshtein(str1, str2)', example: "levenshtein('kitten', 'sitting') = 3" },
+    doc: { description: 'Returns the [`Levenshtein distance`](https://en.wikipedia.org/wiki/Levenshtein_distance) between the two given strings.', syntax: 'levenshtein(str1, str2)', example: "levenshtein('kitten', 'sitting') = 3" },
   }),
   textFunction('lower', {
     types: sig.coercible(STR_DICT), returns: same, returnField: caseField('lower'), bind: () => (s: string) => s.toLowerCase(),
-    doc: { description: 'Converts a string to lower case.', syntax: 'lower(str)', example: "lower('Ångström') = 'ångström'" },
+    doc: { description: 'Converts a string to lower-case.', syntax: 'lower(str)', example: "lower('Ångström') = 'ångström'" },
   }),
-  trim('ltrim', true, false, 'Removes the given characters from the start of a string. Spaces are removed when none are given.'),
+  trim('ltrim', true, false, 'Trims the specified trim string from the beginning of a string. If no trim string is provided, spaces are removed from the start of the input string.'),
   textFunction('octet_length', {
     types: sig.oneOf(sig.coercible(STR_DICT), sig.coercible(exactly('Binary', true))), returns: (t) => mapLeaf(t[0]!, lengthType),
     bind: () => (s: string | Uint8Array) => (typeof s === 'string' ? Buffer.byteLength(s) : s.length),
-    doc: { description: 'Gives the length of a string (in UTF-8) or of binary data, in bytes.', syntax: 'octet_length(str)', example: "octet_length('Ångström') = 10" },
+    doc: { description: 'Returns the length of a string or binary in bytes.', syntax: 'octet_length(str)', example: "octet_length('Ångström') = 10" },
   }),
   textFunction('overlay', {
     types: sig.oneOf(...OVERLAY.map((t) => sig.exact(t, t, D.Int64, D.Int64)), ...OVERLAY.map((t) => sig.exact(t, t, D.Int64))),
     returns: (t) => plainText(t[0]!), bind: overlay,
-    doc: { description: 'Replaces `count` characters of a string, starting at `pos`, by another string. The default count is the length of the replacement.', syntax: 'overlay(str PLACING substr FROM pos [FOR count])', example: "overlay('Txxxxas' placing 'hom' from 2 for 4) = 'Thomas'" },
+    doc: { description: 'Returns the string which is replaced by another string from the specified position and specified count length.', syntax: 'overlay(str PLACING substr FROM pos [FOR count])', args: ['str', 'substr', 'pos', 'count'], example: "overlay('Txxxxas' placing 'hom' from 2 for 4) = 'Thomas'" },
   }),
   {
     name: 'repeat', signature: signature(sig.coercible(STR, INT64)), returnType: (a) => (a.types[0]!.kind === 'Utf8View' ? D.Utf8View : plainText(a.types[0]!)),
     invoke: (args, ctx) => mapBound(args, ctx, repeater(ctx.returnType.kind === 'LargeUtf8' ? 9223372036854775807n : BigInt(MAX_I32))),
-    doc: { description: 'Repeats a string `n` times. Zero or less gives an empty string.', syntax: 'repeat(str, n)', example: "repeat('data', 3) = 'datadatadata'", section: STRING_SECTION },
+    doc: { description: 'Returns a string with an input string repeated a specified number.', syntax: 'repeat(str, n)', example: "repeat('data', 3) = 'datadatadata'", section: STRING_SECTION },
   },
   textFunction('replace', {
     types: sig.coercible(STR, STR, STR), returns: (t) => plainText(stringCoercion(stringCoercion(t[0]!, t[1]!)!, t[2]!)!),
     bind(from: string, to: string) { const by = to.replaceAll('$', '$$$$'); return from === '' ? (s: string) => s : (s: string) => s.replaceAll(from, by); },
-    doc: { description: 'Replaces every occurrence of a substring.', syntax: 'replace(str, substr, replacement)', example: "replace('ABabbaBA', 'ab', 'cd') = 'ABcdbaBA'" },
+    doc: { description: 'Replaces all occurrences of a specified substring in a string with a new substring.', syntax: 'replace(str, substr, replacement)', example: "replace('ABabbaBA', 'ab', 'cd') = 'ABcdbaBA'" },
   }),
-  trim('rtrim', false, true, 'Removes the given characters from the end of a string. Spaces are removed when none are given.'),
+  trim('rtrim', false, true, 'Trims the specified trim string from the end of a string. If no trim string is provided, all spaces are removed from the end of the input string.'),
   textFunction('split_part', {
     types: sig.coercible(STR, STR, INT64), returns: (t) => (t[0]!.kind === 'Utf8View' ? D.Utf8View : plainText(t[0]!)), bind: splitPart,
-    doc: { description: 'Splits a string at a delimiter and gives the part at a position, counted from 1. Negative positions count from the end.', syntax: 'split_part(str, delimiter, pos)', example: "split_part('1.2.3.4.5', '.', 3) = '3'" },
+    doc: { description: 'Splits a string based on a specified delimiter and returns the substring in the specified position.', syntax: 'split_part(str, delimiter, pos)', example: "split_part('1.2.3.4.5', '.', 3) = '3'" },
   }),
   textFunction('starts_with', {
     types: sig.coercible(STR, STR), returns: bool, bind: (find: string) => (s: string) => s.startsWith(find),
@@ -443,20 +443,20 @@ export const stringFunctions: readonly ScalarFunction[] = [
       const t = stringCoercion(from, D.Utf8) ?? binaryToString(from, D.Utf8);
       return t === null ? null : new LikeExpr(typeEquals(from, t) ? s! : s!.cast(t), t.kind === 'Utf8' ? pattern : pattern.cast(t), false, null, false);
     },
-    doc: { description: 'Tests whether a string starts with another.', syntax: 'starts_with(str, substr)', example: "starts_with('datafusion', 'data') = true" },
+    doc: { description: 'Tests if a string starts with a substring.', syntax: 'starts_with(str, substr)', example: "starts_with('datafusion', 'data') = true" },
   }),
   {
     name: 'to_hex', signature: signature(sig.coercible(exactly('Integer'))), returnType: () => D.Utf8,
     invoke: ([v], ctx) => (v!.type.kind === 'Null' ? nulls(D.Utf8, [v!], ctx) : mapValues(v!, D.Utf8, hex)),
-    doc: { description: 'Writes an integer in hexadecimal. Negative numbers are shown in 64-bit two\'s complement.', syntax: 'to_hex(int)', example: "to_hex(12345689) = 'bc6159'", section: STRING_SECTION },
+    doc: { description: 'Converts an integer to a hexadecimal string.', syntax: 'to_hex(int)', example: "to_hex(12345689) = 'bc6159'", section: STRING_SECTION },
   },
   textFunction('upper', {
     types: sig.coercible(STR_DICT), returns: same, returnField: caseField('upper'), bind: () => (s: string) => s.toUpperCase(),
-    doc: { description: 'Converts a string to upper case.', syntax: 'upper(str)', example: "upper('dataFusion') = 'DATAFUSION'" },
+    doc: { description: 'Converts a string to upper-case.', syntax: 'upper(str)', example: "upper('dataFusion') = 'DATAFUSION'" },
   }),
   {
     name: 'uuid', signature: signature(sig.nullary, 'volatile'), returnType: () => D.Utf8,
     invoke: (_, ctx) => { const out = new Array<string>(ctx.n); for (let i = 0; i < out.length; i++) out[i] = randomUUID(); return new Vector(D.Utf8, ctx.n, out); },
-    doc: { description: 'Gives a new random UUID (version 4) for every row.', syntax: 'uuid()', section: STRING_SECTION },
+    doc: { description: 'Returns [`UUID v4`](https://en.wikipedia.org/wiki/Universally_unique_identifier#Version_4_%28random%29) string value which is unique per row.', syntax: 'uuid()', section: STRING_SECTION },
   },
 ];

@@ -197,7 +197,7 @@ function cosine(a: Float64Array, s: number, b: Float64Array, t: number, len: num
   return Math.max(0, Math.min(2, 1 - sim));
 }
 
-const normalize = fn('array_normalize', ['list_normalize'], 'Divides every element by the length (Euclidean norm) of the list. Null when an element is null or the norm is zero.', 'array_normalize(array)', {
+const normalize = fn('array_normalize', ['list_normalize'], 'Returns the L2-normalized vector for the input numeric array, computed as `array[i] / sqrt(sum(array[i]^2))` per element. Returns NULL if the input is NULL, contains NULL elements, or has zero magnitude (all elements are zero). Returns an empty array for an empty input array.', 'array_normalize(array)', {
   coerceTypes(types) { checkCount('array_normalize', types, 1); return [coerceOne('array_normalize', types[0]!)]; },
   returnType: ({ types }) => types[0]!,
   invoke: kernel(([a], n, ctx) => {
@@ -220,7 +220,7 @@ const normalize = fn('array_normalize', ['list_normalize'], 'Divides every eleme
   }),
 });
 
-const scale = fn('array_scale', ['list_scale'], 'Multiplies every element of a list by a number.', 'array_scale(array, scalar)', {
+const scale = fn('array_scale', ['list_scale'], 'Returns a new array with each element of the input array multiplied by a scalar value, computed as `array[i] * scalar`. Returns NULL if the input row is NULL or the scalar is NULL. If a NULL element appears in the input array at position `i`, the result element at position `i` is NULL. Returns an empty array for an empty input array.', 'array_scale(array, scalar)', {
   coerceTypes(types) {
     checkCount('array_scale', types, 2);
     const [a, b] = types as [DataType, DataType];
@@ -252,14 +252,14 @@ function coerceDistance(types: readonly DataType[]): DataType[] {
 }
 
 export const arrayMathFunctions: readonly ScalarFunction[] = [
-  fold('array_sum', 'list_sum', 'Adds up the elements of a list, skipping nulls. Null when there is nothing to add.', 0, (a, x) => a + x, (a) => a),
-  fold('array_avg', 'list_avg', 'Averages the elements of a list, skipping nulls. Null when there is nothing to average.', 0, (a, x) => a + x, (a, c) => a / c),
-  fold('array_product', 'list_product', 'Multiplies the elements of a list, skipping nulls. Null when there is nothing to multiply.', 1, (a, x) => a * x, (a) => a),
+  fold('array_sum', 'list_sum', 'Returns the sum of the elements of the input array, computed as `array[0] + array[1] + ...`. NULL elements are skipped (per SQL aggregate convention). Returns NULL if the input row is NULL, every element is NULL, or the array is empty.', 0, (a, x) => a + x, (a) => a),
+  fold('array_avg', 'list_avg', 'Returns the arithmetic mean (sum divided by count) of the elements of the input array. NULL elements are skipped (per SQL aggregate convention) and excluded from the count. Returns NULL if the input row is NULL, every element is NULL, or the array is empty.', 0, (a, x) => a + x, (a, c) => a / c),
+  fold('array_product', 'list_product', 'Returns the product of the elements in the input numeric array. NULL elements inside the array are skipped (matching SQL aggregate convention). Returns NULL if the input is NULL, every element is  NULL, or the array is empty. The result is always returned as `Float64`.', 1, (a, x) => a * x, (a) => a),
   normalize,
   scale,
-  zipWith('array_add', 'list_add', 'Adds two lists of equal length element by element.', (a, b) => a + b),
-  zipWith('array_subtract', 'list_subtract', 'Subtracts the second list from the first, element by element.', (a, b) => a - b),
-  measure('array_distance', ['list_distance'], 'Euclidean distance between two lists of equal length.', coerceDistance, () => 'Both arrays must have the same length', distance),
-  measure('inner_product', ['dot_product'], 'Dot product of two lists of equal length.', (t) => coercePair('inner_product', t), sameLength('inner_product'), dot),
-  measure('cosine_distance', [], 'Cosine distance (1 minus the cosine of the angle) between two lists of equal length. Null when either has no length.', (t) => coercePair('cosine_distance', t), sameLength('cosine_distance'), cosine),
+  zipWith('array_add', 'list_add', 'Returns the element-wise sum of two numeric arrays of equal length, computed as `array1[i] + array2[i]` per position. NULL is propagated per element: if either input element at position `i` is NULL, the corresponding output element is NULL (positions are preserved). Returns NULL if either entire input array is NULL. Errors if the per-row lengths differ. Returns an empty array if both inputs are empty.', (a, b) => a + b),
+  zipWith('array_subtract', 'list_subtract', 'Returns the element-wise difference of two numeric arrays of equal length, computed as `array1[i] - array2[i]` per position. NULL is propagated per element: if either input element at position `i` is NULL, the corresponding output element is NULL (positions are preserved). Returns NULL if either entire input array is NULL. Errors if the per-row lengths differ. Returns an empty array if both inputs are empty.', (a, b) => a - b),
+  measure('array_distance', ['list_distance'], 'Returns the Euclidean distance between two one-dimensional input arrays of equal length.', coerceDistance, () => 'Both arrays must have the same length', distance),
+  measure('inner_product', ['dot_product'], 'Returns the inner product (dot product) of two input arrays of equal length, computed as `sum(array1[i] * array2[i])`. Returns NULL if either array is NULL or contains NULL elements. Returns 0.0 for two empty arrays.', (t) => coercePair('inner_product', t), sameLength('inner_product'), dot),
+  measure('cosine_distance', [], 'Returns the cosine distance between two input arrays of equal length. The cosine distance is defined as 1 - cosine_similarity, i.e. `1 - dot(a,b) / (||a|| * ||b||)`. Returns NULL if either array is NULL or contains only zeros.', (t) => coercePair('cosine_distance', t), sameLength('cosine_distance'), cosine),
 ];

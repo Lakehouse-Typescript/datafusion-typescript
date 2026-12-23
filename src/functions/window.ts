@@ -69,7 +69,7 @@ const ntile: WindowFunction = {
       },
     };
   },
-  doc: { section: 'Ranking Functions', description: 'Integer ranging from 1 to the argument value, dividing the partition as equally as possible.', syntax: 'ntile(expression)' },
+  doc: { section: 'Ranking Functions', description: 'Integer ranging from 1 to the argument value, dividing the partition as equally as possible', syntax: 'ntile(expression)' },
 };
 
 /** Positions of the valid rows, and how many come before each row. */
@@ -220,11 +220,11 @@ const nthValue: WindowFunction = nth('nth_value', nthPosition, () => nthValue, '
 export const windowFunctions: readonly WindowFunction[] = [
   ranking('row_number', D.UInt64, 'Number of the current row within its partition, counting from 1.',
     ({ partStart }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = i - partStart[i]! + 1; }),
-  ranking('rank', D.UInt64, 'Returns the rank of the current row within its partition, allowing gaps between ranks. It skips ranks for identical values.',
+  ranking('rank', D.UInt64, 'Returns the rank of the current row within its partition, allowing gaps between ranks. This function provides a ranking similar to `row_number`, but skips ranks for identical values.',
     ({ partStart, peerStart }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = peerStart[i]! - partStart[i]! + 1; }),
-  ranking('dense_rank', D.UInt64, 'Returns the rank of the current row without gaps: consecutive ranks are assigned even for identical values.',
+  ranking('dense_rank', D.UInt64, 'Returns the rank of the current row without gaps. This function ranks rows in a dense manner, meaning consecutive ranks are assigned even for identical values.',
     ({ peerIndex }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = peerIndex[i]! + 1; }),
-  ranking('percent_rank', D.Float64, 'Returns the percentage rank of the current row within its partition: a value from 0 to 1 computed as `(rank - 1) / (total_rows - 1)`.',
+  ranking('percent_rank', D.Float64, 'Returns the percentage rank of the current row within its partition. The value ranges from 0 to 1 and is computed as `(rank - 1) / (total_rows - 1)`.',
     ({ partStart, partEnd, peerStart }, from, to, out) => { for (let i = from; i < to; i++) { const s = partStart[i]!; out[i - from] = (peerStart[i]! - s) / Math.max(partEnd[i]! - s - 1, 1); } }),
   ranking('cume_dist', D.Float64, 'Relative rank of the current row: (number of rows preceding or peer with the current row) / (total rows).',
     ({ partStart, partEnd, peerEnd }, from, to, out) => { for (let i = from; i < to; i++) { const s = partStart[i]!; out[i - from] = (peerEnd[i]! - s) / (partEnd[i]! - s); } }),

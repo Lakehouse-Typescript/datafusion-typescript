@@ -37,7 +37,7 @@ function firstMatch(order: KeyOrder, row: number, lo: number, hi: number, onEqua
 }
 /** The position of the value that sorts first, or null if all are null. */
 function extremeRow(v: Vector, descending: boolean): number | null {
-  const order = keyOrder([v], [v], [{ descending, nullsFirst: false }], true), valid = v.nullCount === 0 ? null : v.validBytes();
+  const order = keyOrder([v], [v], [{ descending, nullsFirst: !descending }], true), valid = v.nullCount === 0 ? null : v.validBytes();
   let best = -1;
   for (let i = 0; i < v.length; i++) if (valid === null || valid[i] === 1) if (best < 0 || order(i, best) < 0) best = i;
   return best < 0 ? null : best;
@@ -108,7 +108,7 @@ async function extreme(plan: PiecewiseMergeJoinExec, ctx: TaskContext, m: JoinMe
     const keys = on[0].column(batch), i = extremeRow(keys, descending);
     if (i === null) continue;
     const next = keys.slice(i, 1);
-    if (best === null || keyOrder([next], [best], [{ descending, nullsFirst: false }], true)(0, 0) < 0) best = next;
+    if (best === null || keyOrder([next], [best], [{ descending, nullsFirst: !descending }], true)(0, 0) < 0) best = next;
   }
   if (m !== null && best !== null) m.buildMemory.value += best.byteSize();
   return best === null ? null : Scalar.fromVector(best, 0);

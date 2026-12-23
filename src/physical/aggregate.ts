@@ -204,7 +204,7 @@ export class AggregateFunctionExpr {
   /** Columns that hold the state between the steps of a computation. */
   get stateFields(): Field[] {
     const t = this.traits, shape = this.shape(true), types = stateTypesFor(this.func, this.accumulatorArgs(NO_SESSION), shape), of = (x: string): string => `${this.func === builtIn('nth_value') ? this.func.name : this.name}[${x}]`;
-    if (shape.distinct) return [new Field(of(t.distinct?.[0] ?? `${this.func.name} distinct`), types[0]!, t.distinct?.[1] ?? true)];
+    if (shape.distinct) return types.map((x, i) => new Field(of(i === 1 ? 'percentile' : t.distinct?.[0] ?? `${this.func.name} distinct`), x, t.distinct?.[1] ?? true));
     const ordered = this.func.orderSensitive === true && this.orderBy.length > 0;
     if (ordered) { const list = this.func === builtIn('string_agg') ? 'array_agg' : this.func.name; return [new Field(of(list), types[0]!, list !== 'nth_value'), new Field(of(`${list}_orderings`), types[1]!, false)]; }
     let names = t.state ?? types.map((_, i) => (types.length === 1 ? 'value' : `value_${i}`));

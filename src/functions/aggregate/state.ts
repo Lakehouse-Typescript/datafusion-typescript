@@ -50,5 +50,5 @@ export const counts = (c: Float64Array, n: number, type: DataType = D.UInt64): V
 /** A Float64 column of the first `n` entries. */
 export const doubles = (d: Float64Array, n: number): Vector => new Vector(D.Float64, n, d.slice(0, n));
 
-export const doc = (section: 'General' | 'Statistical' | 'Approximate', description: string, syntax: string): FunctionDoc => ({ description, syntax, section: `${section} Functions` });
+export const doc = (section: 'General' | 'Statistical' | 'Approximate', description: string, syntax: string, args?: readonly string[]): FunctionDoc => ({ description, syntax, section: `${section} Functions`, ...(args !== undefined && { args }) });
 export const noDistinct = (a: AggregateArgs, name: string): void => { if (a.distinct) throw notImpl(`${name.toUpperCase()}(DISTINCT) aggregations are not available`); };

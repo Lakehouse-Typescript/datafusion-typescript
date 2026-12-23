@@ -55,6 +55,6 @@ export async function* runNestedLoop(plan: NestedLoopJoinExec, partition: number
   }
   out.finish();
   for (let r = out.take(); r !== null; r = out.take()) yield count(r);
-  // The original sends a batch without rows then, which its metrics count.
-  if (rows === 0 && ctx.analyze) yield RecordBatch.empty(schema);
+  // The original sends a batch without rows then. It shows in metrics and as a batch of a table that is made from the result.
+  if (rows === 0) yield RecordBatch.empty(schema);
 }

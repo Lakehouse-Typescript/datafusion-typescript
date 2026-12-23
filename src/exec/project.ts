@@ -60,8 +60,8 @@ export class ProjectionExec extends ExecutionPlan {
     return r === null ? null : { plan: this.rebuild([r.plan]), exact: r.exact };
   }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-    const { exprs, out } = this;
-    for await (const b of this.input.execute(partition, ctx)) yield projectBatch(exprs, out, b);
+    const { exprs, out } = this, metrics = ctx.analyze ? ctx.metrics(this) : null, times = metrics === null ? null : exprs.map((_, i) => metrics.time(`expr_${i}_eval_time`, partition));
+    for await (const b of this.input.execute(partition, ctx)) yield projectBatch(exprs, out, b, times);
   }
 }
 /** The same projection over another input. */

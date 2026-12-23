@@ -91,18 +91,18 @@ const BINARY = exactly(native.Binary), HASH_SIGNATURE = signature(sig.oneOf(sig.
 const SECTION = 'Hashing Functions';
 const sha = (bits: number): ScalarFunction => ({
   name: `sha${bits}`, signature: HASH_SIGNATURE, returnType: () => D.Binary, invoke: ([x]) => mapValues(x!, D.Binary, HASHES[`sha${bits}`]!),
-  doc: { description: `Gives the SHA-${bits} hash of a string or of binary data.`, syntax: `sha${bits}(expression)`, section: SECTION },
+  doc: { description: `Computes the SHA-${bits} hash of a binary string.`, syntax: `sha${bits}(expression)`, section: SECTION },
 });
 
 export const cryptoFunctions: readonly ScalarFunction[] = [
   {
     name: 'digest', signature: signature(sig.oneOf(sig.coercible(STR, STR), sig.coercible(BINARY, STR))), returnType: () => D.Binary,
     invoke: ([x, algorithm]) => mapValues(x!, D.Binary, hashOf(algorithm!)),
-    doc: { description: 'Gives the hash of a string or of binary data. The algorithm is a constant: md5, sha224, sha256, sha384, sha512, blake2s, blake2b or blake3.', syntax: 'digest(expression, algorithm)', example: "digest('foo', 'sha256')", section: SECTION },
+    doc: { description: 'Computes the binary hash of an expression using the specified algorithm.', syntax: 'digest(expression, algorithm)', example: "digest('foo', 'sha256')", section: SECTION },
   },
   {
     name: 'md5', signature: HASH_SIGNATURE, returnType: () => D.Utf8View, invoke: ([x]) => mapValues(x!, D.Utf8View, (v: Input) => hash('md5', v, 'hex')),
-    doc: { description: 'Gives the MD5 hash of a string or of binary data in hexadecimal.', syntax: 'md5(expression)', example: "md5('foo') = 'acbd18db4cc2f85cedef654fccc4a4d8'", section: SECTION },
+    doc: { description: 'Computes an MD5 128-bit checksum for a string expression.', syntax: 'md5(expression)', example: "md5('foo') = 'acbd18db4cc2f85cedef654fccc4a4d8'", section: SECTION },
   },
   ...[224, 256, 384, 512].map(sha),
 ];

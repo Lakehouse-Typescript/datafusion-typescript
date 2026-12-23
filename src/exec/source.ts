@@ -22,6 +22,8 @@ export abstract class DataSource {
   abstract readonly partitioning: Partitioning;
   /** Gives other work a turn by itself. */
   readonly cooperative: boolean = false;
+  /** Whether EXPLAIN ANALYZE shows the rows and the time of the scan. */
+  readonly measured: boolean = false;
   readonly fetch: number | null = null;
   abstract display(format: DisplayFormat): string;
   abstract statistics(partition: number | null): Statistics;
@@ -44,6 +46,7 @@ export class DataSourceExec extends ExecutionPlan {
   constructor(source: DataSource, constraints: readonly Constraint[] | null = null) { super(); this.source = source; this.fetch = source.fetch; this.constraints = constraints; }
   get children(): readonly ExecutionPlan[] { return []; }
   withChildren(): ExecutionPlan { return this; }
+  protected override get measured(): boolean { return this.source.measured; }
   private over(source: DataSource): DataSourceExec { return new DataSourceExec(source); }
   protected computeProperties(): PlanProperties {
     const { source: s, constraints } = this;

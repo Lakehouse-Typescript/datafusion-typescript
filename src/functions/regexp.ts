@@ -11,8 +11,7 @@ import { STR, astral, cells, charCount, charIndex, mapBound, mapLeaf, type Int }
 import type { FunctionDoc, ScalarFunction } from './types.ts';
 
 const SECTION = 'Regular Expression Functions';
-const PATTERN_NOTE = 'Patterns use the syntax of the Rust regex crate.';
-const doc = (description: string, syntax: string, example: string): FunctionDoc => ({ description: `${description} ${PATTERN_NOTE}`, syntax, example, section: SECTION });
+const doc = (description: string, syntax: string, example: string): FunctionDoc => ({ description, syntax, example, section: SECTION });
 
 function compile(name: string, pattern: string, flags = ''): RegExp {
   refuseGlobal(name, flags);
@@ -116,12 +115,12 @@ export const regexpFunctions: readonly ScalarFunction[] = [
   {
     name: 'regexp_count', signature: signature(sig.oneOf(sig.uniform(2, ...TEXT), ...each('ssi'), ...each('ssis'))), returnType: () => D.Int64,
     invoke: (args, ctx) => mapBound(args, ctx, count, 'all'),
-    doc: doc('Counts the matches of a regular expression in a string, from character `start` on.', 'regexp_count(str, regexp[, start, flags])', "regexp_count('abcAbAbc', 'abc', 2, 'i') = 1"),
+    doc: doc('Returns the number of matches that a [regular expression](https://docs.rs/regex/latest/regex/#syntax) has in a string.', 'regexp_count(str, regexp[, start[, flags]])', "regexp_count('abcAbAbc', 'abc', 2, 'i') = 1"),
   },
   {
     name: 'regexp_instr', signature: signature(sig.oneOf(sig.uniform(2, ...TEXT), ...each('ssi'), ...each('ssii'), ...each('ssiis'), ...each('ssiisi'))), returnType: () => D.Int64,
     invoke: (args, ctx) => mapBound(args, ctx, instr),
-    doc: doc('Gives the character position, from 1, of the `N`-th match of a regular expression (or of its group `subexpr`), or 0 when there is none.', 'regexp_instr(str, regexp[, start[, N[, flags[, subexpr]]]])', "regexp_instr('ABCDEF', 'C(.)(..)') = 3"),
+    doc: doc('Returns the position in a string where the specified occurrence of a POSIX regular expression is located.', 'regexp_instr(str, regexp[, start[, N[, flags[, subexpr]]]])', "regexp_instr('ABCDEF', 'C(.)(..)') = 3"),
   },
   {
     name: 'regexp_like', signature: signature(sig.oneOf(sig.coercible(STR, STR), sig.coercible(STR, STR, STR))),
@@ -135,7 +134,7 @@ export const regexpFunctions: readonly ScalarFunction[] = [
       return t === null ? null : new BinaryExpr(typeEquals(a, t) ? s! : s!.cast(t), op, typeEquals(b, t) ? pattern! : pattern!.cast(t));
     },
     keepCall: ([s, pattern, flags]) => !s!.isNull && typeof pattern!.value === 'string' && !(typeof flags?.value === 'string' && flags.value.includes('g')) && isCostlyRegex(pattern!.value, (flags?.value as string | null | undefined) ?? ''),
-    doc: doc('Tests whether a regular expression matches somewhere in a string.', 'regexp_like(str, regexp[, flags])', "regexp_like('Köln', '[a-zA-Z]ö[a-zA-Z]{2}') = true"),
+    doc: doc('Returns true if a [regular expression](https://docs.rs/regex/latest/regex/#syntax) has at least one match in a string, false otherwise.', 'regexp_like(str, regexp[, flags])', "regexp_like('Köln', '[a-zA-Z]ö[a-zA-Z]{2}') = true"),
   },
   {
     name: 'regexp_match', signature: signature(sig.oneOf(...each('ss', [D.Utf8View, D.Utf8, D.LargeUtf8]), ...each('sss', [D.Utf8View, D.Utf8, D.LargeUtf8]))),
@@ -144,12 +143,12 @@ export const regexpFunctions: readonly ScalarFunction[] = [
       const all = plainFlags('regexp_match', args);
       return allScalar(all) ? Scalar.fromVector(matchRows(all, 1, ctx.returnType), 0) : matchRows(all, ctx.n, ctx.returnType);
     },
-    doc: doc('Gives the capture groups of the first match of a regular expression as a list, or the whole match when it has no groups.', 'regexp_match(str, regexp[, flags])', "regexp_match('Köln', '[a-zA-Z]ö[a-zA-Z]{2}') = [Köln]"),
+    doc: doc('Returns the first [regular expression](https://docs.rs/regex/latest/regex/#syntax) matches in a string.', 'regexp_match(str, regexp[, flags])', "regexp_match('Köln', '[a-zA-Z]ö[a-zA-Z]{2}') = [Köln]"),
   },
   {
     name: 'regexp_replace', signature: signature(sig.userDefined), coerceTypes: replaceTypes,
     returnType: (a) => (a.types[0]!.kind === 'Dictionary' && a.scalars.slice(1).every((s) => s) ? a.types[0]! : leaf(a.types[0]!)),
     invoke: (args, ctx) => mapBound(args, ctx, replace, 'constants'),
-    doc: doc('Replaces the first match of a regular expression, or every match with the flag `g`. The replacement may use groups as `\\1` or `${1}`.', 'regexp_replace(str, regexp, replacement[, flags])', "regexp_replace('foobarbaz', 'b(..)', 'X\\\\1Y', 'g') = 'fooXarYXazY'"),
+    doc: doc('Replaces substrings in a string that match a [regular expression](https://docs.rs/regex/latest/regex/#syntax).', 'regexp_replace(str, regexp, replacement[, flags])', "regexp_replace('foobarbaz', 'b(..)', 'X\\\\1Y', 'g') = 'fooXarYXazY'"),
   },
 ];

@@ -75,10 +75,16 @@ export interface ScalarFunction {
   structFields?(scalars: readonly (Scalar | null)[]): readonly { readonly name: string; readonly arg: number }[] | null;
   readonly doc?: FunctionDoc;
 }
+/** Functions that some syntax calls instead of the built-in ones. */
+export interface SyntaxFunctions { readonly extract?: ScalarFunction | undefined; readonly substring?: ScalarFunction | undefined }
 /** Values of an argument from `lower` up to but not including `upper`. */
 export interface Preimage { readonly arg: Expr; readonly lower: Scalar; readonly upper: Scalar }
 export interface SimplifyInfo { readonly session: FunctionSession; /** Set when `now()` must stay a call. */ readonly keepNow?: boolean; field?(e: Expr): Field; typeOf(e: Expr): DataType; nullable(e: Expr): boolean }
-export interface FunctionDoc { readonly description: string; readonly syntax: string; readonly example?: string; readonly section?: string }
+export interface FunctionDoc {
+  readonly description: string; readonly syntax: string; readonly example?: string; readonly section?: string;
+  /** Names of the arguments, where the syntax line does not give them. */
+  readonly args?: readonly string[];
+}
 
 /** The lambda argument of a higher-order function. */
 export interface LambdaArg {

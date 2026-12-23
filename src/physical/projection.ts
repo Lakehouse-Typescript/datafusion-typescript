@@ -5,6 +5,7 @@ import { RecordBatch } from '../arrow/batch.ts';
 import { Scalar, type Vector, toVector } from '../arrow/vector.ts';
 import { getField } from '../functions/core.ts';
 import { internalErr } from '../util/errors.ts';
+import type { Metric } from './metrics.ts';
 import { type ColumnStatistics, type Precision, type Statistics, UNKNOWN_COLUMN, castPrecision, exactly, primitiveWidth, roughly, times, timesScalar, toSumType, withByteSize } from './statistics.ts';
 import { Column, Literal, type PhysicalExpr, PhysicalSortKey, ScalarCall, columnsOf, mapUp, widens } from './expr.ts';
 
@@ -17,9 +18,10 @@ export function projectSchema(ps: readonly ProjectionExpr[], s: Schema): Schema 
 }
 /** Columns the expressions read, ascending. */
 export const columnsRead = (es: readonly PhysicalExpr[]): number[] => [...new Set(es.flatMap((e) => e.columns))].sort((a, b) => a - b);
-export function projectBatch(ps: readonly ProjectionExpr[], out: Schema, b: RecordBatch): RecordBatch {
+/** Computes the output columns for one batch. `times` measures each expression. */
+export function projectBatch(ps: readonly ProjectionExpr[], out: Schema, b: RecordBatch, times: readonly Metric[] | null = null): RecordBatch {
   const n = b.numRows;
-  return new RecordBatch(out, ps.map((p): Vector => toVector(p.expr.evaluate(b), n)), n);
+  return new RecordBatch(out, ps.map((p, i): Vector => { const stop = times?.[i]!.time(), v = toVector(p.expr.evaluate(b), n); stop?.(); return v; }), n);
 }
 /**
  * Moves an expression through a projection. `inline` replaces each column by the expression that computes it, going

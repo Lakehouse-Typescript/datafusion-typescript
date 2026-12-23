@@ -25,6 +25,7 @@ import { type Analyze, type Explain, type LogicalPlan, MaterializedCte, Material
 import { metricCategories } from '../logical/explain-options.ts';
 import { graphvizPlan, pgJsonPlan } from '../logical/plan-text.ts';
 import type { SessionState } from '../session/state.ts';
+import { sizeGrown } from '../arrow/size.ts';
 import { DataFusionError, arrowErr, internalErr, notImpl, planErr } from '../util/errors.ts';
 import { indentText, treeText } from './display.ts';
 import { ordering } from './equivalence.ts';
@@ -198,7 +199,9 @@ function valuesPlan(p: Values, ctx: ExprContext): ExecutionPlan {
     const vs = cells.map((r) => r[i]!), odd = vs.find((v) => !typeEquals(v.type, f.type));
     if (odd !== undefined) throw internalErr(`Column ${f.name} has type ${typeToString(odd.type)} in one row and ${typeToString(f.type)} in others`);
     if (!f.nullable && vs.some((v) => v.isNull)) throw arrowErr(`Invalid argument error: Column '${f.name}' is declared as non-nullable but contains null values`);
-    return Vector.from(f.type, vs.map((v) => v.value));
+    const v = Vector.from(f.type, vs.map((x) => x.value));
+    sizeGrown(v);
+    return v;
   });
   return new DataSourceExec(new MemorySource([[new RecordBatch(s, columns, rows.length)]], s));
 }

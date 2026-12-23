@@ -1,6 +1,6 @@
-import { isFloat, valueType } from './datatype.ts';
+import { valueType } from './datatype.ts';
 import { Vector, type WideData, storageOf, isBig } from './vector.ts';
-import { cmpRaw, cmpStr, cmpTotal } from './compare.ts';
+import { cmpRaw, cmpStr } from './compare.ts';
 
 export interface SortOptions { descending: boolean; nullsFirst: boolean }
 export interface SortColumn extends SortOptions { values: Vector }
@@ -98,11 +98,11 @@ function ranks(v: Vector, desc: boolean): Uint32Array | null {
 /** Orders two rows by the sort columns. */
 export function rowComparator(cols: readonly SortColumn[]): (a: number, b: number) => number {
   const cs = cols.map((c) => {
-    const v = c.values, sign = c.descending ? -1 : 1, nf = c.nullsFirst ? -1 : 1, t = valueType(v.type), float = isFloat(t), inside = nf === sign ? 1 : -1; // nulls inside nested values go where the outer ones go
+    const v = c.values, sign = c.descending ? -1 : 1, nf = c.nullsFirst ? -1 : 1, t = valueType(v.type), inside = nf === sign ? 1 : -1; // nulls inside nested values go where the outer ones go
     return (a: number, b: number): number => {
       const x = v.get(a), y = v.get(b);
       if (x === null || y === null) return x === y ? 0 : x === null ? nf : -nf;
-      return sign * (float ? cmpTotal(x as number, y as number) : cmpRaw(t, x, y, inside));
+      return sign * cmpRaw(t, x, y, inside, true);
     };
   });
   if (cs.length === 1) return cs[0]!;

@@ -38,6 +38,7 @@ export class DataSinkExec extends ExecutionPlan {
   override inputOrdering(): readonly (OrderingRequirements | null)[] { return [this.order === null ? null : hardRequirement(this.order)]; }
   override maintainsOrder(): readonly boolean[] { return [true]; }
   override benefitsFromPartitioning(): readonly boolean[] { return [false]; }
+  protected override get measured(): boolean { return false; }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     if (partition !== 0) throw internalErr('Assertion failed: partition == 0: DataSinkExec can only be called on partition 0!');
     const rows = executeInput(this.input, this.sink.schema, 0, ctx);

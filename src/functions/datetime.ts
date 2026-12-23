@@ -250,7 +250,7 @@ function zonePart(part: string, v: Vector): Vector {
 const text = exactly(native.String), nullableField = (name: string, t: DataType, nullable = true): Field => new Field(name, t, nullable);
 const date_part: ScalarFunction = {
   name: 'date_part', aliases: ['datepart'],
-  doc: doc('Returns the specified part of a date, time, timestamp, interval or duration as a number. `EXTRACT(part FROM expression)` is the same.', 'date_part(part, expression)', "SELECT date_part('year', now());"),
+  doc: doc('Returns the specified part of the date as an integer.', 'date_part(part, expression)', "SELECT date_part('year', now());"),
   signature: signature(sig.oneOf(
     sig.coercible(text, implicitly('Timestamp', [native.String], native.Timestamp('Nanosecond'))), sig.coercible(text, exactly(native.Date)),
     sig.coercible(text, exactly('Time')), sig.coercible(text, exactly('Interval')), sig.coercible(text, exactly('Duration')),
@@ -373,7 +373,7 @@ function resolve(zone: Zone, local: number, offset: number): number {
 
 const date_trunc: ScalarFunction = {
   name: 'date_trunc', aliases: ['datetrunc'], ordering: dateTruncOrder,
-  doc: doc('Truncates a timestamp or time to a precision: microsecond, millisecond, second, minute, hour, day, week, month, quarter or year. Timestamps with a time zone are truncated in local time.', 'date_trunc(precision, expression)', "SELECT date_trunc('month', now());"),
+  doc: doc('Truncates a timestamp or time value to a specified precision.', 'date_trunc(precision, expression)', "SELECT date_trunc('month', now());"),
   signature: signature(sig.oneOf(
     sig.coercible(text, implicitly('Timestamp', [native.String, native.Date], native.Timestamp('Nanosecond'))), sig.coercible(text, exactly('Time')),
   )),
@@ -489,7 +489,13 @@ function binMonths(v: Vector, stride: number, origin: bigint): Vector {
 
 const date_bin: ScalarFunction = {
   name: 'date_bin', ordering: dateBinOrder,
-  doc: doc('Finds the start of the interval-wide bin that holds a timestamp or time. Bins are counted from the origin, by default 1970-01-01 (or midnight for times).', 'date_bin(interval, expression[, origin_timestamp])', "SELECT date_bin(INTERVAL '15 minutes', time) FROM t;"),
+  doc: doc(`
+Calculates time intervals and returns the start of the interval nearest to the specified timestamp. Use \`date_bin\` to downsample time series data by grouping rows into time-based "bins" or "windows" and applying an aggregate or selector function to each window.
+
+For example, if you "bin" or "window" data into 15 minute intervals, an input timestamp of \`2023-01-01T18:18:18Z\` will be updated to the start time of the 15 minute bin it is in: \`2023-01-01T18:15:00Z\`.
+
+For timestamp inputs, binning beyond the supported numeric or calendar range returns an error. A NULL source or interval still produces NULL.
+`, 'date_bin(interval, expression[, origin_timestamp])', "SELECT date_bin(INTERVAL '15 minutes', time) FROM t;"),
   signature: signature(sig.oneOf(...UNITS.flatMap((u) => {
     const mdn = D.Interval('MonthDayNano'), dt = D.Interval('DayTime'), out: TypeSignature[] = [], zones = [null, TIMEZONE_WILDCARD];
     for (const iv of [mdn, dt]) for (const z of zones) out.push(sig.exact(iv, D.Timestamp(u, z), D.Timestamp('Nanosecond', z)));
@@ -614,7 +620,13 @@ function toTimestamp(name: string, unit: TimeUnit, zone: string | null, descript
 
 const to_date: ScalarFunction = {
   name: 'to_date',
-  doc: doc('Converts a value to a date. Text is read as YYYY-MM-DD unless Chrono formats are given; numbers are days since 1970-01-01.', 'to_date(expression[, format1, ..., format_n])', "SELECT to_date('2023/01/31', '%Y-%m-%d', '%Y/%m/%d');"),
+  doc: doc(`Converts a value to a date (\`YYYY-MM-DD\`).
+Supports strings, numeric and timestamp types as input.
+Strings are parsed as YYYY-MM-DD (e.g. '2023-07-20') if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided.
+Integers and doubles are interpreted as days since the unix epoch (\`1970-01-01T00:00:00Z\`).
+Returns the corresponding date.
+
+Note: \`to_date\` returns Date32, which represents its values as the number of days since unix epoch(\`1970-01-01\`) stored as signed 32 bit value. The largest supported date value is \`9999-12-31\`.`, 'to_date(expression[, format1, ..., format_n])', "SELECT to_date('2023/01/31', '%Y-%m-%d', '%Y/%m/%d');"),
   signature: signature(sig.variadicAny),
   returnType: () => D.Date32,
   invoke(args, ctx) {
@@ -638,7 +650,13 @@ const to_date: ScalarFunction = {
 const TIME_FORMATS = ['%H:%M:%S%.f', '%H:%M:%S', '%H:%M'];
 const to_time: ScalarFunction = {
   name: 'to_time',
-  doc: doc('Converts text, or the time part of a timestamp, to a time of day. Without Chrono formats, text may be HH:MM:SS.nnnnnnnnn, HH:MM:SS or HH:MM.', 'to_time(expression[, format1, ..., format_n])', "SELECT to_time('02:30 PM', '%I:%M %p');"),
+  doc: doc(`Converts a value to a time (\`HH:MM:SS.nnnnnnnnn\`).
+Supports strings and timestamps as input.
+Strings are parsed as \`HH:MM:SS\`, \`HH:MM:SS.nnnnnnnnn\`, or \`HH:MM\` if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided.
+Timestamps will have the time portion extracted.
+Returns the corresponding time.
+
+Note: \`to_time\` returns Time64(Nanosecond), which represents the time of day in nanoseconds since midnight.`, 'to_time(expression[, format1, ..., format_n])', "SELECT to_time('02:30 PM', '%I:%M %p');"),
   signature: signature(sig.variadicAny),
   returnType: () => D.Time64('Nanosecond'),
   invoke(args, ctx) {
@@ -664,7 +682,12 @@ const to_time: ScalarFunction = {
 
 const to_unixtime: ScalarFunction = {
   name: 'to_unixtime', ordering: toUnixtimeOrder,
-  doc: doc('Converts a value to whole seconds since 1970-01-01T00:00:00Z. Text may be followed by the Chrono formats to try.', 'to_unixtime(expression[, ..., format_n])', "SELECT to_unixtime('2020-09-08T12:00:00+00:00');"),
+  doc: doc(`
+Converts a value to seconds since the unix epoch (\`1970-01-01T00:00:00\`).
+Supports strings, dates, timestamps, integer, unsigned integer, and float types as input.
+Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
+if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided.
+Integers, unsigned integers, and floats are interpreted as seconds since the unix epoch (\`1970-01-01T00:00:00\`).`, 'to_unixtime(expression[, ..., format_n])', "SELECT to_unixtime('2020-09-08T12:00:00+00:00');"),
   signature: signature(sig.variadicAny),
   returnType: () => D.Int64,
   invoke(args, ctx) {
@@ -686,7 +709,14 @@ const to_unixtime: ScalarFunction = {
 const MIN_SECOND = MIN_DAY * DAY_SECONDS, MAX_SECOND = MAX_DAY * DAY_SECONDS + 86399;
 const fromUnixtime = (sessionZone: string | null): ScalarFunction => ({
   name: 'from_unixtime', ordering: fromUnixtimeOrder,
-  doc: doc('Converts seconds since 1970-01-01T00:00:00Z to a timestamp, in the given time zone or the one of the session.', 'from_unixtime(expression[, timezone])', "SELECT from_unixtime(1599572549, 'America/New_York');"),
+  doc: doc(`
+Converts an integer to a timestamp with second precision (\`Timestamp(Second)\`).
+The integer is interpreted as the number of seconds since the unix epoch
+(\`1970-01-01T00:00:00Z\`).
+
+If the optional \`timezone\` argument is omitted, the timestamp is returned in the
+session time zone (\`datafusion.execution.time_zone\`), which is unset (i.e.
+timezone-naive) by default.`, 'from_unixtime(expression[, timezone])', "SELECT from_unixtime(1599572549, 'America/New_York');"),
   signature: signature(sig.oneOf(sig.exact(D.Int64, D.Utf8), sig.exact(D.Int64))),
   returnType({ types, scalars }) {
     if (types.length === 1) return D.Timestamp('Second', sessionZone);
@@ -726,7 +756,7 @@ function fromParts(name: string, args: readonly Datum[], ctx: CallContext, f: (a
 const INT = implicitly(native.Int32, ['Integer', native.String], native.Int32);
 const make_date: ScalarFunction = {
   name: 'make_date',
-  doc: doc('Makes a date from a year, a month and a day.', 'make_date(year, month, day)', 'SELECT make_date(2023, 1, 31);'),
+  doc: doc('Make a date from year/month/day component parts.', 'make_date(year, month, day)', 'SELECT make_date(2023, 1, 31);'),
   signature: signature(sig.coercible(INT, INT, INT)),
   returnType: () => D.Date32,
   invoke: (args, ctx) => fromParts('make_date', args, ctx, (y, m, d) => {
@@ -738,7 +768,7 @@ const make_date: ScalarFunction = {
 };
 const make_time: ScalarFunction = {
   name: 'make_time',
-  doc: doc('Makes a time of day from an hour, a minute and a second.', 'make_time(hour, minute, second)', 'SELECT make_time(13, 23, 1);'),
+  doc: doc('Make a time from hour/minute/second component parts.', 'make_time(hour, minute, second)', 'SELECT make_time(13, 23, 1);'),
   signature: signature(sig.coercible(INT, INT, INT)),
   returnType: () => D.Time32('Second'),
   invoke: (args, ctx) => fromParts('make_time', args, ctx, (h, m, s) => {
@@ -768,7 +798,7 @@ function charFormatter(t: DataType, format: string): (v: Raw) => string {
 }
 const to_char: ScalarFunction = {
   name: 'to_char', aliases: ['date_format'],
-  doc: doc('Prints a date, time, timestamp or duration with a Chrono format. Numbers are not supported.', 'to_char(expression, format)', "SELECT to_char('2023-03-01'::date, '%d-%m-%Y');"),
+  doc: doc('Returns a string representation of a date, time, timestamp or duration based on a [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html). Unlike the PostgreSQL equivalent of this function numerical formatting is not supported.', 'to_char(expression, format)', "SELECT to_char('2023-03-01'::date, '%d-%m-%Y');"),
   signature: signature(sig.oneOf(
     ...[D.Date32, D.Date64, D.Time64('Nanosecond'), D.Time64('Microsecond'), D.Time32('Millisecond'), D.Time32('Second')].map((t) => sig.exact(t, D.Utf8)),
     ...UNITS.flatMap((u) => [sig.exact(D.Timestamp(u, TIMEZONE_WILDCARD), D.Utf8), sig.exact(D.Timestamp(u), D.Utf8)]),
@@ -816,7 +846,11 @@ function toLocalTime(d: Datum): Datum {
 }
 const to_local_time: ScalarFunction = {
   name: 'to_local_time',
-  doc: doc('Turns a timestamp with a time zone into the local wall time of that zone, without a zone. Useful before date_bin and date_trunc.', 'to_local_time(expression)', "SELECT to_local_time('2024-04-01T00:00:20Z'::timestamp AT TIME ZONE 'Europe/Brussels');"),
+  doc: doc(`Converts a timestamp with a timezone to a timestamp without a timezone (with no offset or timezone information). This function handles daylight saving time changes.
+
+A timestamp that already has no timezone is returned unchanged.
+
+\`to_local_time\` uses the timezone that the value already has. To get the wall-clock time in a timezone that you name in the query, use [\`timezone(zone, expression)\`](#timezone) or \`expression AT TIME ZONE zone\`: for a timestamp with a timezone, both return the wall-clock time in \`zone\`, without a timezone.`, 'to_local_time(expression)', "SELECT to_local_time('2024-04-01T00:00:20Z'::timestamp AT TIME ZONE 'Europe/Brussels');"),
   signature: signature(sig.coercible(exactly('Timestamp'))),
   returnType: ({ types: [t] }) => (t!.kind === 'Timestamp' ? D.Timestamp(t!.unit) : NS),
   invoke: ([d]) => toLocalTime(d!),
@@ -832,7 +866,13 @@ const zoned = (t0: DataType, zone: string): TimestampType => { const t = t0.kind
 const hasZone = (t0: DataType): boolean => { const t = t0.kind === 'Dictionary' ? t0.value : t0; return t.kind === 'Timestamp' && t.tz !== null; };
 const timezone: ScalarFunction = {
   name: 'timezone',
-  doc: doc('`expression AT TIME ZONE zone`: gives a timestamp without a zone that zone, or shows a timestamp that has a zone as the wall time in another.', 'timezone(zone, expression)', "SELECT timezone('America/Denver', TIMESTAMP '2001-02-16 20:38:40');"),
+  doc: doc(`Converts a timestamp to another timezone. This is the function form of \`expression AT TIME ZONE zone\`, and it follows PostgreSQL and DuckDB:
+
+- A timestamp **with** a timezone is an instant. The result is the wall-clock time of that instant in \`zone\`, as a timestamp **without** a timezone.
+- A timestamp **without** a timezone is a wall-clock time. The result is the instant at which that wall-clock time occurs in \`zone\`, as a timestamp **with** the timezone \`zone\`.
+- Any other type (for example a string) is converted as for a timestamp without a timezone.
+
+The result keeps the time unit of a timestamp input.`, 'timezone(zone, expression)', "SELECT timezone('America/Denver', TIMESTAMP '2001-02-16 20:38:40');"),
   signature: signature(sig.coercible(text, exactly('Any'))),
   returnType: ({ types, scalars }) => { const t = zoned(types[1]!, zoneName(scalars[0])); return hasZone(types[1]!) ? D.Timestamp(t.unit) : t; },
   returnField: (a) => nullableField('timezone', timezone.returnType(a), a.fields[1]!.nullable),
@@ -863,32 +903,62 @@ const constant = (f: Omit<ScalarFunction, 'signature' | 'invoke'>, value: (s: Fu
 });
 const current_date = constant({
   name: 'current_date', aliases: ['today'],
-  doc: doc('Returns the current date in the session time zone. The value is the same for the whole query.', 'current_date()'),
+  doc: doc(`
+Returns the current date in the session time zone.
+
+The \`current_date()\` return value is determined at query time and will return the same date, no matter when in the query plan the function executes.
+`, 'current_date()'),
   returnType: () => D.Date32,
 }, (s) => Math.floor(wallClock(s)[0] / DAY_SECONDS));
 const current_time = constant({
   name: 'current_time',
-  doc: doc('Returns the current time of day in the session time zone. The value is the same for the whole query.', 'current_time()'),
+  doc: doc(`
+Returns the current time in the session time zone.
+
+The \`current_time()\` return value is determined at query time and will return the same time, no matter when in the query plan the function executes.
+
+The session time zone can be set using the statement 'SET datafusion.execution.time_zone = desired time zone'. The time zone can be a value like +00:00, 'Europe/London' etc.
+`, 'current_time()'),
   returnType: () => D.Time64('Nanosecond'),
 }, (s) => { const [sec, nanos] = wallClock(s); return (sec - Math.floor(sec / DAY_SECONDS) * DAY_SECONDS) * 1e9 + nanos; });
 const now = (zone: string | null): ScalarFunction => constant({
   name: 'now', aliases: ['current_timestamp'],
-  doc: doc('Returns the current timestamp in the session time zone. The value is the same for the whole query.', 'now()'),
+  doc: doc(`
+Returns the current timestamp in the system configured timezone (None by default).
+
+The \`now()\` return value is determined at query time and will return the same timestamp, no matter when in the query plan the function executes.
+`, 'now()'),
   returnType: () => D.Timestamp('Nanosecond', zone),
   returnField: () => nullableField('now', D.Timestamp('Nanosecond', zone), false),
 }, (s) => norm(s.now));
 
-const NUMBERS = 'Text is read as ISO 8601 unless Chrono formats are given';
+/** The original's text for `to_timestamp` and its variants. */
+const timestampDoc = (digits: string, unit: string, note = '', utc = ', or UTC if no session time zone is set.\n'): string => `
+Converts a value to a timestamp (\`YYYY-MM-DDT00:00:00${digits}<TZ>\`) in the session time zone. Supports strings,
+integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
+if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided.${' '}
+Strings that parse without a time zone are treated as if they are in the
+session time zone${utc}Integers, unsigned integers, and doubles are interpreted as ${unit} since the unix epoch (\`1970-01-01T00:00:00Z\`).
+${note}
+The session time zone can be set using the statement \`SET TIMEZONE = 'desired time zone'\`.
+The time zone can be a value like +00:00, 'Europe/London' etc.
+`;
+const NANOSECOND_NOTE = `
+Note: \`to_timestamp\` returns \`Timestamp(ns, TimeZone)\` where the time zone is the session time zone. The supported range
+for integer input is between\`-9223372037\` and \`9223372036\`. Supported range for string input is between
+\`1677-09-21T00:12:44.0\` and \`2262-04-11T23:47:16.0\`. Please use \`to_timestamp_seconds\`
+for the input outside of supported bounds.
+`;
 /**
  * All functions of this file, for a session time zone (`datafusion.execution.time_zone`). The zone is part of the type that
  * `now`, `to_timestamp*` and `from_unixtime` return, so build them again when it changes.
  */
 export const datetimeFunctionsFor = (zone: string | null): readonly ScalarFunction[] => [
   current_date, current_time, date_bin, date_part, date_trunc, fromUnixtime(zone), make_date, make_time, now(zone), timezone, to_char, to_date, to_local_time, to_time, to_unixtime,
-  toTimestamp('to_timestamp', 'Nanosecond', zone, `Converts a value to a timestamp with nanoseconds. ${NUMBERS}; numbers are seconds since the epoch.`),
-  toTimestamp('to_timestamp_seconds', 'Second', zone, `Converts a value to a timestamp in whole seconds. ${NUMBERS}; numbers are seconds since the epoch.`),
-  toTimestamp('to_timestamp_millis', 'Millisecond', zone, `Converts a value to a timestamp with milliseconds. ${NUMBERS}; numbers are milliseconds since the epoch.`),
-  toTimestamp('to_timestamp_micros', 'Microsecond', zone, `Converts a value to a timestamp with microseconds. ${NUMBERS}; numbers are microseconds since the epoch.`),
-  toTimestamp('to_timestamp_nanos', 'Nanosecond', zone, `Converts a value to a timestamp with nanoseconds. ${NUMBERS}; numbers are nanoseconds since the epoch.`),
+  toTimestamp('to_timestamp', 'Nanosecond', zone, timestampDoc('.000000', 'seconds', NANOSECOND_NOTE)),
+  toTimestamp('to_timestamp_seconds', 'Second', zone, timestampDoc('', 'seconds')),
+  toTimestamp('to_timestamp_millis', 'Millisecond', zone, timestampDoc('.000', 'milliseconds')),
+  toTimestamp('to_timestamp_micros', 'Microsecond', zone, timestampDoc('.000000', 'microseconds')),
+  toTimestamp('to_timestamp_nanos', 'Nanosecond', zone, timestampDoc('.000000000', 'nanoseconds', '', '. ')),
 ];
 export const datetimeFunctions: readonly ScalarFunction[] = datetimeFunctionsFor(null);
