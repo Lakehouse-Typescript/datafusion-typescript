@@ -36,7 +36,8 @@ const city = 'Paris';
 await ctx.sql`SELECT day, sum(price) OVER (ORDER BY day) AS so_far FROM orders WHERE city = ${city}`.show();
 ```
 
-Columns, results and mistakes are typed: `o.prize` or `o.city.gt(10)` do not compile.
+Columns, results and mistakes are typed: `o.prize` or `o.city.gt(10)` do not compile. The [guide](docs/GUIDE.md) has more on names,
+numbers, dates, nulls, joins, files and errors.
 
 ## Files
 
@@ -47,12 +48,11 @@ const ctx = new SessionContext();
 await ctx.sql(`COPY (SELECT value AS id, concat('user ', value % 3) AS name FROM generate_series(1, 1000)) TO 'data/events.parquet'`);
 
 // Types are found in the file. A schema gives rows a TypeScript type too.
-const events = await ctx.readParquet('data/events.parquet', { schema: { id: DataType.Int64, name: DataType.Utf8 } });
+const events = ctx.readParquet('data/events.parquet', { schema: { id: DataType.Int64, name: DataType.Utf8 } });
 await events.filter((e) => e.id.ltEq(100)).writeCsv('data/first.csv');
 
 await ctx.registerCsv('first', 'data/first.csv');
-const [row] = await ctx.sql<{ names: number }>('SELECT count(DISTINCT name) AS names FROM first').toRows();
-console.log(row?.names); // 3
+console.log(await ctx.sql('SELECT count(DISTINCT name) AS names FROM first').first()); // { names: 3 }
 ```
 
 `readParquet`, `readCsv`, `readJson`, `readArrow` and `readAvro` take a file, a folder, a pattern such as `logs/*.csv`, or a
@@ -85,7 +85,8 @@ const table = people
 console.log(await table.toText());
 ```
 
-A frame describes a query and never changes. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
+A frame describes a query and never changes. `ctx.sql`, `ctx.table` and `ctx.readCsv` have the same methods, so steps can follow at
+once: `ctx.readCsv('orders.csv').filter(…).toRows()`. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
 `collect` (Arrow batches), `toArrow` (bytes that `apache-arrow`, Polars, pandas or DuckDB can read) or a loop:
 
 ```ts
@@ -112,10 +113,13 @@ console.log(count);
 | `FLOAT`, `DOUBLE` | `number` |
 | `DECIMAL` | exact text such as `'12.50'`; other choices with `{ decimals: … }` |
 | `VARCHAR`, `BYTEA`, `BOOLEAN` | `string`, `Uint8Array`, `boolean` |
-| `DATE`, `TIMESTAMP` | `Date` |
+| `DATE`, `TIMESTAMP` | `Date`; exact text with `{ dates: 'string' }` |
+| `TIME`, `INTERVAL` | text such as `'12:30:00'` and `'1 days'` |
 | arrays, structs, maps | arrays, objects, `Map` |
 
-An integer that a `number` cannot hold exactly is an error, not a rounded value; ask for `bigint` in that case.
+An integer that a `number` cannot hold exactly is an error, not a rounded value; ask for `bigint` in that case. The other way
+round, whole numbers in rows make a column of 64-bit integers, dates are points in time, and `7 / 2` is 3 in SQL but
+`a.div(b)` divides as JavaScript does.
 
 ## Your own functions and tables
 
@@ -153,10 +157,11 @@ try {
 }
 ```
 
-Settings have DataFusion's names, with or without `datafusion.` in front, and `SET` changes them too. Sorts, joins and
+Settings have DataFusion's names. In SQL they begin with `datafusion.`: `SET datafusion.execution.time_zone = 'UTC'`. Sorts, joins and
 aggregates that need more than the limit move data to temporary files. Every error of the engine has a `code`.
 
-`SessionContext` has a `close()` method that stops its queries, and works with `await using`.
+`await ctx.close()` stops the queries of a session. Where your code is compiled, `await using ctx = new SessionContext()` does it at
+the end of the block; Node.js 22 cannot run that syntax by itself.
 
 `new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark.
 
@@ -172,8 +177,10 @@ await ctx.close();
 ```
 
 Queries normally run on the thread that asks for them, and let other work in between. With `threads`, large queries over files
-run in worker threads, which all sessions share. Small queries, and those that use functions or tables written in TypeScript, stay
-on the thread of the session. `close()` lets the workers go.
+run in worker threads, which all sessions share. Small queries, and those that call functions written in TypeScript, stay on the
+thread of the session. It also reads the tables that are in memory or written in TypeScript, while workers may do the rest of the
+query. The workers start with the first large query, end when the last session with `threads` is closed, and never keep the
+process alive.
 
 ## Command line
 
