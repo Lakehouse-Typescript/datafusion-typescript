@@ -1,4 +1,4 @@
-import { DataType as D, type DataType, Field, type Metadata, type StructType, debugStr, isNested, typeToString } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, Field, type Metadata, type StructType, debugStr, isList, isNested, typeToString } from '../arrow/datatype.ts';
 import { Scalar, type Raw, Vector, UnionValue } from '../arrow/vector.ts';
 import type { Operator } from '../arrow/coercion.ts';
 import { DEFAULT_FORMAT, formatValue } from '../arrow/display.ts';
@@ -470,7 +470,7 @@ export function scalarText(s: Scalar): string {
   const { type: t, value: v } = s;
   if (t.kind === 'Dictionary') return scalarText(new Scalar(t.value, v));
   if (t.kind === 'RunEndEncoded') return scalarText(new Scalar(t.values.type, v));
-  if (v === null) return 'NULL';
+  if (v === null) return isList(t) ? '' : 'NULL';
   switch (t.kind) {
     case 'Boolean': return String(v);
     case 'Float16': return rustF16(v as number);
@@ -497,15 +497,14 @@ export function scalarDebug(s: Scalar): string {
   const { type: t, value: v } = s, txt = scalarText(s);
   switch (t.kind) {
     case 'Null': return 'NULL';
-    case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return v === null ? `${t.kind}(NULL,${t.precision},${t.scale})` : `${t.kind}(${v as number},${t.precision},${t.scale})`;
+    case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return v === null ? `${t.kind}(NULL,${t.precision},${t.scale})` : `${t.kind}(${txt},${t.precision},${t.scale})`;
     case 'Utf8': case 'LargeUtf8': case 'Utf8View': return v === null ? `${t.kind}(NULL)` : `${t.kind}("${txt}")`;
     case 'Binary': case 'LargeBinary': case 'BinaryView': return v === null ? `${t.kind}(NULL)` : `${t.kind}("${(v as Uint8Array).join(',')}")`;
     case 'FixedSizeBinary': return v === null ? `FixedSizeBinary(${t.size}, NULL)` : `FixedSizeBinary(${t.size}, "${(v as Uint8Array).join(',')}")`;
-    case 'Date32': case 'Date64': return v === null ? `${t.kind}(NULL)` : `${t.kind}("${txt}")`;
+    case 'Date32': case 'Date64': return `${t.kind}("${txt}")`;
     case 'Timestamp': return `Timestamp${t.unit}(${txt}, ${t.tz === null ? 'None' : `Some(${debugStr(t.tz)})`})`;
-    case 'Time32': case 'Time64': return v === null ? `${t.kind}${t.unit}(NULL)` : `${t.kind}${t.unit}("${txt}")`;
-    case 'Duration': return v === null ? `Duration${t.unit}(NULL)` : `Duration${t.unit}("${txt}")`;
-    case 'Interval': return v === null ? `Interval${t.unit}(NULL)` : `Interval${t.unit}("${txt}")`;
+    case 'Time32': case 'Time64': case 'Duration': return `${t.kind}${t.unit}("${txt}")`;
+    case 'Interval': return `Interval${t.unit}("${txt}")`;
     case 'Struct': return v === null ? `Struct({${t.fields.map((f) => `${f.name}:`).join(',')}})` : `Struct({${t.fields.map((f, i) => `${f.name}:${formatValue(f.type, (v as readonly Raw[])[i]!)}`).join(',')}})`;
     case 'Map': return `Map(${v === null ? '[NULL]' : txt})`;
     case 'Union': return v === null ? 'Union(NULL)' : `Union(${txt})`;

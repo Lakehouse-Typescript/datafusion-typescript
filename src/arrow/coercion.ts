@@ -387,23 +387,18 @@ function mathDecimal(l: DataType, r: DataType): [DataType, DataType] | null {
   if (isInteger(l) && isDecimal(r)) { const o = numericToDecimal(l, r.kind); return o && [o, r]; }
   return null;
 }
-function mathNumeric(l: DataType, r: DataType): DataType | null {
-  if (!bothNumericOrNull(l, r)) return null;
-  const a = valueType(l), b = valueType(r);
-  if (isDecimal(a) || isDecimal(b)) return a.kind === 'Float64' || b.kind === 'Float64' ? D.Float64 : a.kind === 'Float32' || b.kind === 'Float32' ? D.Float32 : a.kind === 'Float16' || b.kind === 'Float16' ? D.Float16 : null;
-  return a.kind === 'Null' ? b : b.kind === 'Null' ? a : numericalCoercion(a, b);
-}
+function mathNumeric(l: DataType, r: DataType): DataType | null { return bothNumericOrNull(l, r) ? numericalCoercion(valueType(l), valueType(r)) : null; }
 
 /** Result type of arithmetic on exactly these types, or an error message. */
 export function arithmeticType(op: Operator, l: DataType, r: DataType): DataType | string {
-  const bad = `Arrow error: Invalid argument error: Invalid arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
+  const bad = `Invalid argument error: Invalid arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
   if ((isInteger(l) || isFloat(l)) && typeEquals(l, r)) return l;
   if (isDecimal(l) && isDecimal(r) && l.kind === r.kind) {
     const max = DECIMAL_MAX[l.kind], { precision: p1, scale: s1 } = l, { precision: p2, scale: s2 } = r;
     switch (op) {
       case '+': case '-': { const s = Math.max(s1, s2); return { kind: l.kind, precision: Math.min(s + Math.max(p1 - s1, p2 - s2) + 1, max), scale: s }; }
       case '*':
-        if (s1 + s2 > max) return `Arrow error: Invalid argument error: Output scale of ${typeToString(l)} * ${typeToString(r)} would exceed max scale of ${max}`;
+        if (s1 + s2 > max) return `Invalid argument error: Output scale of ${typeToString(l)} * ${typeToString(r)} would exceed max scale of ${max}`;
         return { kind: l.kind, precision: Math.min(p1 + p2 + 1, max), scale: s1 + s2 };
       case '/': { const s = Math.min(s1 + 4, max); return { kind: l.kind, precision: Math.min(Math.max(s - s1 + s2 + p1, s, 1), max), scale: s }; }
       case '%': { const s = Math.max(s1, s2); return { kind: l.kind, precision: Math.min(s + Math.min(p1 - s1, p2 - s2), max), scale: s }; }
@@ -413,22 +408,20 @@ export function arithmeticType(op: Operator, l: DataType, r: DataType): DataType
   if (l.kind === 'Timestamp') {
     if (op === '-' && r.kind === 'Timestamp' && r.unit === l.unit) return D.Duration(l.unit);
     if (add && ((r.kind === 'Duration' && r.unit === l.unit) || r.kind === 'Interval')) return l;
-    return `Arrow error: Invalid argument error: Invalid timestamp arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
+    return `Invalid argument error: Invalid timestamp arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
   }
-  if (l.kind === 'Duration' && r.kind === 'Duration' && l.unit === r.unit) return add ? l : `Arrow error: Invalid argument error: Invalid duration arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
+  if (l.kind === 'Duration' && r.kind === 'Duration' && l.unit === r.unit) return add ? l : `Invalid argument error: Invalid duration arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
   if (l.kind === 'Interval') {
     if (typeEquals(l, r) && add) return l;
-    if (op === '*' && (r.kind === 'Int64' || (r.kind === 'Float64' && l.unit === 'MonthDayNano'))) return l;
-    if (op === '/' && r.kind === 'Float64' && l.unit === 'MonthDayNano') return l;
-    if (typeEquals(l, r) || r.kind === 'Int64') return `Arrow error: Invalid argument error: Invalid interval arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
+    if (r.kind === 'Float64' && l.unit === 'MonthDayNano') return l; // only division works on rows; the others fail there
+    if (typeEquals(l, r)) return `Invalid argument error: Invalid interval arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
   }
   if (isDate(l)) {
     if (op === '-' && l.kind === r.kind) return l.kind === 'Date32' ? D.Duration('Second') : D.Duration('Millisecond');
     if (add && r.kind === 'Interval') return l;
-    return `Arrow error: Invalid argument error: Invalid date arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
+    return `Invalid argument error: Invalid date arithmetic operation: ${typeToString(l)} ${op} ${typeToString(r)}`;
   }
   if ((l.kind === 'Duration' || l.kind === 'Interval') && (isDate(r) || r.kind === 'Timestamp') && op === '+') return arithmeticType(op, r, l);
-  if (op === '*' && r.kind === 'Interval' && (l.kind === 'Int64' || (l.kind === 'Float64' && r.unit === 'MonthDayNano'))) return r;
   return bad;
 }
 

@@ -37,7 +37,7 @@ export class Scope {
   /** Names of the left side of a set operation, which name unnamed columns on the right. */
   left: DFSchema | null = null;
   lambdas: ReadonlyMap<string, Field> = new Map();
-  windows: readonly NamedWindow[] = [];
+  windows: readonly NamedWindow[] | null = null;
   clone(): Scope {
     const s = new Scope();
     s.params = this.params; s.ctes = new Map(this.ctes); s.outer = [...this.outer]; s.from = this.from; s.table = this.table; s.left = this.left; s.lambdas = this.lambdas; s.windows = this.windows;

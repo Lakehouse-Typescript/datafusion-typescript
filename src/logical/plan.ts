@@ -525,7 +525,7 @@ export class Limit extends PlanBase {
   protected override identity(): string { return `${this.skip !== null}${this.fetch !== null}`; }
   rebuild(e: readonly Expr[], i: readonly LogicalPlan[]): Limit { let j = 0; return new Limit(i[0]!, this.skip ? e[j++]! : null, this.fetch ? e[j]! : null); }
   label(): string {
-    const show = (f: () => number | null | undefined, e: Expr | null): string => { let v; try { v = f(); } catch { v = undefined; } return v === undefined ? (e === null ? 'None' : String(e)) : v === null ? 'None' : String(v); };
+    const show = (f: () => number | null | undefined, e: Expr | null): string => { let v; try { v = f(); } catch { v = undefined; } return v === undefined ? (e === null ? 'None' : String(e)) : v === null ? 'None' : e?.kind === 'literal' ? String(e.value.value ?? v) : String(v); };
     return `Limit: skip=${show(() => this.skipCount(), this.skip)}, fetch=${show(() => this.fetchCount(), this.fetch)}`;
   }
 }
@@ -696,7 +696,7 @@ export type DdlOp =
   | { readonly k: 'createIndex'; readonly name: string | null; readonly table: TableRef; readonly using: string | null; readonly columns: readonly SortKey[]; readonly unique: boolean; readonly ifNotExists: boolean }
   | { readonly k: 'dropTable' | 'dropView'; readonly name: TableRef; readonly ifExists: boolean }
   | { readonly k: 'dropSchema'; readonly name: string; readonly catalog: string | null; readonly ifExists: boolean; readonly cascade: boolean }
-  | { readonly k: 'dropCatalog'; readonly name: string; readonly ifExists: boolean }
+  | { readonly k: 'dropCatalog'; readonly name: string; readonly ifExists: boolean; readonly cascade: boolean }
   | ({ readonly k: 'createFunction' } & CreateFunctionPlan)
   | { readonly k: 'dropFunction'; readonly name: string; readonly ifExists: boolean };
 export const refDebug = (r: TableRef): string => (r.catalog !== null ? `Full { catalog: ${debugStr(r.catalog)}, schema: ${debugStr(r.schema ?? '')}, table: ${debugStr(r.table)} }` : r.schema !== null ? `Partial { schema: ${debugStr(r.schema)}, table: ${debugStr(r.table)} }` : `Bare { table: ${debugStr(r.table)} }`);

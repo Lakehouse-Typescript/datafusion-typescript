@@ -172,9 +172,13 @@ export class Parser {
       case 'MERGE': return this.merge();
       case 'TRUNCATE': {
         this.kw('TABLE'); this.kws('IF', 'EXISTS');
-        const names = this.commaList(() => { this.kw('ONLY'); return this.objectName(); });
-        const p = this.pos; while (this.peek().kind !== 'eof' && !this.isOp(';')) this.pos++;
-        return { k: 'truncate', names, unsupported: this.pos > p ? this.textFrom(p) : null };
+        let unsupported: string | null = null;
+        const names = this.commaList(() => { if (this.kw('ONLY')) unsupported = 'ONLY'; return this.objectName(); });
+        if (this.kw('PARTITION')) { this.balanced(); unsupported ??= 'PARTITION'; }
+        if (this.kws('RESTART', 'IDENTITY') || this.kws('CONTINUE', 'IDENTITY')) unsupported ??= 'RESTART/CONTINUE IDENTITY';
+        if (this.oneOf('CASCADE', 'RESTRICT') !== null) unsupported ??= 'CASCADE/RESTRICT';
+        if (this.kws('ON', 'CLUSTER')) { this.next(); unsupported ??= 'ON CLUSTER'; }
+        return { k: 'truncate', names, unsupported };
       }
       case 'PREPARE': {
         const name = this.ident(), types = this.isOp('(') ? this.parens(() => this.commaList(() => this.dataType())) : [];
@@ -280,8 +284,7 @@ export class Parser {
     if (this.kw('TABLES')) return { k: 'showTables', extended, full, rest: filterRest() };
     if (this.kw('FUNCTIONS')) {
       const like = this.kw('LIKE') ? this.literalString() : null;
-      if (like === null && this.peek().kind !== 'eof' && !this.isOp(';')) return this.rest(start);
-      return { k: 'showFunctions', like };
+      return { k: 'showFunctions', like, rest: filterRest() };
     }
     if (extended || full) throw sqlErr('EXTENDED/FULL are not supported with this type of SHOW query');
     if (this.kw('CREATE')) {
@@ -456,8 +459,8 @@ export class Parser {
     if (this.kw('COMMENT')) { this.literalString(); return { k: 'other', what: 'COMMENT' }; }
     if (this.kws('CHARACTER', 'SET')) { this.objectName(); return { k: 'other', what: 'CHARACTER SET' }; }
     if (this.kw('COLLATE')) { this.objectName(); return { k: 'other', what: 'COLLATE' }; }
-    if (this.kw('CHECK')) { this.parens(() => this.expr()); return { k: 'other', what: 'CHECK' }; }
-    if (this.kw('REFERENCES')) { this.references(); return { k: 'other', what: 'REFERENCES' }; }
+    if (this.kw('CHECK')) { this.parens(() => this.expr()); return { k: 'other', what: 'Check constraints are not currently supported' }; }
+    if (this.kw('REFERENCES')) { this.references(); return { k: 'other', what: 'Foreign key constraints are not currently supported' }; }
     if (this.kw('GENERATED')) {
       if (!this.kw('ALWAYS')) this.expectKw('BY', 'DEFAULT');
       this.expectKw('AS');
@@ -482,8 +485,8 @@ export class Parser {
     if (this.kw('CONSTRAINT')) this.ident();
     if (this.kw('UNIQUE')) { if (!this.kw('INDEX')) this.kw('KEY'); if (!this.isOp('(')) this.ident(); const columns = this.identList(); this.characteristics(); return { k: 'unique', columns }; }
     if (this.kws('PRIMARY', 'KEY')) { if (!this.isOp('(')) this.ident(); const columns = this.identList(); this.characteristics(); return { k: 'primaryKey', columns }; }
-    if (this.kws('FOREIGN', 'KEY')) { if (!this.isOp('(')) this.ident(); this.identList(); this.expectKw('REFERENCES'); this.references(); return { k: 'other', what: 'FOREIGN KEY' }; }
-    if (this.isKw('CHECK') && this.isOp('(', 1)) { this.pos++; this.parens(() => this.expr()); return { k: 'other', what: 'CHECK' }; }
+    if (this.kws('FOREIGN', 'KEY')) { if (!this.isOp('(')) this.ident(); this.identList(); this.expectKw('REFERENCES'); this.references(); return { k: 'other', what: 'Foreign key constraints are not currently supported' }; }
+    if (this.isKw('CHECK') && this.isOp('(', 1)) { this.pos++; this.parens(() => this.expr()); return { k: 'other', what: 'Check constraints are not currently supported' }; }
     if (this.isKw('EXCLUDE') && (this.isKw('USING', 1) || this.isOp('(', 1))) throw planErr('Exclude constraints are not currently supported');
     if (this.pos > p) this.fail('UNIQUE, PRIMARY KEY, FOREIGN KEY, or CHECK');
     return null;
@@ -973,12 +976,13 @@ export class Parser {
       return { k: 'unnest', exprs, ordinality, offset, offsetAlias, alias };
     }
     const name = this.objectName();
-    if (this.dialect.name === 'generic' && this.isKw('PARTITION') && this.isOp('(', 1)) { this.pos++; this.identList(); }
+    let partitioned = false;
+    if (this.dialect.name === 'generic' && this.isKw('PARTITION') && this.isOp('(', 1)) { this.pos++; this.identList(); partitioned = true; }
     const args = this.op('(') ? this.callArgs() : null, ordinality = this.ordinality();
     const alias = this.tableAlias();
     if (this.isKw('WITH') && this.isOp('(', 1)) { this.pos++; this.balanced(); }
     const sample = this.oneOf('TABLESAMPLE', 'SAMPLE') === null ? null : this.tableSample();
-    return this.pivots({ k: 'table', name, alias, args, ordinality, sample });
+    return this.pivots({ k: 'table', name, alias, args, ordinality, sample, partitioned });
   }
   private callArgs(): FunctionArg[] { const args = this.commaList0(() => this.functionArg(), ')'); this.expectOp(')'); return args; }
   private pivots(t: TableFactor): TableFactor {
@@ -1348,7 +1352,7 @@ export class Parser {
       if (t.kw === 'WEEK' && this.isOp('(')) { const day = this.parens(() => this.ident()); return `WEEK(${day.value})`; }
       return t.kw;
     }
-    if ((t.kind === 'word' || t.kind === 'string') && (this.dialect.name === 'generic' || this.dialect.name === 'postgresql' || this.dialect.name === 'snowflake')) return t.value;
+    if ((t.kind === 'word' || t.kind === 'string') && (this.dialect.name === 'generic' || this.dialect.name === 'postgresql' || this.dialect.name === 'snowflake')) return t.kind === 'string' ? `'${t.value}'` : t.quote ? `${t.quote}${t.value}${t.quote === '[' ? ']' : t.quote}` : t.value;
     return this.fail('date/time field', t);
   }
   private interval(): SqlExpr {

@@ -193,10 +193,10 @@ export abstract class ExprPlanner {
       case 'struct': if (e.fields.length > 0) throw notImpl('Struct fields are not supported yet'); return this.struct(e.values, s, scope);
       case 'dictionary': return this.call('named_struct', ...e.entries.flatMap((f) => [literal(f.key.value), go(f.value)]));
       case 'map': return this.makeMap(e.entries.flatMap((x) => [go(x.key), go(x.value)]));
-      case 'groupingSets': return new GroupingSetExpr(e.kind, e.sets.map((l) => {
-        if (e.kind !== 'GROUPING SETS' && l.length !== 1) throw planErr(e.kind === 'ROLLUP' ? 'Tuple expressions are not supported for Rollup expressions' : 'Tuple expressions not are supported for Cube expressions');
-        return l.map(go);
-      }));
+      case 'groupingSets': if (e.kind === 'GROUPING SETS') return new GroupingSetExpr(e.kind, e.sets.map((l) => l.map(go))); return new GroupingSetExpr(e.kind, [e.sets.map((l) => {
+        if (l.length !== 1) throw planErr(e.kind === 'ROLLUP' ? 'Tuple expressions are not supported for Rollup expressions' : 'Tuple expressions not are supported for Cube expressions');
+        return go(l[0]!);
+      })]);
       case 'exists': return new ExistsExpr(this.subquery(e.query, s, scope, false), e.negated);
       case 'inSubquery': { const q = this.subquery(e.query, s, scope, e.expr.k !== 'tuple'); return new InSubqueryExpr(this.checked(e.expr, s, scope), q, e.negated); }
       case 'subquery': return new ScalarSubqueryExpr(this.subquery(e.query, s, scope, true));
@@ -464,8 +464,8 @@ export abstract class ExprPlanner {
     }
     if (c.orderBy.length > 0 && c.over !== null) throw planErr('Aggregate ORDER BY is not implemented for window functions');
     const nulls: NullTreatment | null = c.nullTreatment;
-    if (c.over !== null) {
-      const w = this.windowCall(name, c, this.windowSpec(c.over, scope.windows), nulls, s, scope);
+    if (c.over !== null && (scope.windows !== null || !('value' in c.over))) {
+      const w = this.windowCall(name, c, this.windowSpec(c.over, scope.windows ?? []), nulls, s, scope);
       if (w !== null) return w;
     } else {
       const agg = this.src.aggregate(name);

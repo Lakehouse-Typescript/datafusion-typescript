@@ -21,7 +21,7 @@ export interface Token {
 const tokenizerError = (m: string, line: number, col: number): DataFusionError =>
   new DataFusionError('SQL_PARSE', `TokenizerError("${m} at Line: ${line}, Column: ${col}")`);
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9';
-const OPS3 = ['->>', '!~*', '~~*', '<=>', '#>>'], OPS4 = ['!~~*'];
+const OPS3 = ['->>', '!~*', '!~~', '~~*', '<=>', '#>>'], OPS4 = ['!~~*'];
 const OPS2 = ['->', '||', '|>', '=>', '==', '!=', '!~', '<=', '<>', '<<', '<@', '>=', '>>', '::', ':=', '&&', '^@', '~*', '~~', '#>', '#-', '@>', '@?', '@@', '?|', '?&'];
 
 /** Splits SQL text into tokens. Whitespace and comments are dropped. */
@@ -140,7 +140,7 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
       }
       push('placeholder', sql.slice(i, p), p); continue;
     }
-    if (ch === '?' && next !== '|' && next !== '&') { let p = i + 1; while (isDigit(sql[p])) p++; push('placeholder', sql.slice(i, p), p); continue; }
+    if (ch === '?' && (!flags.has('geometric') || (next !== '|' && next !== '&'))) { let p = i + 1; while (isDigit(sql[p])) p++; push('placeholder', sql.slice(i, p), p); continue; }
     if (isStart.test(ch) && !((ch === '@' || ch === '#') && !(isStart.test(charAt(i + 1)) && next !== '@' && next !== '#') && !(ch === '@' && next === '@' && isStart.test(charAt(i + 2))))) {
       const e = words(i + ch.length); push('word', sql.slice(i, e), e); continue;
     }
@@ -149,7 +149,7 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
     const four = sql.slice(i, i + 4), three = four.slice(0, 3), two = four.slice(0, 2);
     if (OPS4.includes(four)) { push('op', four, i + 4); continue; }
     if (OPS3.includes(three)) { push('op', three, i + 3); continue; }
-    if (OPS2.includes(two) && !(two === '|>' && !flags.has('pipe'))) { push('op', two, i + 2); continue; }
+    if (OPS2.includes(two) && !(two === '|>' && !flags.has('pipe')) && !(two[0] === '?' && !flags.has('geometric'))) { push('op', two, i + 2); continue; }
     if ('()[]{},;.:+-*/%=<>!|&^~#@?\\'.includes(ch)) { push('op', ch, i + 1); continue; }
     throw tokenizerError(`Unexpected character '${ch}'`, l, col);
   }

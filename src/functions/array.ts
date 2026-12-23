@@ -519,7 +519,7 @@ const arrayElement = fn('array_element', ['array_extract', 'list_element', 'list
     return t.item.type;
   },
   schemaName(args) {
-    if (args.length !== 2) throw execErr(`expect 2 args, got ${args.length}`);
+    if (args.length !== 2) return `array_element(${args.map((a) => a.outName).join(',')})`;
     return `${args[0]!.outName}[${args[1]!.outName}]`;
   },
   invoke: kernel(([a, x], n) => {
@@ -539,7 +539,7 @@ const arrayElement = fn('array_element', ['array_extract', 'list_element', 'list
 const arraySlice = fn('array_slice', ['list_slice'], sig.oneOf(array('array', 'index', 'index'), array('array', 'index', 'index', 'index')), 'The elements between two indexes, both included, optionally by steps. Indexes count from 1, or from the end when negative.', 'array_slice(array, begin, end)', {
   returnType: sameAsFirst,
   schemaName(args) {
-    if (args.length === 0) throw execErr('no argument');
+    if (args.length === 0) return 'array_slice()';
     return `${args[0]!.outName}[${args.slice(1).map((e) => e.outName).join(':')}]`;
   },
   invoke: kernel(([a, b, c, d], n, ctx) => {

@@ -214,30 +214,24 @@ export function decimalLimit(t: DecimalType): bigint { return (1n << (t.kind ===
 const TICK_NS: Record<TimeUnit, bigint> = { Second: NS_PER_SEC, Millisecond: 1_000_000n, Microsecond: 1000n, Nanosecond: 1n };
 const outOfRange = (): Error => arrowErr('Compute error: Timestamp out of range');
 
-/** Adds an interval to a timestamp tick, following the wall clock of the zone for months and days. */
+/** Adds an interval to a timestamp tick: first months, then days, both on the wall clock of the zone, then the rest. */
 export function addInterval(tick: bigint, unit: TimeUnit, tz: string | null, iv: IntervalValue): bigint {
   const ns = TICK_NS[unit];
   let v = tick;
-  if (iv.months !== 0 || iv.days !== 0) {
-    const perDay = NS_PER_DAY / ns, perSec = NS_PER_SEC / ns;
-    const zone = tz === null ? null : getZone(tz);
-    let off = 0n;
-    if (zone) { off = BigInt(zone.offsetAtUtc(Number(floorDivBig(v, perSec)))); v += off * perSec; }
-    let days = floorDivBig(v, perDay);
-    const tod = v - days * perDay;
-    let dn = Number(days);
-    if (iv.months !== 0) dn = addMonthsToDays(dn, iv.months);
-    dn += iv.days;
-    if (dn > 95_026_236 || dn < -96_465_658) throw outOfRange();
-    days = BigInt(dn);
-    v = days * perDay + tod;
-    if (zone) {
-      const local = Number(floorDivBig(v, perSec));
-      const o = localToOffset(zone, local);
-      if (o === null) throw outOfRange();
-      v -= BigInt(o) * perSec;
-    }
-  }
+  const perDay = NS_PER_DAY / ns, perSec = NS_PER_SEC / ns, zone = tz === null || (iv.months === 0 && iv.days === 0) ? null : getZone(tz);
+  /** Moves the date and keeps the wall-clock time, which must exist exactly once on the new day. */
+  const move = (f: (day: number) => number): void => {
+    const local = zone === null ? v : v + BigInt(zone.offsetAtUtc(Number(floorDivBig(v, perSec)))) * perSec;
+    const day = floorDivBig(local, perDay), to = f(Number(day));
+    if (to > 95_026_236 || to < -96_465_292) throw outOfRange();
+    v = local + (BigInt(to) - day) * perDay;
+    if (zone === null) return;
+    const o = localToOffset(zone, Number(floorDivBig(v, perSec)), 'none');
+    if (o === null) throw outOfRange();
+    v -= BigInt(o) * perSec;
+  };
+  if (iv.months !== 0) move((d) => addMonthsToDays(d, iv.months));
+  if (iv.days !== 0) move((d) => d + iv.days);
   if (iv.nanos !== 0n) v += ns === 1n ? iv.nanos : iv.nanos / ns;
   if (v > I64_MAX || v < I64_MIN) throw outOfRange();
   return v;
@@ -301,8 +295,7 @@ export function roundEven(v: number): number {
 
 function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, valid: Uint8Array | null): Vector {
   let lt = l.type, rt = r.type;
-  const commute = (op === '+' && (lt.kind === 'Duration' || lt.kind === 'Interval') && (rt.kind === 'Date32' || rt.kind === 'Date64' || rt.kind === 'Timestamp' || rt.kind === 'Time32' || rt.kind === 'Time64'))
-    || (op === '*' && rt.kind === 'Interval' && lt.kind !== 'Interval');
+  const commute = (op === '+' && (lt.kind === 'Duration' || lt.kind === 'Interval') && (rt.kind === 'Date32' || rt.kind === 'Date64' || rt.kind === 'Timestamp' || rt.kind === 'Time32' || rt.kind === 'Time64'));
   if (commute) { [l, r] = [r, l]; [lt, rt] = [rt, lt]; }
   const sign = op === '-' ? -1 : 1;
   const iv = (i: number): IntervalValue => at(r, i) as IntervalValue;
@@ -320,7 +313,7 @@ function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, 
         let v = x.months === 0 ? d : addMonthsToDays(d, x.months);
         v += x.days;
         if (x.nanos !== 0n) v += Number(sign === -1 && op === '-' ? x.nanos / NS_PER_DAY : x.nanos / NS_PER_DAY);
-        if (v > 95_026_236 || v < -96_465_658) throw over(d, op === '-' ? x.neg() : x);
+        if (v > 95_026_236 || v < -96_465_292) throw over(d, op === '-' ? x.neg() : x);
         out[i] = v;
       }
       return new Vector(t, n, out, valid);
@@ -345,12 +338,13 @@ function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, 
     }
     if (lt.kind === 'Interval') return Vector.from(t, Array.from({ length: n }, (_, i) => (valid !== null && valid[i] === 0 ? null : intervalAdd(at(l, i) as IntervalValue, iv(i), sign))));
   }
-  if (lt.kind === 'Interval' && (op === '*' || op === '/')) {
+  if (lt.kind === 'Interval' && rt.kind === 'Float64') {
+    if (op !== '/') throw arrowErr(`Invalid argument error: Invalid interval arithmetic operation: ${typeToString(lt)} ${op} Float64`);
     return Vector.from(t, Array.from({ length: n }, (_, i) => {
       if (valid !== null && valid[i] === 0) return null;
       const f = at(r, i) as number;
-      if (op === '/') { if (f === 0) throw divByZero(); return intervalMul(at(l, i) as IntervalValue, 1 / f); }
-      return intervalMul(at(l, i) as IntervalValue, f, lt.unit === 'DayTime');
+      if (f === 0) throw divByZero();
+      return intervalMul(at(l, i) as IntervalValue, 1 / f);
     }));
   }
   if ((lt.kind === 'Timestamp' && (rt.kind === 'Timestamp' || rt.kind === 'Duration')) || (lt.kind === 'Duration' && rt.kind === 'Duration')) {

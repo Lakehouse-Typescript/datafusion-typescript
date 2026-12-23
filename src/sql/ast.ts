@@ -112,7 +112,7 @@ export type SelectItem =
 export interface TableAlias { readonly name: Ident; readonly columns: readonly Ident[] }
 export interface TableSample { readonly method: string | null; readonly quantity: SqlExpr | null; readonly unit: 'ROWS' | 'PERCENT' | null; readonly bucket: readonly [number, number] | null; readonly seed: SqlValue | null; readonly offset: boolean }
 export type TableFactor =
-  | { readonly k: 'table'; readonly name: ObjectName; readonly alias: TableAlias | null; readonly args: readonly FunctionArg[] | null; readonly ordinality: boolean; readonly sample: TableSample | null }
+  | { readonly k: 'table'; readonly name: ObjectName; readonly alias: TableAlias | null; readonly args: readonly FunctionArg[] | null; readonly ordinality: boolean; readonly sample: TableSample | null; readonly partitioned?: boolean }
   | { readonly k: 'derived'; readonly lateral: boolean; readonly query: Query; readonly alias: TableAlias | null }
   | { readonly k: 'function'; readonly lateral: boolean; readonly name: ObjectName; readonly args: readonly FunctionArg[]; readonly ordinality: boolean; readonly alias: TableAlias | null }
   | { readonly k: 'unnest'; readonly exprs: readonly SqlExpr[]; readonly ordinality: boolean; readonly offset: boolean; readonly offsetAlias: Ident | null; readonly alias: TableAlias | null }
@@ -204,7 +204,7 @@ export type Statement =
   | { readonly k: 'reset'; readonly name: string }
   | { readonly k: 'showTables'; readonly extended: boolean; readonly full: boolean; readonly rest: boolean }
   | { readonly k: 'showColumns'; readonly extended: boolean; readonly full: boolean; readonly table: ObjectName; readonly rest: boolean }
-  | { readonly k: 'showFunctions'; readonly like: string | null }
+  | { readonly k: 'showFunctions'; readonly like: string | null; readonly rest: boolean }
   | { readonly k: 'showCreate'; readonly object: string; readonly name: ObjectName }
   | { readonly k: 'createTable'; readonly name: ObjectName; readonly columns: readonly ColumnDef[]; readonly constraints: readonly TableConstraint[]; readonly query: Query | null; readonly orReplace: boolean; readonly ifNotExists: boolean; readonly temporary: boolean; readonly unsupported: string | null; readonly like: ObjectName | null }
   | { readonly k: 'createView'; readonly name: ObjectName; readonly columns: readonly Ident[]; readonly columnOptions: boolean; readonly query: Query; readonly orReplace: boolean; readonly temporary: boolean; readonly ifNotExists: boolean; readonly unsupported: string | null; readonly text: string }

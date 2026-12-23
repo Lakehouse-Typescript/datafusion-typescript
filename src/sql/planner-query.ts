@@ -180,7 +180,7 @@ export abstract class QueryPlanner extends ExprPlanner {
         if (f.args !== null) {
           const name = identText(f.name[0]!);
           const args = f.args.map((a) => {
-            if (a.name !== null || a.value.k === 'wildcard' || a.value.k === 'qualifiedWildcard') throw planErr(`Unsupported function argument type: ${a.name === null ? '*' : `${identText(a.name)} ${a.op} ${a.value.k === 'wildcard' || a.value.k === 'qualifiedWildcard' ? '*' : sqlBrief(a.value)}`}`);
+            if (a.name !== null || a.value.k === 'wildcard' || a.value.k === 'qualifiedWildcard') throw planErr(`Unsupported function argument type: ${a.name === null ? (a.value.k === 'qualifiedWildcard' ? `${nameText(a.value.name)}.*` : '*') : `${identText(a.name)} ${a.op} ${a.value.k === 'wildcard' || a.value.k === 'qualifiedWildcard' ? '*' : sqlBrief(a.value)}`}`);
             return this.expr(a.value, NO_COLUMNS, scope);
           });
           return [scan(new TableRef(`${name}()`), this.src.tableFunction(name, args)), f.alias];
@@ -230,9 +230,15 @@ export abstract class QueryPlanner extends ExprPlanner {
   }
 
   // ---- SELECT ----
+  /** WHERE and GROUP BY do not know the names of the WINDOW clause: `max(x) OVER w` is an aggregate there. */
+  private withoutWindows<T>(scope: Scope, f: () => T): T {
+    const windows = scope.windows;
+    scope.windows = null;
+    try { return f(); } finally { scope.windows = windows; }
+  }
   protected where(e: SqlExpr | null, p: LogicalPlan, scope: Scope): LogicalPlan {
     if (e === null) return p;
-    const x = this.checked(e, p.schema, scope);
+    const x = this.withoutWindows(scope, () => this.checked(e, p.schema, scope));
     if (some(x, (y) => y.kind === 'aggregate')) throw planErr('Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead');
     noWindowFunctions(x, 'WHERE');
     const using = new Set<string>();
@@ -307,7 +313,7 @@ export abstract class QueryPlanner extends ExprPlanner {
       const free = new Map(names);
       for (const f of base.schema.fields) free.delete(f.field.name);
       group = sel.groupBy.map((e) => {
-        const x = byPosition(resolveAliases(this.expr(e, combined, scope), free), select);
+        const x = byPosition(resolveAliases(this.withoutWindows(scope, () => this.expr(e, combined, scope)), free), select);
         noWindowFunctions(x, 'GROUP BY');
         const n = normalize(x, projected);
         this.checkColumns(base.schema, [n]);
@@ -347,8 +353,9 @@ export abstract class QueryPlanner extends ExprPlanner {
         const r = expandUnnest(p, [...select, ...on, ...keys.map((k) => k.expr)].map((e) => [e]));
         const only = (es: readonly Expr[], clause: string): Expr => { if (es.length !== 1) throw notImpl(`${clause} expressions that expand to multiple columns are not supported with DISTINCT ON`); return es[0]!; };
         const n = select.length, m = on.length;
+        on = r.groups.slice(n, n + m).map((g) => only(g, 'DISTINCT ON'));
         keys = keys.map((k, i) => k.withExpr(only(r.groups[n + m + i]!, 'ORDER BY')));
-        p = distinctOn(r.plan, r.groups.slice(n, n + m).map((g) => only(g, 'DISTINCT ON')), r.groups.slice(0, n).flat(), null);
+        p = distinctOn(r.plan, on, r.groups.slice(0, n).flat(), null);
       }
     }
     if (sel.distributeBy.length > 0) p = new Repartition(p, { k: 'distributeBy', exprs: sel.distributeBy.map((e) => normalize(this.expr(e, combined, scope), p)) });
@@ -443,6 +450,7 @@ type Unnested = Map<string, { column: ColumnExpr; lists: { output: ColumnExpr; d
 /** Splits one expression into what runs below the unnest (collected in `inner`) and what runs above it. */
 function splitUnnest(e: Expr, s: DFSchema, inner: Inner, columns: Unnested): Expr[] {
   if (!some(e, (x) => x.kind === 'unnest')) {
+    walk(e, (x) => { if (x.kind === 'column') inner.push(x); });
     const name = inner.push(e);
     return [e.kind === 'column' || e.kind === 'wildcard' ? e : new ColumnExpr(null, name)];
   }
@@ -460,7 +468,7 @@ function splitUnnest(e: Expr, s: DFSchema, inner: Inner, columns: Unnested): Exp
     const name = `${PLACEHOLDER}(${arg.outName})`, column = new ColumnExpr(null, name), t = fieldOf(arg, s).type;
     inner.push(arg.alias(name));
     if (t.kind === 'Struct') {
-      if (!root || depth !== 1) throw internalErr('unnest on struct can only be applied at the root level of select expression');
+      if (!root || depth !== 1) throw internalErr('Assertion failed: struct_allowed: unnest on struct can only be applied at the root level of select expression');
       columns.set(name, { column, lists: [] });
       const out = t.fields.map((f) => new ColumnExpr(null, `${name}.${f.name}`));
       if (out.length !== 1) whole = out;

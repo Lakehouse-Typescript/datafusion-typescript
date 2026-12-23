@@ -7,6 +7,7 @@ import type { Constraint } from '../logical/deps.ts';
 import { CastExpr, ColumnExpr, type Expr, PlaceholderExpr, type SortKey, columnsOf, literal, typeAndMetadata, walk } from '../logical/expr.ts';
 import { Analyze, CopyTo, Ddl, type DdlOp, Dml, EmptyRelation, Explain, type ExplainFormat, type LogicalPlan, type MergeActionPlan, type MergeClausePlan, Show, type ShowKind, StatementNode, type StatementOp, subqueriesOf, visitPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
+import { METRIC_CATEGORIES, explainFormat, metricCategories, metricLevel } from '../logical/explain-options.ts';
 import { castTo, fieldOf } from '../logical/types.ts';
 import { DataFusionError, configErr, execErr, notImpl, planErr, schemaErr, sqlErr } from '../util/errors.ts';
 import type { ColumnDef, Ident, MergeClause, ObjectName, OptionList, OrderKey, Query, SqlExpr, SqlValue, Statement, TableConstraint, TableFactor } from './ast.ts';
@@ -20,6 +21,17 @@ type Of<K extends Statement['k']> = Extract<Statement, { k: K }>;
 const nameOf = (n: ObjectName): string => n.map(lowerIdent).join('.');
 const ZONE_NAMES = new Set(['timezone', 'time.zone']);
 const settingName = (n: string): string => { const l = n.toLowerCase(); return ZONE_NAMES.has(l) ? 'datafusion.execution.time_zone' : l; };
+/** Placeholders in the body of a function must name one of its arguments. */
+function checkPlaceholders(e: Expr, args: number): void {
+  const bad = (id: string): boolean => {
+    if (!/^\$\d+$/.test(id)) throw planErr(`Unknown placeholder: ${id}`);
+    return Number(id.slice(1)) < 1 || Number(id.slice(1)) > args;
+  };
+  walk(e, (x) => {
+    if (x.kind === 'placeholder' && bad(x.id)) throw planErr(`Invalid placeholder, out of range: ${x.id}`);
+    if (x.kind === 'scalarSubquery' || x.kind === 'exists' || x.kind === 'inSubquery' || x.kind === 'setComparison') visitPlan(x.subquery.plan, (p) => { for (const y of p.expressions()) checkPlaceholders(y, args); });
+  });
+}
 /** Text of a value in SET and OPTIONS; null when it has none there. */
 export function valueText(v: SqlValue): string | null {
   switch (v.k) {
@@ -27,29 +39,6 @@ export function valueText(v: SqlValue): string | null {
     case 'bool': return String(v.value);
     default: return null;
   }
-}
-const FORMATS = new Set(['indent', 'tree', 'pgjson', 'graphviz']);
-export function explainFormat(s: string): ExplainFormat {
-  const f = s.toLowerCase();
-  if (!FORMATS.has(f)) throw configErr(`Invalid explain format. Expected 'indent', 'tree', 'pgjson' or 'graphviz'. Got '${s}'`);
-  return f as ExplainFormat;
-}
-export function metricLevel(s: string): 'summary' | 'dev' {
-  const l = s.trim().toLowerCase();
-  if (l !== 'summary' && l !== 'dev') throw configErr(`Invalid explain analyze level. Expected 'summary' or 'dev'. Got '${l}'`);
-  return l;
-}
-const CATEGORIES = ['rows', 'bytes', 'timing', 'uncategorized'] as const;
-/** Metric categories to show; null means all of them. */
-export function metricCategories(s: string): readonly string[] | null {
-  const l = s.trim().toLowerCase();
-  if (l === 'all') return null;
-  if (l === 'none') return [];
-  return [...new Set(l.split(',').map((p) => {
-    const c = p.trim();
-    if (!(CATEGORIES as readonly string[]).includes(c)) throw configErr(`Invalid metric category '${c}'. Expected 'rows', 'bytes', 'timing', or 'uncategorized'.`);
-    return c;
-  }))];
 }
 interface ExplainOptions { analyze: boolean; verbose: boolean; format: ExplainFormat | null; level: 'summary' | 'dev' | null; categories: readonly string[] | null | undefined; statistics: boolean | null }
 function explainOptions(s: Of<'explain'>): ExplainOptions {
@@ -79,7 +68,7 @@ function explainOptions(s: Of<'explain'>): ExplainOptions {
       case 'costs': o.statistics = flag(); break;
       case 'timing': {
         const on = flag(), now = explicit ? o.categories ?? null : null;
-        if (now === null) o.categories = on ? null : CATEGORIES.filter((c) => c !== 'timing');
+        if (now === null) o.categories = on ? null : METRIC_CATEGORIES.filter((c) => c !== 'timing');
         else o.categories = on ? [...new Set([...now, 'timing'])] : now.filter((c) => c !== 'timing');
         break;
       }
@@ -138,7 +127,7 @@ export class StatementPlanner extends QueryPlanner {
       case 'showColumns':
         if (s.rest) throw notImpl('SHOW COLUMNS with WHERE or LIKE is not supported');
         return show({ k: 'columns', table: existing(s.table), detail: s.full || s.extended ? 'full' : 'basic' }, s.full || s.extended ? INFO.columns : INFO.basicColumns);
-      case 'showFunctions': return show({ k: 'functions', filter: s.like }, INFO.functions);
+      case 'showFunctions': if (s.rest) throw planErr('Unsupported SHOW FUNCTIONS filter'); return show({ k: 'functions', filter: s.like }, INFO.functions);
       case 'showCreate':
         if (s.object !== 'TABLE') throw notImpl('Only `SHOW CREATE TABLE  ...` statement is supported');
         return show({ k: 'createTable', table: existing(s.name) }, INFO.views);
@@ -220,14 +209,14 @@ export class StatementPlanner extends QueryPlanner {
     if (!o.analyze) return new Explain(input, o.verbose, format, o.statistics);
     if (format === 'pgjson' && this.src.setting('datafusion.explain.show_statistics') === 'true') throw planErr('EXPLAIN ANALYZE with FORMAT pgjson does not support show_statistics');
     if (format === 'tree' || format === 'graphviz') throw planErr(`EXPLAIN ANALYZE with FORMAT ${format} is not supported`);
-    return new Analyze(input, o.verbose, format, o.level, o.categories === undefined ? null : o.categories ?? CATEGORIES);
+    return new Analyze(input, o.verbose, format, o.level, o.categories === undefined ? null : o.categories ?? METRIC_CATEGORIES);
   }
   private setValue(s: Of<'set'>): string {
     if (s.scope !== null) throw notImpl('SET with scope modifiers is not supported');
     if (s.values.length !== 1) throw planErr('SET only supports single value assignment');
     const v = s.values[0]!;
     if (v.k === 'ident') return lowerIdent(v.id);
-    if (v.k === 'value') { const t = valueText(v.value); if (t === null) throw planErr(`Unsupported value ${sqlBrief(v)}`); return t; }
+    if (v.k === 'value') { const t = valueText(v.value); if (t === null) throw planErr(`Unsupported value ${v.value.k === 'null' ? 'Null' : sqlBrief(v)}`); return t; }
     if (v.k === 'unary') { if (v.op !== '+' && v.op !== '-') throw planErr(`Unsupported unary op ${v.op}`); return `${v.op}${sqlBrief(v.expr)}`; }
     throw planErr(`Unsupported expr ${sqlBrief(v)}`);
   }
@@ -242,16 +231,13 @@ export class StatementPlanner extends QueryPlanner {
   private defaults(cols: readonly ColumnDef[], scope: Scope): Record<string, Expr> {
     const out: Record<string, Expr> = {};
     for (const c of cols) for (const o of c.options) if (o.k === 'default') {
-      try { out[this.ident(c.name)] = this.checked(o.expr, EMPTY, scope); } catch (e) {
-        if (e instanceof DataFusionError && e.code === 'SCHEMA' && /No field named/.test(e.message)) throw planErr(`Column reference is not allowed in the DEFAULT expression : ${e.message}`);
-        throw e;
-      }
+      out[this.ident(c.name)] = this.checked(o.expr, EMPTY, scope);
       break;
     }
     return out;
   }
   private constraints(own: readonly TableConstraint[], cols: readonly ColumnDef[], s: DFSchema): Constraint[] {
-    const inline = cols.flatMap((c) => c.options.flatMap((o): TableConstraint[] => (o.k === 'unique' || o.k === 'primaryKey' ? [{ k: o.k, columns: [c.name] }] : o.k === 'other' && /^(Foreign key|Check) /.test(o.what) ? [{ k: 'other', what: o.what }] : [])));
+    const inline = cols.flatMap((c) => c.options.flatMap((o): TableConstraint[] => (o.k === 'unique' || o.k === 'primaryKey' ? [{ k: o.k, columns: [c.name] }] : o.k === 'other' && / constraints are not /.test(o.what) ? [{ k: 'other', what: o.what }] : [])));
     return [...own, ...inline].map((c): Constraint => {
       if (c.k === 'other') throw planErr(c.what);
       const what = c.k === 'primaryKey' ? 'primary key' : 'unique constraint';
@@ -305,7 +291,9 @@ export class StatementPlanner extends QueryPlanner {
     if (unnamed !== 0 && unnamed !== args.length) throw planErr('All function arguments must use either named or positional style.');
     const scope = new Scope();
     scope.params = args.map((a) => new Field(a.name ?? '', a.type, true));
-    return { k: 'createFunction', name, orReplace: s.orReplace, temporary: s.temporary, args, returnType, language: s.language?.value ?? null, behavior: s.behavior, body: s.body === null ? null : this.checked(s.body, EMPTY, scope), schema: null };
+    const body = s.body === null ? null : this.checked(s.body, EMPTY, scope);
+    for (const e of [...args.map((a) => a.default), body]) if (e !== null) checkPlaceholders(e, args.length);
+    return { k: 'createFunction', name, orReplace: s.orReplace, temporary: s.temporary, args, returnType, language: s.language?.value ?? null, behavior: s.behavior, body, schema: null };
   }
   private drop(s: Of<'drop'>): DdlOp {
     if (s.names.length === 0) throw sqlErr('Missing table name.');
@@ -319,7 +307,7 @@ export class StatementPlanner extends QueryPlanner {
         if (r.catalog !== null) throw sqlErr('Invalid schema specifier (has 3 parts)');
         return { k: 'dropSchema', name: r.table, catalog: r.schema, ifExists: s.ifExists, cascade: s.cascade };
       }
-      case 'DATABASE': return { k: 'dropCatalog', name: nameOf(n), ifExists: s.ifExists };
+      case 'DATABASE': return { k: 'dropCatalog', name: nameOf(n), ifExists: s.ifExists, cascade: s.cascade };
       case 'OTHER': throw notImpl('Only `DROP TABLE/VIEW/SCHEMA/CATALOG/DATABASE  ...` statement is supported currently');
     }
   }
@@ -417,7 +405,7 @@ export class StatementPlanner extends QueryPlanner {
     const into: TableFactor = s.into;
     if (into.k !== 'table') throw planErr('Cannot MERGE INTO non-table relation!');
     if (into.alias !== null && into.alias.columns.length > 0) throw notImpl('MERGE target alias column lists are not supported');
-    if (into.args !== null || into.ordinality || into.sample !== null) throw notImpl('MERGE target table modifiers are not supported');
+    if (into.args !== null || into.ordinality || into.sample !== null || into.partitioned) throw notImpl('MERGE target table modifiers are not supported');
     const table = this.tableRef(into.name), target: TableProvider = this.src.table(table), name = into.alias === null ? table : new TableRef(this.ident(into.alias.name));
     const own = DFSchema.fromSchema(target.schema, name), scope = new Scope(), source = this.fromTables([{ relation: s.source, joins: [] }], scope);
     if (source.schema.fields.some((f) => f.qualifier !== null && sameTable(f.qualifier, name))) throw planErr(`MERGE target qualifier '${name}' conflicts with a source qualifier`);

@@ -3,7 +3,7 @@ import { DataType as D, type DataType, Field, type ListType, type Metadata, NO_M
 import { Scalar, Vector } from '../arrow/vector.ts';
 import { binarySignature, canCast, typeUnionCoercion } from '../arrow/coercion.ts';
 import { cast } from '../arrow/cast.ts';
-import { signatureError, verifyArguments, type Callable } from '../functions/signature.ts';
+import { verifyArguments } from '../functions/signature.ts';
 import type { FieldOrLambda, HigherOrderFunction } from '../functions/types.ts';
 import { DataFusionError, notImpl, planErr } from '../util/errors.ts';
 import { ColumnExpr, CastExpr, type Expr, LiteralExpr, ScalarSubqueryExpr, type SubqueryPlan, exprEquals } from './expr.ts';
@@ -39,13 +39,6 @@ function castField(src: Field, target: Field, safe: boolean): Field {
     if (EXT_NAME in meta || EXT_META in meta) { const m = { ...meta }; delete m[EXT_NAME]; delete m[EXT_META]; meta = m; }
   }
   return new Field(src.name, target.type, safe || src.nullable, meta);
-}
-/** Coerced argument fields of a call, or an error that lists the signatures the function has. */
-function verified(f: Callable, fields: readonly Field[]): Field[] {
-  try { return verifyArguments(f, fields); } catch (e) {
-    if (!(e instanceof DataFusionError)) throw e;
-    throw planErr(`${e.code === 'PLAN' ? e.detail : e.message}. ${signatureError(f, fields.map((x) => x.type))}`);
-  }
 }
 function scalarArg(e: Expr, t: DataType): Scalar | null {
   if (e.kind !== 'literal') return null;
@@ -97,13 +90,13 @@ function compute(e: Expr, s: DFSchema): Field {
     }
     case 'scalarSubquery': { const f = e.subquery.plan.schema.field(0); return f.withNullable(f.nullable || minRows(e.subquery.plan) === 0); }
     case 'scalarFn': {
-      const fields = verified(e.func, all(e.args)), scalars = e.args.map((a, i) => scalarArg(a, fields[i]!.type)), args = { fields, types: fields.map((f) => f.type), scalars };
+      const fields = verifyArguments(e.func, all(e.args)), scalars = e.args.map((a, i) => scalarArg(a, fields[i]!.type)), args = { fields, types: fields.map((f) => f.type), scalars };
       return e.func.returnField ? e.func.returnField(args) : new Field(e.outName, e.func.returnType(args), true);
     }
     case 'aggregate': return aggregateField(e.func, all(e.args), e.outName);
     case 'window': {
       if ('aggregate' in e.func) return aggregateField(e.func.aggregate, all(e.args), e.outName);
-      return e.func.window.returnField(verified(e.func.window, all(e.args)), e.outName);
+      return e.func.window.returnField(verifyArguments(e.func.window, all(e.args)), e.outName);
     }
     case 'higherOrder': {
       const args = e.args.map((a): FieldOrLambda => (a.kind === 'lambda' ? { lambda: new Field(a.outName, typeOf(a.body, s), nullableOf(a.body, s)) } : { field: fieldOf(a, s) }));
@@ -126,12 +119,17 @@ function compute(e: Expr, s: DFSchema): Field {
 }
 type AnyAggregate = Extract<Expr, { kind: 'aggregate' }>['func'];
 function aggregateField(f: AnyAggregate, args: readonly Field[], name: string): Field {
-  const fields = verified(f, args);
+  const fields = verifyArguments(f, args);
   return f.returnField ? f.returnField(fields) : new Field(name, f.returnType(fields.map((x) => x.type)), true);
 }
 /** Value arguments of a higher-order call after coercion. */
 export function coerceHigherOrder(f: HigherOrderFunction, args: readonly FieldOrLambda[]): FieldOrLambda[] {
   const apply = (as: readonly FieldOrLambda[], ts: readonly DataType[]): FieldOrLambda[] => { let i = 0; return as.map((a) => { if (!('field' in a)) return a; const t = ts[i++]!; return typeEquals(t, a.field.type) ? a : { field: a.field.withType(t) }; }); };
+  if (args.length !== f.args.length) throw planErr(`The function '${f.name}' expected ${f.args.length} argument(s) but received ${args.length}`);
+  f.args.forEach((want, i) => {
+    const got = 'field' in args[i]! ? 'value' : 'lambda';
+    if (got !== want) throw planErr(`The function '${f.name}' expected a ${want} at position ${i} but received a ${got}`);
+  });
   const vals = args.filter((a): a is { field: Field } => 'field' in a).map((a) => a.field.type);
   let out = apply(args, f.coerceValueTypes(vals));
   const again = f.coerceForLambdas?.(out) ?? null;

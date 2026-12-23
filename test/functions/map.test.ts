@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DataType as D, Field, isList, parseDataType, typeEquals, typeToString, type DataType, type MapType } from '../../src/arrow/datatype.ts';
+import { DataType as D, Field, isList, typeEquals, typeToString, type DataType, type MapType } from '../../src/arrow/datatype.ts';
+import { parseDataType } from '../../src/arrow/type-parser.ts';
 import { castVector } from '../../src/arrow/cast.ts';
 import { Scalar, Vector, toVector, type Datum, type Raw } from '../../src/arrow/vector.ts';
 import { mapFunctions } from '../../src/functions/map.ts';
