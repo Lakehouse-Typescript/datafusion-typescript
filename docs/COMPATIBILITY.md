@@ -15,6 +15,9 @@ DataFusion checks its SQL with `sqllogictest` files: statements with their expec
 | Errors of queries | 889 of 900 | 82 of 82 |
 | Errors of statements | 716 of 717 | 74 of 74 |
 
+With everything on worker threads (`DATAFUSION_TEST_THREADS=2 npm run slt`), rows and errors are the same. 4 plans differ: tables
+that workers fill take another number of bytes, which plans show and which can swap the sides of a join.
+
 What is left:
 
 | Records | Why |
@@ -39,6 +42,9 @@ What is left:
 
 **Order.** Without `ORDER BY` the order of rows is not defined in either engine. Among rows that `ORDER BY` calls equal, this
 engine keeps the order of the input; DataFusion does not promise one.
+
+**Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
+a batch without rows too, for example above a join that finds nothing, and then the query fails there.
 
 **Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits on one partition; with several, the last digits depend on
 which rows meet first, in both engines. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
