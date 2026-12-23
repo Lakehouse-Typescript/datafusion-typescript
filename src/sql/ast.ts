@@ -44,8 +44,8 @@ export interface FunctionCall {
   readonly orderBy: readonly OrderKey[];
   readonly limit: SqlExpr | null;
   readonly separator: SqlValue | null;
-  /** Argument clauses the planner rejects, by name. */
-  readonly clauses: readonly string[];
+  /** Argument clauses the planner rejects: their name, and what they say as `text` followed by `value`. */
+  readonly clauses: readonly { readonly name: string; readonly text: string; readonly value: SqlExpr | null }[];
   readonly withinGroup: readonly OrderKey[];
   readonly filter: SqlExpr | null;
   readonly nullTreatment: 'IGNORE NULLS' | 'RESPECT NULLS' | null;

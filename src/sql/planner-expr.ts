@@ -432,12 +432,10 @@ export abstract class ExprPlanner {
     const shown = nameText(c.name);
     if (c.parameters !== null) throw notImpl(`Calling ${shown}: parameters are not supported`);
     if (c.subquery === null && !c.bare) {
-      if (c.nullTreatment !== null && c.clauses.includes('NULL TREATMENT')) throw notImpl(`Calling ${shown}: Duplicated null treatment clause`);
-      if (c.clauses.includes('ORDER BY')) throw c.withinGroup.length > 0 ? planErr('ORDER BY clause is only permitted in WITHIN GROUP clause when a WITHIN GROUP is used') : notImpl(`Calling ${shown}: Duplicated ORDER BY clause in function arguments`);
       if (c.limit !== null) throw notImpl(`Calling ${shown}: LIMIT not supported in function arguments: ${sqlBrief(c.limit)}`);
       if (c.separator !== null) throw notImpl(`Calling ${shown}: SEPARATOR not supported in function arguments: ${c.separator.k === 'string' ? `'${c.separator.text}'` : c.separator.k}`);
       const other = c.clauses[0];
-      if (other !== undefined) throw notImpl(`Calling ${shown}: ${other} not supported in function arguments`);
+      if (other !== undefined) throw notImpl(`Calling ${shown}: ${other.name} not supported in function arguments: ${other.text}${other.value === null ? '' : sqlBrief(other.value)}`);
       if (c.withinGroup.length > 1) throw notImpl('Only a single ordering expression is permitted in a WITHIN GROUP clause');
     }
     if (c.over !== null && c.withinGroup.length > 0) throw planErr('OVER and WITHIN GROUP clause cannot be used together. OVER is for window functions, whereas WITHIN GROUP is for ordered set aggregate functions');

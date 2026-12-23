@@ -81,7 +81,7 @@ test('casts to a named type', () => {
   check('arrow_cast', 'Float64, Utf8', 'Decimal128(10, 2)', { '1.999 | Decimal128(10, 2)': '2.00' }, [1]);
   check('arrow_cast', 'Int64, Utf8', 'Timestamp(ms, "+02:00")', { '1500 | Timestamp(ms, "+02:00")': '1970-01-01T02:00:01.500+02:00' }, [1]);
   check('arrow_cast', 'Utf8, Utf8', 'Dictionary(Int32, Utf8)', { 'a | Dictionary(Int32, Utf8)': 'a' }, [1]);
-  check('arrow_cast', 'Utf8, Utf8', 'Duration(s)', { '1 day | Duration(s)': '1 days 0 hours 0 mins 0 secs' }, [1]);
+  fails('arrow_cast', 'Utf8, Utf8', '1 day | Duration(s)', 'This feature is not implemented: Unsupported CAST from Utf8 to Duration(s)', [1]);
   check('arrow_cast', 'Timestamp(s), Utf8', 'Timestamp(s, "America/New_York")', {
     '2024-03-10T02:30:00 | Timestamp(s, "America/New_York")': '2024-03-10T03:30:00-04:00', '2024-11-03T01:30:00 | Timestamp(s, "America/New_York")': '2024-11-03T01:30:00-05:00',
   }, [1]);

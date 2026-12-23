@@ -70,6 +70,7 @@ export class Parser {
     throw sqlErr(`Expected: ${expected}, found: ${tokenText(t)}${t.line === 0 ? '' : ` at Line: ${t.line}, Column: ${t.col}`}`);
   }
   private expectOp(op: string): void { if (!this.op(op)) this.fail(op); }
+  private expectOneOf(...ws: string[]): string { return this.oneOf(...ws) ?? this.fail(`one of ${ws.join(' or ')}`); }
   private expectKw(...ws: string[]): void { for (const w of ws) if (!this.kw(w)) this.fail(w); }
   private attempt<T>(f: () => T): T | null {
     const p = this.pos, d = this.depth;
@@ -1450,18 +1451,27 @@ export class Parser {
   private functionCall(name: ObjectName): FunctionCall {
     this.expectOp('(');
     let distinct = false, args: FunctionArg[] = [], parameters: FunctionArg[] | null = null, inside: FunctionCall['nullTreatment'] = null, orderBy: OrderKey[] = [], limit: SqlExpr | null = null, separator: SqlValue | null = null;
-    const clauses: string[] = [];
+    const clauses: FunctionCall['clauses'][number][] = [];
     const list = (): void => {
       if (this.op(')')) return;
       if (!this.kw('ALL')) distinct = this.kw('DISTINCT');
       args = this.commaList(() => this.functionArg());
-      if (this.kw('WHERE')) { this.expr(); clauses.push('WHERE'); }
+      if (this.kw('WHERE')) clauses.push({ name: 'WHERE', text: '', value: this.expr() });
       if (this.has('nullTreatmentArg')) inside = this.nullTreatment();
       if (this.kws('ORDER', 'BY')) orderBy = this.commaList(() => this.orderKey());
       if (this.kw('LIMIT')) limit = this.expr();
-      if ((this.dialect.name === 'generic' || this.dialect.name === 'bigquery') && this.kw('HAVING')) { this.next(); this.expr(); clauses.push('HAVING'); }
+      if ((this.dialect.name === 'generic' || this.dialect.name === 'bigquery') && this.kw('HAVING')) clauses.push({ name: 'HAVING', text: `HAVING ${this.expectOneOf('MIN', 'MAX')} `, value: this.expr() });
       if ((this.dialect.name === 'generic' || this.dialect.name === 'mysql') && this.kw('SEPARATOR')) separator = this.value();
-      if (this.kws('ON', 'OVERFLOW')) { if (!this.kw('ERROR')) { this.expectKw('TRUNCATE'); if (this.peek().kind === 'string') this.pos++; this.oneOf('WITH', 'WITHOUT'); this.expectKw('COUNT'); } clauses.push('ON OVERFLOW'); }
+      if (this.kws('ON', 'OVERFLOW')) {
+        let text = 'ON OVERFLOW ERROR';
+        if (!this.kw('ERROR')) {
+          this.expectKw('TRUNCATE');
+          const filler = this.peek().kind === 'string' ? `'${this.next().value}' ` : '';
+          text = `ON OVERFLOW TRUNCATE ${filler}${this.expectOneOf('WITH', 'WITHOUT')} COUNT`;
+          this.expectKw('COUNT');
+        }
+        clauses.push({ name: 'ON OVERFLOW', text, value: null });
+      }
       this.expectOp(')');
     };
     list();

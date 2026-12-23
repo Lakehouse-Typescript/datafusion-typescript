@@ -16,7 +16,7 @@ test('a plan is analyzed, then optimized until nothing changes', async () => {
   const state = await sessionWith([table]), seen: string[] = [];
   const p = optimizePlan(await plan(state, 'SELECT a FROM (SELECT a, b FROM t) AS s WHERE true LIMIT 5'), state, { observe: (phase, rule) => { seen.push(`${phase} ${rule}`); } });
   assert.equal(p.displayIndent(), 'SubqueryAlias: s\n  Limit: skip=0, fetch=5\n    TableScan: t projection=[a], fetch=5');
-  assert.deepEqual(seen.slice(0, 4), ['analyze resolve_grouping_function', 'analyze type_coercion', 'analyze resolve_lambda_variables', 'optimize rewrite_set_comparison']);
+  assert.deepEqual(seen.slice(0, 4), ['analyze resolve_grouping_function', 'analyze type_coercion', 'optimize rewrite_set_comparison', 'optimize optimize_unions']);
   assert.equal(seen.filter((x) => x === 'optimize optimize_projections').length, 2);
 });
 test('analyzing only inserts casts', async () => {

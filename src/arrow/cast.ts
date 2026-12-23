@@ -46,12 +46,15 @@ export function cast(d: Datum, t: DataType, opts: CastOptions = STRICT): Datum {
   return castVector(d, t, opts);
 }
 
+/** Types whose values Arrow does not put into a new dictionary. */
+const UNPACKED: ReadonlySet<DataType['kind']> = new Set(['Null', 'Boolean', 'Duration', 'Interval', 'List', 'LargeList', 'ListView', 'LargeListView', 'FixedSizeList', 'Map', 'Union', 'Dictionary', 'RunEndEncoded']);
 export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): Vector {
   const f = v.type;
   if (typeEquals(f, t)) return f === t ? v : v.withType(t);
   if (f.kind === 'Null') return Vector.nulls(t, v.length);
   if (t.kind === 'Dictionary') {
     if (f.kind === 'Dictionary') { const d = castVector(v.dict!, t.value, opts); return Vector.encoded(t, v.codes!, d, v.validity); }
+    if (UNPACKED.has(t.value.kind)) throw arrowErr(`Invalid argument error: Unsupported output type for dictionary packing: ${typeToString(t.value)}`);
     const p = castVector(v, t.value, opts);
     if (p.codes !== null) return new Vector(t, p.length, NO_DATA, p.validity, null, [], p.codes, p.dict);
     return encodeAs(t, p);
@@ -384,6 +387,8 @@ function castDays(v: Vector, t: DataType, m: bigint, opts: CastOptions, over: (x
   const d = v.data as Int32Array;
   return mapWide(t, v.length, v.validity, (i) => g(d[i]!)!);
 }
+/** Seconds of the first and the last moment that chrono, the library that Arrow uses, has a date for. */
+const CHRONO_MIN = -8_334_601_228_800, CHRONO_MAX = 8_210_266_876_799;
 function tsToTs(v: Vector, f: TimestampType, t: TimestampType, opts: CastOptions, rescale: (x: number | bigint, a: bigint, b: bigint) => number | bigint | undefined): Vector {
   const a = TICK_NS[f.unit], b = TICK_NS[t.unit], n = v.length;
   let out = a === b ? v.withType(t) : opts.safe ? each(v, t, opts, (x) => rescale(x as number, a, b), () => unsupported(f, t)) : mapWide(t, n, v.validity, (i) => rescale(v.get(i) as number, a, b)!);
@@ -391,10 +396,12 @@ function tsToTs(v: Vector, f: TimestampType, t: TimestampType, opts: CastOptions
     const zone = getZone(t.tz), per = NS_PER_SEC / b;
     const src = out;
     const g = (i: number): number | bigint | undefined => {
-      const x = BigInt(src.get(i) as number);
-      return x - BigInt(resolveLocal(zone, Number(floorDivBig(x, per)))) * per;
-    };
-    out = opts.safe ? each(src, t, opts, (_, i) => { const r = g(i); return typeof r === 'bigint' ? norm(r) : r; }, () => unsupported(f, t)) : mapWide(t, n, src.validity, (i) => g(i)!);
+      const x = BigInt(src.get(i) as number), sec = Number(floorDivBig(x, per));
+      if (sec < CHRONO_MIN || sec > CHRONO_MAX) return undefined;
+      const y = x - BigInt(resolveLocal(zone, sec)) * per;
+      return y < I64_MIN || y > I64_MAX ? undefined : norm(y);
+    }, bad = (): Error => castErr('Cannot cast timezone to different timezone');
+    out = opts.safe ? each(src, t, opts, (_, i) => g(i), bad) : mapWide(t, n, src.validity, (i) => { const y = g(i); if (y === undefined) throw bad(); return y; });
   }
   return out;
 }
