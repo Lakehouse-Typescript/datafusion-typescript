@@ -8,14 +8,15 @@ import { columnsOf } from '../physical/expr.ts';
 import type { Metric } from '../physical/metrics.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { Coalescer } from './batches.ts';
-import { type KeySummary, type KeyRange, keyRange, rightFilter, summarize } from './join-bounds.ts';
+import { type KeySummary, type KeyRange, keyRange, portable, rightFilter, summarize } from './join-bounds.ts';
 import { type BuildSide, readBuildSide } from './join-build.ts';
 import type { HashJoinExec } from './join-hash.ts';
 import { BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts';
-import { NotIn } from './join-not-in.ts';
+import { NotIn, type SeenByNotIn } from './join-not-in.ts';
 import { marks, matched, range, rowsWhere, unmatched, withUnmatched } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
 import { type ColumnIndex, type JoinMetrics, combine, emitsLeftAtEnd, emptyLeftEndsJoin, filterPairs, isExistence, joinMetrics, noKeysEndJoin } from './join-utils.ts';
+import { gatherMarks, leaveMarks, mergeMarks, partitionsHere } from './parallel/marks.ts';
 
 interface Metrics extends JoinMetrics { readonly byPosition: Metric }
 function metricsOf(plan: HashJoinExec, partition: number, ctx: TaskContext): Metrics | null {
@@ -31,7 +32,7 @@ class Build {
   readonly summary: KeySummary | null;
   /** One byte per row, or per group if all rows with the same key match together. Null if nobody needs to know. */
   readonly visited: Uint8Array | null;
-  /** How many partitions of the right input have not been read to their end. */
+  /** How many partitions of the right input have not been read to their end, of those on this thread. */
   readers: number;
   /** How many of them may still need the rows. */
   private users: number;
@@ -67,6 +68,17 @@ class Build {
   }
   /** To be called when a partition is done with the rows. */
   release(): void { if (--this.users === 0) this.memory.reservation.close(); }
+  private hasLeft = false;
+  /** To be called when a partition stops before it has read all of its rows. */
+  leave(plan: HashJoinExec, ctx: TaskContext): void { if (this.hasLeft) return; this.hasLeft = true; leaveMarks(plan, ctx); }
+  /** To be called when all partitions of this thread are read. Whether it has to go on with rows of the left input. */
+  async isLast(plan: HashJoinExec, ctx: TaskContext): Promise<boolean> {
+    const { visited, notIn } = this, all = await gatherMarks<{ readonly visited: Uint8Array; readonly notIn: SeenByNotIn | null }>(plan, { visited: visited!, notIn: notIn?.seen ?? null }, ctx);
+    if (all === null) return false;
+    mergeMarks(visited!, all.map((m) => m.visited));
+    notIn?.add(all.map((m) => m.notIn!));
+    return true;
+  }
   /** Which rows found a match. */
   get visitedRows(): Uint8Array {
     const v = this.visited!, { groupOf } = this.table, n = this.batch.numRows;
@@ -86,16 +98,22 @@ async function build(plan: HashJoinExec, partition: number, readers: number, ctx
 }
 /** The rows of the left input for one partition. If the right input waits for a filter, everything that it depends on is read. */
 async function buildFor(plan: HashJoinExec, partition: number, ctx: TaskContext, m: Metrics | null): Promise<Build> {
-  const { left, right, dynamicFilter } = plan, whole = plan.mode === 'CollectLeft', readers = whole ? right.partitioning.count : 1;
+  const { left, right, dynamicFilter } = plan, whole = plan.mode === 'CollectLeft', readers = whole ? partitionsHere(plan, right.partitioning.count, ctx) : 1;
   if (dynamicFilter === null) return whole ? ctx.shared(plan, () => build(plan, 0, readers, ctx, m), 'build') : build(plan, partition, 1, ctx, m);
-  const parts = ctx.shared(plan, () => Array.from({ length: whole ? 1 : left.partitioning.count }, (_, i) => build(plan, i, readers, ctx, m)), 'build');
+  const mine = whole ? [0] : ctx.peers?.partitionsOf(plan) ?? Array.from({ length: left.partitioning.count }, (_, i) => i);
+  const parts = ctx.shared(plan, () => new Map(mine.map((i) => [i, build(plan, i, readers, ctx, m)])), 'build');
   await ctx.shared(plan, async () => {
-    const all = await Promise.all(parts), f = rightFilter(plan, all.map((b) => b.summary!), ctx);
+    const own = new Map((await Promise.all(parts.values())).map((b, k) => [mine[k]!, b.summary!])), all = [...own];
+    // Other threads have the other partitions.
+    if (!whole && ctx.peers !== null) for (const others of await ctx.peers.gather(plan, 'filter', all.map(([i, s]) => [i, portable(s)] as const))) for (const [i, s] of others) if (!own.has(i)) all.push([i, s]);
+    const f = rightFilter(plan, all.sort((a, b) => a[0] - b[0]).map(([, s]) => s), ctx);
     if (f !== null) dynamicFilter.update(f);
     dynamicFilter.markComplete();
   }, 'filter');
-  return parts[whole ? 0 : partition]!;
+  return parts.get(whole ? 0 : partition)!;
 }
+/** Reads the left input and gives the right one its filter, as far as this thread can do that. */
+export async function prepareHashJoin(plan: HashJoinExec, ctx: TaskContext): Promise<void> { await buildFor(plan, plan.mode === 'CollectLeft' ? 0 : ctx.peers?.partitionsOf(plan)?.[0] ?? 0, ctx, metricsOf(plan, 0, ctx)); }
 
 /** Looks up batches of the right input. */
 class Probe {
@@ -194,9 +212,10 @@ function* leftOver(plan: HashJoinExec, b: Build, size: number, m: Metrics | null
 
 export async function* runHashJoin(plan: HashJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   const m = metricsOf(plan, partition, ctx), b = await buildFor(plan, partition, ctx, m);
-  try { yield* joined(plan, b, partition, ctx, m); } finally { b.release(); }
+  let done = false;
+  try { yield* joined(plan, b, partition, ctx, m, () => { done = true; }); } finally { if (!done && emitsLeftAtEnd(plan.type)) b.leave(plan, ctx); b.release(); }
 }
-async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: TaskContext, m: Metrics | null): AsyncGenerator<RecordBatch, void, undefined> {
+async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: TaskContext, m: Metrics | null, allRead: () => void): AsyncGenerator<RecordBatch, void, undefined> {
   const { type, schema, fetch } = plan;
   if ((b.batch.numRows === 0 && emptyLeftEndsJoin(type)) || (b.table.distinct === 0 && noKeysEndJoin(type))) return;
   const out = new Coalescer(schema, ctx.batchSize, fetch), probe = new Probe(plan, b, ctx, m);
@@ -214,7 +233,8 @@ async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: Tas
     }
     stop?.();
   }
-  if (emitsLeftAtEnd(type) && --b.readers === 0) {
+  allRead();
+  if (emitsLeftAtEnd(type) && --b.readers === 0 && (plan.mode !== 'CollectLeft' || (await b.isLast(plan, ctx)))) {
     if (m !== null) m.inputBatches.value++;
     for (const part of leftOver(plan, b, ctx.batchSize, m)) {
       out.push(part);

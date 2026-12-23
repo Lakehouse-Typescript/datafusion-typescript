@@ -12,6 +12,7 @@ import { UnknownPartitioning } from '../physical/partitioning.ts';
 import { type DisplayFormat, ExecutionPlan, PlanProperties, TaskContext } from '../physical/plan.ts';
 import type { StatisticsOf } from '../physical/statistics.ts';
 import { mergePartitions } from './batches.ts';
+import { distribute, settled } from './parallel/distribute.ts';
 
 /** A plan as text, with the name of the stage it comes from. */
 export interface PlanStage { readonly name: string; readonly text: string }
@@ -60,7 +61,8 @@ export class AnalyzeExec extends ExecutionPlan {
     const { verbose, format, statistics, levels, categories } = this.options, ctx = new TaskContext(outer.state, outer.session, { signal: outer.signal, analyze: true });
     const started = performance.now();
     let rows = 0;
-    try { for await (const b of mergePartitions(this.input, ctx)) rows += b.numRows; } finally { ctx.end(); }
+    try { for await (const b of mergePartitions(distribute(this.input, ctx), ctx)) rows += b.numRows; } finally { ctx.end(); }
+    await settled(ctx);
     const duration = durationText((performance.now() - started) * 1e6);
     const options = (full: boolean): PlanTextOptions => ({ verbose, statistics, metrics: { context: ctx, full, levels, categories } });
     if (format === 'pgjson') { yield twoColumns(this.out, [['Plan with Metrics', pgJsonText(this.input, { ...options(verbose), ...(verbose ? { summary: { rows, duration } } : {}) })]]); return; }

@@ -4,6 +4,7 @@ import type { TableProvider } from '../catalog/provider.ts';
 import { createExternalTable } from '../datasource/external.ts';
 import { mergePartitions } from '../exec/batches.ts';
 import type { PlanStage } from '../exec/explain.ts';
+import { distribute } from '../exec/parallel/distribute.ts';
 import type { Expr } from '../logical/expr.ts';
 import { type CreateExternalTable, EmptyRelation, Explain, type LogicalPlan } from '../logical/plan.ts';
 import { DFSchema } from '../logical/schema.ts';
@@ -13,7 +14,7 @@ import { simplifyExpr } from '../optimizer/simplify/index.ts';
 import { type ExecutionPlan, TaskContext } from '../physical/plan.ts';
 import { type ExplainedStages, PhysicalPlanner } from '../physical/planner.ts';
 import type { Statement } from '../sql/ast.ts';
-import { DataFusionError, notImpl, planErr } from '../util/errors.ts';
+import { DataFusionError, notImpl, planErr, tooDeep } from '../util/errors.ts';
 import { type StatementHost, runDdl, runStatement } from './ddl.ts';
 import type { SessionState } from './state.ts';
 
@@ -34,9 +35,13 @@ export class Engine implements StatementHost {
     return p.kind === 'statement' ? runStatement(this, p) ?? p : p;
   }
   /** Plans a statement and runs `begin` for it. */
-  async sql(statement: string | Statement): Promise<LogicalPlan> { return this.begin(await this.state.plan(typeof statement === 'string' ? this.parseOne(statement) : statement)); }
+  async sql(statement: string | Statement): Promise<LogicalPlan> {
+    try { return await this.begin(await this.state.plan(typeof statement === 'string' ? this.parseOne(statement) : statement)); } catch (e) { throw tooDeep(e); }
+  }
 
-  optimize(p: LogicalPlan, options: { readonly keepNow?: boolean } = {}): LogicalPlan { return p.kind === 'explain' ? this.explained(p).plan : optimizePlan(p, this.state, options); }
+  optimize(p: LogicalPlan, options: { readonly keepNow?: boolean } = {}): LogicalPlan {
+    try { return p.kind === 'explain' ? this.explained(p).plan : optimizePlan(p, this.state, options); } catch (e) { throw tooDeep(e); }
+  }
   coerce(p: LogicalPlan): LogicalPlan { return coerceTypes(p, this.state); }
   constant(e: Expr): Expr { return simplifyExpr(e, DFSchema.empty(), createContext(this.state)); }
   externalTable(op: CreateExternalTable): Promise<TableProvider> { return createExternalTable(op, this.state); }
@@ -61,21 +66,26 @@ export class Engine implements StatementHost {
   /** The operators that a plan runs as. */
   async physical(p: LogicalPlan): Promise<ExecutionPlan> {
     const planner = new PhysicalPlanner(this.state);
-    if (p.kind !== 'explain') return planner.create(optimizePlan(p, this.state));
-    const { plan, notes } = this.explained(p);
-    return planner.create(plan, notes);
+    try {
+      if (p.kind !== 'explain') return await planner.create(optimizePlan(p, this.state));
+      const { plan, notes } = this.explained(p);
+      return await planner.create(plan, notes);
+    } catch (e) { throw tooDeep(e); }
   }
 
   private context({ signal = null }: RunOptions): TaskContext { return new TaskContext(this.state, this.state.functionSession(), { signal }); }
   /** Rows of a plan as they are produced. Leaving the loop stops the query. */
   async *stream(p: ExecutionPlan, options: RunOptions = {}): AsyncGenerator<RecordBatch, void, undefined> {
     const ctx = this.context(options);
-    try { yield* mergePartitions(p, ctx); } finally { ctx.end(); }
+    try { yield* mergePartitions(distribute(p, ctx), ctx); } catch (e) { throw tooDeep(e); } finally { ctx.end(); }
   }
   /** All batches, by partition. Those without rows count too: they show when a table is made from the result. */
   async partitions(p: ExecutionPlan, options: RunOptions = {}): Promise<RecordBatch[][]> {
     const ctx = this.context(options);
-    try { return await Promise.all(Array.from({ length: p.partitioning.count }, async (_, i) => { const out: RecordBatch[] = []; for await (const b of p.execute(i, ctx)) out.push(b); return out; })); } finally { ctx.end(); }
+    try {
+      const here = distribute(p, ctx, true);
+      return await Promise.all(Array.from({ length: p.partitioning.count }, async (_, i) => { const out: RecordBatch[] = []; for await (const b of here.execute(i, ctx)) out.push(b); return out; }));
+    } catch (e) { throw tooDeep(e); } finally { ctx.end(); }
   }
   async collect(p: LogicalPlan): Promise<RecordBatch[][]> { return this.partitions(await this.physical(p)); }
 }

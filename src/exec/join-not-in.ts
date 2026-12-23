@@ -9,6 +9,7 @@ import { type BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts'
 import { rowsWhere } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
 import { type JoinFilter, filterPairs, pick } from './join-utils.ts';
+import { mergeMarks } from './parallel/marks.ts';
 
 /** Rows where one of the columns is null; null if there are none. */
 function nullRows(keys: readonly Vector[]): Int32Array | null {
@@ -19,6 +20,8 @@ function nullRows(keys: readonly Vector[]): Int32Array | null {
 }
 const flagged = (rows: Int32Array | null, n: number): Uint8Array | null => { if (rows === null) return null; const out = new Uint8Array(n); for (const i of rows) out[i] = 1; return out; };
 
+/** What one thread has seen of the right input: whether there are rows, nulls, and which build rows are unknown. */
+export interface SeenByNotIn { readonly rows: boolean; readonly nulls: boolean; readonly unknown: Uint8Array | null }
 export class NotIn {
   private readonly batch: RecordBatch;
   private readonly keys: readonly Vector[];
@@ -70,6 +73,9 @@ export class NotIn {
     await this.mark(b, keys, nulls, out, ctx);
     return this.keepsRight ? out : null;
   }
+  /** What was seen of the right input, for the thread that decides. */
+  get seen(): SeenByNotIn { return { rows: this.sawRows, nulls: this.sawNull, unknown: this.global ? null : this.unknown }; }
+  add(all: readonly SeenByNotIn[]): void { for (const s of all) { this.sawRows ||= s.rows; this.sawNull ||= s.nulls; } if (!this.global) mergeMarks(this.unknown, all.map((s) => s.unknown)); }
   /** Build rows for which it is unknown whether a value is equal, once all of the right input was seen. Null for none. */
   unknownRows(): Uint8Array | null {
     if (!this.global) return this.unknown;

@@ -1,4 +1,5 @@
 /* Sessions: tables, functions and settings that queries share. */
+import { availableParallelism } from 'node:os';
 import type { RecordBatch } from '../arrow/batch.ts';
 import { Schema } from '../arrow/datatype.ts';
 import type { CatalogProvider } from '../catalog/catalog.ts';
@@ -9,6 +10,7 @@ import { IpcFileReader, IpcStreamReader } from '../datasource/ipc.ts';
 import { MemorySource } from '../datasource/source.ts';
 import type { FileStore } from '../datasource/store.ts';
 import type { MemoryPool } from '../exec/memory.ts';
+import { MOST_THREADS, Pool } from '../exec/parallel/pool.ts';
 import { scan } from '../logical/builder.ts';
 import { LiteralExpr } from '../logical/expr.ts';
 import { replaceParameters } from '../logical/params.ts';
@@ -35,6 +37,17 @@ export interface SessionOptions {
   readonly filesAsTables?: boolean;
   /** Memory for queries, to share a limit between sessions. The setting `runtime.memory_limit` limits one session. */
   readonly memoryPool?: MemoryPool;
+  /**
+   * How many worker threads run queries; `'auto'` takes one per core. With 1, the default, everything runs on the thread of the
+   * session. Small queries and those with functions or tables of your own run there in any case. The setting
+   * `execution.target_partitions` is the same number unless it is given.
+   */
+  readonly threads?: number | 'auto';
+}
+function threadsOf(n: number | 'auto'): number {
+  if (n === 'auto') return Math.min(MOST_THREADS, availableParallelism());
+  if (!Number.isInteger(n) || n < 1 || n > MOST_THREADS) throw planErr(`threads must be 'auto' or a whole number from 1 to ${MOST_THREADS}, got ${String(n)}`);
+  return n;
 }
 /** Values for the placeholders of a query: a list for `$1`, `$2`, …, or an object for `$name`. */
 export type Parameters = readonly Literal[] | Readonly<Record<string, Literal>>;
@@ -93,7 +106,10 @@ export class SessionContext implements AsyncDisposable {
   private readonly host: FrameHost;
   private readonly abort = new AbortController();
   constructor(options: SessionOptions = {}) {
-    this.state = new SessionState(new Config(options.settings));
+    const threads = threadsOf(options.threads ?? 1), config = new Config(options.settings);
+    if (threads > 1 && options.settings?.['execution.target_partitions'] === undefined) config.set('datafusion.execution.target_partitions', String(threads));
+    this.state = new SessionState(config);
+    if (threads > 1) { this.state.parallel = { ...this.state.parallel, threads }; Pool.hold(); }
     this.engine = new Engine(this.state);
     this.host = { engine: this.engine, signal: this.abort.signal };
     if (options.functions === 'spark') this.state.useSparkFunctions();
@@ -264,7 +280,11 @@ export class SessionContext implements AsyncDisposable {
 
   // ---- end ----
   /** Stops all queries of the session and refuses new ones. `await using` calls it at the end of the block. */
-  async close(): Promise<void> { if (!this.abort.signal.aborted) this.abort.abort(new DataFusionError('CANCELLED', 'The session was closed')); }
+  async close(): Promise<void> {
+    if (this.abort.signal.aborted) return;
+    this.abort.abort(new DataFusionError('CANCELLED', 'The session was closed'));
+    if (this.state.parallel.threads > 1) await Pool.release();
+  }
   [Symbol.asyncDispose](): Promise<void> { return this.close(); }
 }
 /** What a frame is registered as: its table, if it is nothing but one, or a view. */

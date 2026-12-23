@@ -1,6 +1,7 @@
 /* The base of all operators: what a plan says about its output, and how it runs. */
 import { type MemoryPool, MemoryReservation } from '../exec/memory.ts';
 import { SpillFolder, Spiller, queryOver } from '../exec/spill.ts';
+import type { Peers } from '../exec/parallel/peers.ts';
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import type { FunctionSession } from '../functions/types.ts';
@@ -181,6 +182,8 @@ export class TaskContext {
   readonly analyze: boolean;
   /** Rows of the previous round of each recursive query being computed. */
   readonly workTables: ReadonlyMap<string, readonly RecordBatch[]>;
+  /** The other threads that work on the query, if there are any. */
+  peers: Peers | null;
   private readonly parent: TaskContext | null;
   private readonly held = new Map<ExecutionPlan, Map<string, unknown>>();
   private readonly ctes = new Map<number, CteRows>();
@@ -197,6 +200,7 @@ export class TaskContext {
     this.session = session;
     this.batchSize = state.config.num('execution.batch_size');
     this.parent = o.parent ?? null;
+    this.peers = this.parent?.peers ?? null;
     this.signal = o.signal ?? this.parent?.signal ?? null;
     this.analyze = o.analyze ?? this.parent?.analyze ?? false;
     this.workTables = o.workTables ?? this.parent?.workTables ?? new Map();
@@ -216,8 +220,10 @@ export class TaskContext {
     if (r.limited) this.atEnd(() => { r.close(); });
     return r;
   }
+  /** Whether asking for memory can fail. */
+  get isLimited(): boolean { return this.memory.limit !== null; }
   /** Whether anyone asks how many bytes a batch has. */
-  get measures(): boolean { return this.analyze || this.memory.limit !== null; }
+  get measures(): boolean { return this.analyze || this.isLimited; }
   /** Lets an operator write batches of this schema to disk. */
   spiller(plan: ExecutionPlan, schema: Schema, partition: number | null, metrics: MetricSet | null = null): Spiller {
     return new Spiller(schema, this.folder, this.analyze ? (metrics ?? this.metrics(plan)).spills(partition) : null);

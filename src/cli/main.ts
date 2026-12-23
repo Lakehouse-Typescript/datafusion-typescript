@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { FairSpillPool, GreedyMemoryPool, TrackingPool } from '../exec/memory.ts';
+import { SharedMemoryPool } from '../exec/parallel/memory.ts';
 import { type SettingKey, SessionContext } from '../index.ts';
 import { SETTINGS } from '../session/settings.ts';
 import { type CliOptions, UsageError, parseArgs, usage } from './args.ts';
@@ -34,9 +35,9 @@ async function main(): Promise<void> {
   for (const f of [...o.files, ...o.startup ?? []]) if (f !== '-' && (!existsSync(f) || statSync(f).isDirectory())) throw new UsageError(`Invalid file '${f}'`);
   if (o.dataPath !== null) { if (!existsSync(o.dataPath) || !statSync(o.dataPath).isDirectory()) throw new UsageError(`Invalid data directory '${o.dataPath}'`); process.chdir(o.dataPath); }
   if (!o.quiet) await terminal.write(`DataFusion TypeScript CLI v${version()}\n`);
-  const limit = o.memoryLimit === null ? null : Number(o.memoryLimit), pool = limit === null ? null : o.memoryPool === 'fair' ? new FairSpillPool(limit) : new GreedyMemoryPool(limit);
+  const limit = o.memoryLimit === null ? null : Number(o.memoryLimit), pool = limit === null ? null : o.memoryPool === 'fair' ? new FairSpillPool(limit) : o.threads === 1 ? new GreedyMemoryPool(limit) : new SharedMemoryPool(limit);
   const ctx = new SessionContext({
-    settings: settings(o) as { [K in SettingKey]?: string }, functions: o.spark ? 'spark' : 'datafusion', filesAsTables: true,
+    settings: settings(o) as { [K in SettingKey]?: string }, functions: o.spark ? 'spark' : 'datafusion', filesAsTables: true, threads: o.threads,
     ...(pool !== null && { memoryPool: o.topMemoryConsumers === 0 ? pool : new TrackingPool(pool, o.topMemoryConsumers) }),
   });
   try { await run(ctx, o); } finally { await ctx.close(); }

@@ -101,7 +101,11 @@ export async function testContext(file: string): Promise<TestContext> {
   config.set('datafusion.execution.parquet.created_by', 'datafusion');
   const spark = file.startsWith('spark/');
   if (spark) config.set('datafusion.sql_parser.dialect', 'Spark');
-  const state = new SessionState(config), engine = new Engine(state), main = state.catalogs.get('datafusion')!, folders: string[] = [];
+  const state = new SessionState(config);
+  // Runs every query that can on worker threads, however small it is.
+  const threads = Number(process.env['DATAFUSION_TEST_THREADS'] ?? 1);
+  if (threads > 1) state.parallel = { threads, smallest: 0 };
+  const engine = new Engine(state), main = state.catalogs.get('datafusion')!, folders: string[] = [];
   const add = (name: string, t: TableProvider): void => { main.schema('public')!.register!(name, t); };
   const folder = (): string => { const d = mkdtempSync(join(tmpdir(), 'datafusion-slt-')); folders.push(d); return d; };
   if (spark) state.useSparkFunctions();

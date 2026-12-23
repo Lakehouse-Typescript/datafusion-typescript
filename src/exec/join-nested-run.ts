@@ -10,6 +10,7 @@ import { NestedOutput, kept } from './join-nested-output.ts';
 import { SpilledLeft, runInChunks } from './join-nested-spill.ts';
 import { PairFinder } from './join-pairwise.ts';
 import { type JoinMetrics, emitsLeftAtEnd, joinMetrics } from './join-utils.ts';
+import { isLastThread, leaveMarks, partitionsHere } from './parallel/marks.ts';
 import { type SpillWriter, Spiller } from './spill.ts';
 
 /** The left input, if there is enough memory for it. */
@@ -23,13 +24,16 @@ class Build {
   constructor(batch: RecordBatch, visited: Uint8Array | null, readers: number, memory: BuildMemory) { this.batch = batch; this.visited = visited; this.readers = this.users = readers; this.memory = memory; }
   /** To be called when a partition is done with the rows. */
   release(): void { if (--this.users === 0) this.memory.reservation.close(); }
+  private hasLeft = false;
+  /** To be called when a partition stops before it has read all of its rows. */
+  leave(plan: NestedLoopJoinExec, ctx: TaskContext): void { if (this.hasLeft || this.visited === null) return; this.hasLeft = true; leaveMarks(plan, ctx); }
 }
 /** Reads the left input. If it does not fit in memory, all of it goes to disk. */
 async function readLeft(plan: NestedLoopJoinExec, partition: number, ctx: TaskContext, m: JoinMetrics | null, spiller: Spiller): Promise<Build | SpilledLeft> {
-  const { left, right, filter, columns, type } = plan, readers = right.partitioning.count, atEnd = emitsLeftAtEnd(type);
+  const { left, right, filter, columns, type } = plan, all = right.partitioning.count, readers = partitionsHere(plan, all, ctx), atEnd = emitsLeftAtEnd(type);
   const memory = new BuildMemory(ctx, `NestedLoopJoinLoad[${partition}]`, m?.buildMemory ?? null), { reservation } = memory, { limited } = reservation;
   // Partitions of the right input that run in different processes cannot wait for each other.
-  const canSpill = ctx.config.bool('execution.enable_nlj_coordinated_fallback') || !atEnd || readers <= 1;
+  const canSpill = ctx.config.bool('execution.enable_nlj_coordinated_fallback') || !atEnd || all <= 1;
   const rows = new BuildRows(left.schema, limited ? null : [...columns, ...(filter?.columns ?? [])].flatMap((c) => (c.side === 'left' ? [c.index] : [])));
   let writer: SpillWriter | null = null;
   const fits = async (bytes: number): Promise<boolean> => {
@@ -61,9 +65,10 @@ export async function* runNestedLoop(plan: NestedLoopJoinExec, partition: number
   const m = joinMetrics(plan, partition, ctx), out = new NestedOutput(plan, partition, ctx), spiller = ctx.spiller(plan, plan.right.schema, partition);
   const left = await ctx.shared(plan, () => readLeft(plan, partition, ctx, m, spiller));
   if (left instanceof SpilledLeft) { yield* runInChunks(plan, left, partition, ctx, m, out, spiller); return; }
-  try { yield* runInMemory(plan, left, partition, ctx, m, out); } finally { left.release(); }
+  let done = false;
+  try { yield* runInMemory(plan, left, partition, ctx, m, out, () => { done = true; }); } finally { if (!done) left.leave(plan, ctx); left.release(); }
 }
-async function* runInMemory(plan: NestedLoopJoinExec, b: Build, partition: number, ctx: TaskContext, m: JoinMetrics | null, out: NestedOutput): AsyncGenerator<RecordBatch, void, undefined> {
+async function* runInMemory(plan: NestedLoopJoinExec, b: Build, partition: number, ctx: TaskContext, m: JoinMetrics | null, out: NestedOutput, allRead: () => void): AsyncGenerator<RecordBatch, void, undefined> {
   const { type, right, filter } = plan, finder = new PairFinder(b.batch, filter, ctx.batchSize), tracksRight = type === 'Full' || type.startsWith('Right');
   for await (const batch of right.execute(partition, ctx)) {
     const n = batch.numRows;
@@ -75,6 +80,7 @@ async function* runInMemory(plan: NestedLoopJoinExec, b: Build, partition: numbe
     stop?.();
     yield* out.ready();
   }
-  if (b.visited !== null && --b.readers === 0) for (const part of kept(plan, b.batch, 'left', b.visited, ctx.batchSize)) { out.push(part); yield* out.ready(); await ctx.breathe(); }
+  allRead();
+  if (b.visited !== null && --b.readers === 0 && (await isLastThread(plan, b.visited, ctx))) for (const part of kept(plan, b.batch, 'left', b.visited, ctx.batchSize)) { out.push(part); yield* out.ready(); await ctx.breathe(); }
   yield* out.end();
 }

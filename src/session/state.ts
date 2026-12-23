@@ -6,6 +6,7 @@ import { INFORMATION_SCHEMA, InformationSchema } from '../catalog/information-sc
 import type { TableProvider } from '../catalog/provider.ts';
 import { type FileStore, LOCAL } from '../datasource/store.ts';
 import { GreedyMemoryPool, type MemoryPool, TrackingPool, UnboundedMemoryPool } from '../exec/memory.ts';
+import { SharedMemoryPool } from '../exec/parallel/memory.ts';
 import { DiskUsage } from '../exec/spill.ts';
 import { datetimeFunctions, datetimeFunctionsFor } from '../functions/datetime.ts';
 import { FunctionRegistry } from '../functions/registry.ts';
@@ -51,6 +52,8 @@ export class SessionState {
   physicalRules: readonly PhysicalRule[] | null = null;
   /** Whether the name of a table that does not exist may be the location of files. */
   urlTables = false;
+  /** On how many threads queries run, and how many values one has to read so that others help. */
+  parallel: { readonly threads: number; readonly smallest: number } = { threads: 1, smallest: 3e6 };
   /** What this session's queries have on disk, for lack of memory. */
   readonly disk = new DiskUsage();
   /** Gives queries their memory. Set it to share a limit between sessions; `datafusion.runtime.memory_limit` replaces it. */
@@ -72,7 +75,7 @@ export class SessionState {
   /** The memory that queries starting now may use. */
   get memory(): MemoryPool {
     const text = this.config.get('runtime.memory_limit'), limit = this.config.bytes('runtime.memory_limit');
-    if (text !== this.poolLimit) { if (limit !== null || this.poolLimit !== null) this.pool = limit === null ? new UnboundedMemoryPool() : new TrackingPool(new GreedyMemoryPool(limit)); this.poolLimit = text; }
+    if (text !== this.poolLimit) { if (limit !== null || this.poolLimit !== null) this.pool = limit === null ? new UnboundedMemoryPool() : new TrackingPool(this.parallel.threads > 1 ? new SharedMemoryPool(limit) : new GreedyMemoryPool(limit)); this.poolLimit = text; }
     return this.pool;
   }
   /** Fills in the default catalog and schema. */

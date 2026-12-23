@@ -1,4 +1,5 @@
 /* The options of the command line. */
+import { MOST_THREADS } from '../exec/parallel/pool.ts';
 export type OutputFormat = 'csv' | 'tsv' | 'table' | 'json' | 'nd-json' | 'automatic';
 export const OUTPUT_FORMATS: readonly OutputFormat[] = ['csv', 'tsv', 'table', 'json', 'nd-json', 'automatic'];
 export interface CliOptions {
@@ -17,6 +18,7 @@ export interface CliOptions {
   /** Rows printed of a table, or null for all. */
   readonly maxRows: number | null;
   readonly spark: boolean;
+  readonly threads: number | 'auto';
 }
 /** Something is wrong with the options. */
 export class UsageError extends Error { override readonly name = 'UsageError'; }
@@ -35,6 +37,7 @@ const OPTIONS: readonly Option[] = [
   { long: 'mem-pool-type', value: 'TYPE', help: 'How memory is divided: greedy or fair [default: greedy]' },
   { long: 'top-memory-consumers', value: 'N', help: 'Largest users of memory to name when it runs out, 0 for none [default: 3]' },
   { long: 'disk-limit', short: 'd', value: 'SIZE', help: "Disk space for queries that do not fit in memory, such as '10g' [default: 100g]" },
+  { long: 'threads', short: 't', value: 'N', help: "Worker threads that run queries, or 'auto' for one per core [default: 1]" },
   { long: 'spark', help: 'Use the SQL dialect and the functions of Apache Spark' },
   { long: 'help', short: 'h', help: 'Print this help' },
   { long: 'version', short: 'V', help: 'Print the version' },
@@ -57,6 +60,13 @@ export function byteSize(text: string, what: string): string {
 export function rowLimit(text: string): number | null {
   if (/^(inf|infinite|none)$/i.test(text)) return null;
   if (!/^\d+$/.test(text)) throw new UsageError(`Invalid maxrows ${text}. Valid inputs are natural numbers or 'none', 'inf', or 'infinite' for no limit.`);
+  return Number(text);
+}
+/** Worker threads for queries. */
+function threads(text: string | null): number | 'auto' {
+  if (text === null) return 1;
+  if (text.toLowerCase() === 'auto') return 'auto';
+  if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > MOST_THREADS) throw new UsageError(`Invalid threads '${text}'. Valid inputs are 'auto' and whole numbers from 1 to ${MOST_THREADS}.`);
   return Number(text);
 }
 export function outputFormat(text: string): OutputFormat | null { const f = text.toLowerCase(); return OUTPUT_FORMATS.find((x) => x === f) ?? null; }
@@ -99,6 +109,6 @@ export function parseArgs(args: readonly string[]): CliOptions | 'help' | 'versi
   if (files.length > 0 && startup !== null) throw new UsageError("the argument '--rc <FILE>...' cannot be used with '--file <FILE>...'");
   return {
     dataPath: one('data-path'), batchSize: whole('batch-size', 1), commands, files, startup, memoryLimit: memory === null ? null : byteSize(memory, 'memory pool size'), memoryPool: choice('mem-pool-type', ['greedy', 'fair'], 'greedy'),
-    topMemoryConsumers: whole('top-memory-consumers', 0) ?? 3, diskLimit: disk === null ? null : byteSize(disk, 'disk limit'), format: choice('format', OUTPUT_FORMATS, 'automatic'), quiet: given.has('quiet'), maxRows: rowLimit(one('maxrows') ?? '40'), spark: given.has('spark'),
+    topMemoryConsumers: whole('top-memory-consumers', 0) ?? 3, diskLimit: disk === null ? null : byteSize(disk, 'disk limit'), format: choice('format', OUTPUT_FORMATS, 'automatic'), quiet: given.has('quiet'), maxRows: rowLimit(one('maxrows') ?? '40'), spark: given.has('spark'), threads: threads(one('threads')),
   };
 }

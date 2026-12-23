@@ -8,6 +8,7 @@ import type { NestedLoopJoinExec } from './join-nested.ts';
 import { type NestedOutput, kept } from './join-nested-output.ts';
 import { PairFinder } from './join-pairwise.ts';
 import { type JoinMetrics, emitsLeftAtEnd } from './join-utils.ts';
+import { isLastThread, leaveMarks } from './parallel/marks.ts';
 import type { MemoryReservation } from './memory.ts';
 import type { SpillFile, SpillWriter, Spiller } from './spill.ts';
 
@@ -79,6 +80,7 @@ export class SpilledLeft {
     if (!probed) { this.left = true; this.probing--; }
     this.advance();
   }
+  get hasLeft(): boolean { return this.left; }
   freeMarks(): void { this.bits.free(); }
   /** To be called when a partition is done with the rows. */
   async release(): Promise<void> {
@@ -131,7 +133,7 @@ export async function* runInChunks(plan: NestedLoopJoinExec, left: SpilledLeft, 
     }
     if (tracksRight) { let k = 0; for await (const b of rows.pass()) if (b.numRows > 0) yield* next(b, 'right', seen[k++]!); }
     probed = true;
-    if (left.isLast() && marks) {
+    if (left.isLast() && marks && (await isLastThread(plan, left.visited!, ctx))) {
       left.freeMarks();
       bits.grow(bitmapBytes(left.file.rows));
       let from = 0;
@@ -141,7 +143,7 @@ export async function* runInChunks(plan: NestedLoopJoinExec, left: SpilledLeft, 
     yield* out.end();
     done = true;
   } finally {
-    if (!done) left.leave(i, probed);
+    if (!done) { if (!probed && marks && !left.hasLeft) leaveMarks(plan, ctx); left.leave(i, probed); }
     bits.close(); forRight.close();
     await rows.close();
     await left.release();

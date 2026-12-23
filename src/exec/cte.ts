@@ -184,7 +184,8 @@ export class ScalarSubqueryExec extends ExecutionPlan {
     yield* this.input.execute(partition, ctx);
   }
 }
-async function onlyValue(q: ExecutionPlan, ctx: TaskContext): Promise<Scalar> {
+/** The result of a scalar subquery. */
+export async function onlyValue(q: ExecutionPlan, ctx: TaskContext): Promise<Scalar> {
   const { fields } = q.schema;
   if (fields.length !== 1) throw internalErr(`Scalar subquery must return exactly one column, got ${fields.length}`);
   let found: Scalar | null = null;

@@ -12,7 +12,7 @@ import { KeyRangeBitmap, type KeyRangePart } from '../physical/key-range.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import type { HashJoinExec } from './join-hash.ts';
 import type { BuildMemory } from './join-memory.ts';
-import type { JoinTable } from './join-table.ts';
+import { JoinTable } from './join-table.ts';
 import { keyRouter } from './partition.ts';
 
 export interface KeyRange { readonly min: Scalar; readonly max: Scalar }
@@ -20,9 +20,11 @@ export interface KeyRange { readonly min: Scalar; readonly max: Scalar }
 export interface KeySummary {
   /** Smallest and largest value of each key column; none if there are no rows. */
   readonly ranges: readonly KeyRange[];
-  readonly table: JoinTable;
-  /** The keys themselves, if there are only a few. */
+  /** Null if the keys are on another thread and it takes too long to bring them here. */
+  readonly table: JoinTable | null;
+  /** The keys themselves, if there are only a few, and the memory that they are in, which can have more. */
   readonly list: Vector | null;
+  readonly listBytes: number;
   readonly bitmap: KeyRangeBitmap | null;
   /** Whether the original would look up keys by position, which it cannot do for several partitions at once. */
   readonly byPosition: boolean;
@@ -51,8 +53,11 @@ export function summarize(keys: readonly Vector[], n: number, table: JoinTable, 
   const few = n > 0 && table.distinct <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && batchSize(keys) <= config.num('optimizer.hash_join_inlist_pushdown_max_size');
   const bitmap = few || n === 0 || keys.length > 1 ? null : KeyRangeBitmap.of(keys[0]!, ranges[0]!.min, ranges[0]!.max, table.distinct);
   // The bitmap only saves work: without memory for it there is none.
-  return { ranges, table, byPosition, list: few ? asStruct(keys, n) : null, bitmap: bitmap !== null && (!memory.counts || memory.tryTake(Math.ceil(bitmap.bits.length / 8))) ? bitmap : null, hasNull: keys.some((k) => k.nullCount > 0) };
+  return { ranges, table, byPosition, list: few ? asStruct(keys, n) : null, listBytes: few ? batchSize(keys) : 0, bitmap: bitmap !== null && (!memory.counts || memory.tryTake(Math.ceil(bitmap.bits.length / 8))) ? bitmap : null, hasNull: keys.some((k) => k.nullCount > 0) };
 }
+
+/** The same for another thread. */
+export const portable = (s: KeySummary): KeySummary => (s.table?.isPlain === false ? { ...s, table: null } : s);
 
 /** Whether one of several tables has a key. */
 class Union implements KeySet {
@@ -69,21 +74,23 @@ function inList(keys: readonly PhysicalExpr[], values: Vector, ctx: TaskContext)
   return InList.ofValues(keys.length === 1 ? keys[0]! : new ScalarCall(STRUCT, keys, new Field('struct', values.type), ctx.session), values, false);
 }
 /** Range of each key and then whether it is one of the keys, which costs more. */
-function within(keys: readonly PhysicalExpr[], ranges: readonly KeyRange[], member: PhysicalExpr): PhysicalExpr {
+function within(keys: readonly PhysicalExpr[], ranges: readonly KeyRange[], member: PhysicalExpr | null): PhysicalExpr {
   const each = ranges.map((r, i) => new Binary(new Binary(keys[i]!, '>=', new Literal(r.min)), 'AND', new Binary(keys[i]!, '<=', new Literal(r.max))));
-  return conjoin([conjoin(each)!, member])!;
+  return member === null ? conjoin(each)! : conjoin([conjoin(each)!, member])!;
 }
-const forPartition = (keys: readonly PhysicalExpr[], s: KeySummary, ctx: TaskContext): PhysicalExpr => within(keys, s.ranges, s.list !== null ? inList(keys, s.list, ctx) : new HashLookup(keys, s.table, s.bitmap));
+const forPartition = (keys: readonly PhysicalExpr[], s: KeySummary, ctx: TaskContext): PhysicalExpr => within(keys, s.ranges, s.list !== null ? inList(keys, s.list, ctx) : s.table === null ? null : new HashLookup(keys, s.table, s.bitmap));
 const wider = (a: KeyRange, b: KeyRange): KeyRange => {
   const before = (x: Scalar, y: Scalar): boolean => !x.isNull && (y.isNull || (cmpScalar(x, y) ?? 0) < 0), after = (x: Scalar, y: Scalar): boolean => !x.isNull && (y.isNull || (cmpScalar(x, y) ?? 0) > 0);
   return { min: before(b.min, a.min) ? b.min : a.min, max: after(b.max, a.max) ? b.max : a.max };
 };
 function merged(keys: readonly PhysicalExpr[], parts: readonly KeySummary[], ctx: TaskContext): PhysicalExpr {
   const ranges = parts[0]!.ranges.map((r, i) => parts.slice(1).reduce((a, p) => wider(a, p.ranges[i]!), r)), lists = parts.flatMap((p) => (p.list === null ? [] : [p.list])), { config } = ctx;
-  if (lists.length === parts.length && lists.reduce((n, l) => n + l.length, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && batchSize(lists) <= config.num('optimizer.hash_join_inlist_pushdown_max_size')) return within(keys, ranges, inList(keys, concat(lists), ctx));
+  if (lists.length === parts.length && lists.reduce((n, l) => n + l.length, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && parts.reduce((n, p) => n + p.listBytes, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_size')) return within(keys, ranges, inList(keys, concat(lists), ctx));
+  const tables = parts.flatMap((p) => { const { table: t, list: l } = p; return t !== null ? [t] : l !== null ? [new JoinTable(keys.length === 1 ? [l] : l.children, l.length, false)] : []; });
+  if (tables.length < parts.length) return within(keys, ranges, null);
   let bitmap: KeyRangeBitmap | null = null;
   if (keys.length === 1 && parts.some((p) => p.bitmap !== null || p.list !== null)) bitmap = KeyRangeBitmap.union(ranges[0]!.min, ranges[0]!.max, parts.map((p): KeyRangePart => p.bitmap ?? (p.list !== null ? { keys: p.list } : p.ranges[0]!)));
-  return within(keys, ranges, new HashLookup(keys, new Union(parts.map((p) => p.table)), bitmap));
+  return within(keys, ranges, new HashLookup(keys, new Union(tables), bitmap));
 }
 /** The filter for the right input, from all partitions of the left one that are read. Null if nothing can be said. */
 export function rightFilter(plan: HashJoinExec, parts: readonly KeySummary[], ctx: TaskContext): PhysicalExpr | null {

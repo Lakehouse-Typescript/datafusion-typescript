@@ -33,17 +33,24 @@ export class UnboundedMemoryPool implements MemoryPool {
 /** Gives memory to whoever asks first. This is what `datafusion.runtime.memory_limit` sets up. */
 export class GreedyMemoryPool implements MemoryPool {
   readonly limit: number;
-  reserved = 0;
+  /** Bytes that this pool has handed out itself. */
+  protected own = 0;
   constructor(limit: number) { this.limit = limit; }
+  /** Bytes that others have who share the limit. */
+  protected get elsewhere(): number { return 0; }
+  protected changed(): void {}
+  get reserved(): number { return this.own + this.elsewhere; }
   register(): void {}
   unregister(): void {}
-  grow(_: MemoryReservation, bytes: number): void { this.reserved += bytes; }
+  grow(_: MemoryReservation, bytes: number): void { this.own += bytes; this.changed(); }
   tryGrow(r: MemoryReservation, bytes: number): string | null {
-    if (this.reserved + bytes > this.limit) return refusal(r, bytes, Math.max(0, this.limit - this.reserved), String(this));
-    this.reserved += bytes;
+    const { reserved } = this;
+    if (reserved + bytes > this.limit) return refusal(r, bytes, Math.max(0, this.limit - reserved), String(this));
+    this.own += bytes;
+    this.changed();
     return null;
   }
-  shrink(_: MemoryReservation, bytes: number): void { this.reserved -= bytes; }
+  shrink(_: MemoryReservation, bytes: number): void { this.own -= bytes; this.changed(); }
   toString(): string { return `greedy(used: ${readableSize(this.reserved)}, pool_size: ${readableSize(this.limit)})`; }
 }
 /** Splits what others leave evenly between the operators that can write to disk. */
@@ -69,7 +76,8 @@ export class FairSpillPool implements MemoryPool {
 /** Adds to a pool that errors name the largest users of memory. */
 export class TrackingPool implements MemoryPool {
   readonly inner: MemoryPool;
-  private readonly top: number;
+  /** How many of the largest reservations a refusal names. */
+  readonly top: number;
   private readonly users = new Set<MemoryReservation>();
   constructor(inner: MemoryPool, top = 5) { this.inner = inner; this.top = top; }
   get limit(): number | null { return this.inner.limit; }
