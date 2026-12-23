@@ -3,12 +3,12 @@
 import { type RecordBatch, concatBatches } from '../arrow/batch.ts';
 import type { DataType, Schema } from '../arrow/datatype.ts';
 import { SharedBytes, batchBytes, sizeExact, sliceBytes } from '../arrow/size.ts';
-import { sortIndices } from '../arrow/sort.ts';
 import type { Ordering } from '../physical/equivalence.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { DataFusionError } from '../util/errors.ts';
 import type { MemoryReservation } from './memory.ts';
 import { mergeSpills } from './merge-spills.ts';
+import { sortInSteps } from './sort-steps.ts';
 import { sortColumns } from './sort.ts';
 import type { SpillFile, Spiller } from './spill.ts';
 
@@ -69,9 +69,9 @@ export class ExternalSorter {
     batches.push(b);
   }
   /** The rows in memory in order. They are not kept here any longer. */
-  private *sorted(): Generator<RecordBatch, void, undefined> {
+  private async *sorted(): AsyncGenerator<RecordBatch, void, undefined> {
     if (this.batches.length === 0) return;
-    const { batchSize } = this.ctx, all = concatBatches(this.schema, this.batches.splice(0)), order = sortIndices(sortColumns(this.keys, all), all.numRows);
+    const { batchSize } = this.ctx, all = concatBatches(this.schema, this.batches.splice(0)), order = await sortInSteps(sortColumns(this.keys, all), all.numRows, this.ctx);
     for (let i = 0; i < order.length; i += batchSize) { const b = all.take(order.subarray(i, i + batchSize)); sizeExact(b.columns); yield b; }
   }
   private async spill(): Promise<void> {
@@ -90,7 +90,9 @@ export class ExternalSorter {
     }
     merging.free();
     if (!memory.limited) { yield* this.sorted(); return; }
-    const out = [...this.sorted()], sizes = out.map((b) => batchBytes(b.columns));
+    const out: RecordBatch[] = [];
+    for await (const b of this.sorted()) out.push(b);
+    const sizes = out.map((b) => batchBytes(b.columns));
     reserve(memory, sizes.reduce((a, b) => a + b, 0));
     for (const bytes of sizes) { memory.shrink(bytes); yield out.shift()!; }
   }

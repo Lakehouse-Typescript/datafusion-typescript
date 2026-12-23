@@ -11,6 +11,7 @@ import type { TaskContext } from '../physical/plan.ts';
 import { MaxHeap } from '../util/heap.ts';
 import { splitBatch } from './batches.ts';
 import type { MemoryReservation } from './memory.ts';
+import { LargeTopK, MANY } from './topk-large.ts';
 
 export type RawOrder = (a: Raw, b: Raw) => number;
 /** Orders values of a sort key. With `sql`, -0.0 equals 0.0 as in `<` and `=`; sorting puts it first. */
@@ -46,6 +47,13 @@ function thresholdFilter(keys: Ordering, values: readonly Scalar[]): PhysicalExp
   return parts.length === 0 ? null : parts.reduce((a, b) => new Binary(a, 'OR', b));
 }
 
+/** Shares the last row that a partition still wants, if it comes before those that others know. */
+export function tellOthers(shared: SharedThreshold, keys: Ordering, compare: (a: readonly Raw[], b: readonly Raw[]) => number, worst: readonly Raw[], rowOf: () => RecordBatch): void {
+  if (shared.keys !== null && compare(worst, shared.keys) >= 0) return;
+  const row = rowOf(), f = thresholdFilter(keys, keys.map((k) => Scalar.fromVector(k.expr.column(row), 0)));
+  shared.keys = [...worst];
+  if (f !== null) shared.filter.update(f);
+}
 /** The column's values, if it stores them as numbers. */
 export function numbersOf(v: Vector): Float64Array | null {
   if (v.codes !== null) return null;
@@ -244,10 +252,7 @@ class TopK {
   /** Lets others know once this knows better than anyone so far. */
   private updateFilter(): void {
     const { worst } = this, { shared, keys } = this.o;
-    if (worst === null || (shared.keys !== null && this.compare(worst.keys, shared.keys) >= 0)) return;
-    const row = worst.from.batch.slice(worst.index, 1), f = thresholdFilter(keys, keys.map((k) => Scalar.fromVector(k.expr.column(row), 0)));
-    shared.keys = [...worst.keys];
-    if (f !== null) shared.filter.update(f);
+    if (worst !== null) tellOthers(shared, keys, this.compare, worst.keys, () => worst.from.batch.slice(worst.index, 1));
   }
   finish(): RecordBatch | null {
     const { shared } = this.o;
@@ -268,9 +273,17 @@ export function gatherRows(schema: Schema, batches: readonly RecordBatch[], rows
 export async function* topK(rows: AsyncGenerator<RecordBatch, void, undefined>, o: TopKOptions, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   if (o.fetch === 0) { await rows.return(); return; }
   try {
-    const top = new TopK(o, ctx.batchSize);
-    for await (const b of rows) { top.insert(b); if (top.finished) break; }
-    const out = top.finish();
+    let out: RecordBatch | null;
+    // Input that has a part of the order already may end early, which only the other way notices.
+    if (o.fetch >= MANY && o.prefix === 0) {
+      const top = new LargeTopK(o, ctx);
+      for await (const b of rows) await top.insert(b);
+      out = await top.finish();
+    } else {
+      const top = new TopK(o, ctx.batchSize);
+      for await (const b of rows) { top.insert(b); if (top.finished) break; }
+      out = top.finish();
+    }
     o.memory.free();
     if (out !== null) sizeExact(out.columns);
     if (out !== null) yield* splitBatch(out, ctx.batchSize);
