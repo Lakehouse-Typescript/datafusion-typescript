@@ -25,6 +25,7 @@ export class RecordBatch {
   toString(): string { return formatBatches([this], this.schema); }
 }
 
+/** Puts batches of the same schema after each other. */
 export function concatBatches(schema: Schema, batches: readonly RecordBatch[]): RecordBatch {
   if (batches.length === 1) return batches[0]!;
   if (batches.length === 0) return RecordBatch.empty(schema);

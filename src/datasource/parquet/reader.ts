@@ -13,6 +13,7 @@ import { arrowSchemaOf, prune, type ArrowNode, type SchemaOptions } from './sche
 import { TextPools } from './pool.ts';
 import { columnStatistics, pageStatistics, type ColumnStatistics, type PageStatistics } from './stats.ts';
 
+/** How a Parquet file is opened. */
 export interface OpenOptions extends SchemaOptions {
   /** Bytes to read from the end of the file at first, hoping that they hold all metadata. */
   readonly metadataSizeHint?: number;
@@ -23,6 +24,7 @@ export interface OpenOptions extends SchemaOptions {
 }
 /** Rows `[start, end)`. */
 export type RowRange = readonly [start: number, end: number];
+/** What to read of a Parquet file. Everything that is left out makes reading faster. */
 export interface ReadOptions {
   /** Top-level columns to read, in output order. All by default. */
   readonly columns?: readonly number[];
@@ -75,6 +77,7 @@ export class RowGroup {
   statistics(leaf: number): ColumnStatistics { return columnStatistics(this.file.leaf(leaf), this.file.leafType(leaf), this.meta.columns[leaf]!.statistics, this.file.metadata.columnOrders?.[leaf]); }
 }
 
+/** A Parquet file that is open, as `openParquet` gives it. `read` gives the rows in batches. */
 export class ParquetFile {
   readonly source: ByteSource;
   readonly metadata: FileMeta;

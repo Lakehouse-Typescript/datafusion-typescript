@@ -48,6 +48,7 @@ export class FunctionTable<F extends Named> {
   /** Every function once. */
   all(): readonly F[] { return [...new Set(this.byName.values())]; }
 }
+/** The functions that a session finds by name. */
 export class FunctionRegistry {
   readonly scalar: FunctionTable<ScalarFunction>;
   readonly aggregate: FunctionTable<AggregateFunction>;

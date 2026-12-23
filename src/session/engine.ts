@@ -19,6 +19,7 @@ import { type StatementHost, runDdl, runStatement } from './ddl.ts';
 import type { SessionState } from './state.ts';
 
 export interface RunOptions { readonly signal?: AbortSignal | null }
+/** Takes a statement through its stages: text, logical plan, optimized plan, operators, rows. `SessionContext` is built on it. */
 export class Engine implements StatementHost {
   readonly state: SessionState;
   constructor(state: SessionState) { this.state = state; }

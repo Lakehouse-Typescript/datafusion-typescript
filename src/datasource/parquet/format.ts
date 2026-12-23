@@ -9,6 +9,7 @@ export const nyiErr = (m: string): DataFusionError => new DataFusionError('PARQU
 export const arrowSchemaErr = (m: string): DataFusionError => new DataFusionError('PARQUET', `Arrow: ${m}`);
 
 const PHYSICAL = ['BOOLEAN', 'INT32', 'INT64', 'INT96', 'FLOAT', 'DOUBLE', 'BYTE_ARRAY', 'FIXED_LEN_BYTE_ARRAY'] as const;
+/** How Parquet stores single values. */
 export type PhysicalType = (typeof PHYSICAL)[number];
 const CONVERTED = ['UTF8', 'MAP', 'MAP_KEY_VALUE', 'LIST', 'ENUM', 'DECIMAL', 'DATE', 'TIME_MILLIS', 'TIME_MICROS', 'TIMESTAMP_MILLIS', 'TIMESTAMP_MICROS',
   'UINT_8', 'UINT_16', 'UINT_32', 'UINT_64', 'INT_8', 'INT_16', 'INT_32', 'INT_64', 'JSON', 'BSON', 'INTERVAL'] as const;
@@ -17,9 +18,11 @@ const REPETITION = ['REQUIRED', 'OPTIONAL', 'REPEATED'] as const;
 export type Repetition = (typeof REPETITION)[number];
 const ENCODING = ['PLAIN', 'GROUP_VAR_INT', 'PLAIN_DICTIONARY', 'RLE', 'BIT_PACKED', 'DELTA_BINARY_PACKED', 'DELTA_LENGTH_BYTE_ARRAY', 'DELTA_BYTE_ARRAY',
   'RLE_DICTIONARY', 'BYTE_STREAM_SPLIT', 'ALP'] as const;
+/** How the values of a page are written. */
 export type Encoding = (typeof ENCODING)[number];
 export const ENCODING_ORDER: readonly Encoding[] = ENCODING;
 const CODEC = ['UNCOMPRESSED', 'SNAPPY', 'GZIP', 'LZO', 'BROTLI', 'LZ4', 'ZSTD', 'LZ4_RAW'] as const;
+/** How the pages of a column chunk are compressed. */
 export type Codec = (typeof CODEC)[number];
 const PAGE_TYPE = ['DATA_PAGE', 'INDEX_PAGE', 'DICTIONARY_PAGE', 'DATA_PAGE_V2'] as const;
 export type PageType = (typeof PAGE_TYPE)[number];
@@ -28,6 +31,7 @@ export type BoundaryOrder = (typeof BOUNDARY)[number];
 const EDGES = ['SPHERICAL', 'VINCENTY', 'THOMAS', 'ANDOYER', 'KARNEY'] as const;
 
 export type TimeUnitName = 'MILLIS' | 'MICROS' | 'NANOS';
+/** What the stored values of a column mean. */
 export type LogicalType =
   | { readonly kind: 'String' | 'Map' | 'List' | 'Enum' | 'Date' | 'Unknown' | 'Json' | 'Bson' | 'Uuid' | 'Float16' | 'Variant' | 'File' | 'Unrecognized' }
   | { readonly kind: 'Decimal'; readonly scale: number; readonly precision: number }
@@ -87,6 +91,7 @@ export interface FileCrypto {
 /** The key a column chunk is encrypted with: that of the column with this path, or without a path that of the footer. */
 export interface ColumnKey { readonly path: readonly string[] | null; readonly metadata: Uint8Array | null }
 export interface PageEncodingStats { readonly pageType: PageType; readonly encoding: Encoding; readonly count: number }
+/** What the footer says about one column of one row group. */
 export interface ColumnChunkMeta {
   readonly filePath: string | null;
   readonly codec: Codec;
@@ -114,6 +119,7 @@ export interface ColumnChunkMeta {
   readonly sealed: Uint8Array | null;
 }
 export interface SortingColumn { readonly column: number; readonly descending: boolean; readonly nullsFirst: boolean }
+/** What the footer says about one row group. */
 export interface RowGroupMeta {
   readonly columns: readonly ColumnChunkMeta[];
   readonly totalByteSize: number;
@@ -123,6 +129,7 @@ export interface RowGroupMeta {
   readonly ordinal: number | null;
 }
 export type KeyValue = readonly [key: string, value: string | null];
+/** The footer of a Parquet file. */
 export interface FileMeta {
   readonly version: number;
   readonly schema: SchemaNode;

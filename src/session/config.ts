@@ -110,6 +110,7 @@ function check(name: SettingName, type: string, s: string): string {
     default: return s;
   }
 }
+/** A setting with its value and what it is for. */
 export interface SettingEntry { readonly name: string; readonly value: string | null; readonly description: string }
 const DYNAMIC: readonly SettingName[] = ['optimizer.enable_dynamic_filter_pushdown', 'optimizer.enable_topk_dynamic_filter_pushdown', 'optimizer.enable_join_dynamic_filter_pushdown', 'optimizer.enable_aggregate_dynamic_filter_pushdown'];
 

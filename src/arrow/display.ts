@@ -4,6 +4,7 @@ import { formatDecimal, ryuFloat, rustF16 } from '../util/num.ts';
 import { IntervalValue, formatDate, formatTime, strftime, getZone, formatOffset } from '../util/time.ts';
 import { castErr } from '../util/errors.ts';
 
+/** How values are written as text. Formats of dates and times are those of `strftime`; null stands for the standard one. */
 export interface FormatOptions {
   null: string;
   safe: boolean;

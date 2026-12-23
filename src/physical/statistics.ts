@@ -44,6 +44,7 @@ export function toSumType(p: Precision<Scalar>): Precision<Scalar> {
   try { return typeEquals(t, p.value.type) ? p : { value: cast(p.value, t) as Scalar, exact: p.exact }; } catch { return null; }
 }
 
+/** What is known about a column before it is read. Null means unknown. */
 export interface ColumnStatistics {
   readonly nulls: Precision<number>;
   readonly max: Precision<Scalar>;
@@ -52,6 +53,7 @@ export interface ColumnStatistics {
   readonly distinct: Precision<number>;
   readonly bytes: Precision<number>;
 }
+/** What is known about the rows of a plan before it runs. Null means unknown. */
 export interface Statistics { readonly rows: Precision<number>; readonly bytes: Precision<number>; readonly columns: readonly ColumnStatistics[] }
 export const UNKNOWN_COLUMN: ColumnStatistics = Object.freeze({ nulls: null, max: null, min: null, sum: null, distinct: null, bytes: null });
 export const unknownColumns = (s: Schema): ColumnStatistics[] => s.fields.map(() => UNKNOWN_COLUMN);

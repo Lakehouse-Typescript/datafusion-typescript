@@ -14,6 +14,7 @@ export type Condition =
   | { readonly column: string; readonly op: '=' | '!=' | '<' | '<=' | '>' | '>='; readonly value: unknown }
   | { readonly column: string; readonly op: 'in' | 'not in'; readonly values: readonly unknown[] }
   | { readonly column: string; readonly op: 'is null' | 'is not null' };
+/** What a query wants from a table made with `defineTable`. */
 export interface TableScanRequest {
   /** Names of the columns the query uses. Rows may have more; those are ignored. */
   readonly columns: readonly string[];
@@ -26,6 +27,7 @@ export interface TableScanRequest {
 }
 /** Rows of a table, one by one or many at a time. */
 export type TableRows<T> = AsyncIterable<T | readonly T[] | RecordBatch> | Iterable<T | readonly T[] | RecordBatch>;
+/** A table whose rows are made by code. */
 export interface TableDefinition<S extends SchemaLike> {
   readonly schema: S;
   /** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more. */

@@ -28,6 +28,7 @@ import { type ColumnValues, columnsToBatches, rowsToBatches } from './rows.ts';
 import { type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, toSchema } from './types.ts';
 import type { AnyFunction } from './udf.ts';
 
+/** What a session can be made with. */
 export interface SessionOptions {
   /** Settings by name, as SET takes them: `{ 'execution.time_zone': 'Europe/Paris' }`. */
   readonly settings?: { readonly [K in SettingKey]?: string | number | boolean };

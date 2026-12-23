@@ -52,6 +52,7 @@ export function splitIdent(s: string): string[] {
   return out;
 }
 
+/** A column of a logical plan, with the table it belongs to. */
 export interface QualifiedField { readonly qualifier: TableRef | null; readonly field: Field }
 /** `source` columns determine `target` columns: rows equal on the former are equal on the latter. */
 export interface FunctionalDependency {

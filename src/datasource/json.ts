@@ -11,10 +11,12 @@ import { DataFusionError, arrowErr } from '../util/errors.ts';
 import { ByteQueue, type Chunks } from '../util/bytequeue.ts';
 import { StringColumn, asBuffer, cellParser, debugType, readFloats, readInts, textAt, type Cells } from './textparse.ts';
 
+/** How a JSON file is laid out. */
 export interface JsonOptions {
   /** One object per line, the default. Otherwise the file is one array of objects. */
   newlineDelimited?: boolean;
 }
+/** What to read of a JSON file. */
 export interface JsonReadOptions extends JsonOptions {
   /** Columns to read, as positions in the schema. */
   projection?: readonly number[];
@@ -725,6 +727,7 @@ export async function inferJsonSchema(chunks: Chunks, options: JsonOptions = {},
 
 // --------------------------------------------------------------------------------------------------------------- writing
 
+/** How a JSON file is written. */
 export interface JsonWriteOptions extends JsonOptions {
   /** Writes fields that are null, which are left out otherwise. */
   explicitNulls?: boolean;
@@ -824,6 +827,7 @@ class ColumnWriter {
   }
 }
 
+/** Turns batches into the text of a JSON file. */
 export class JsonWriter {
   private readonly schema: Schema;
   private readonly writer: ColumnWriter;

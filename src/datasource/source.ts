@@ -28,6 +28,7 @@ export function ioError(e: unknown): DataFusionError {
   return new DataFusionError('IO', text === undefined ? message : `${text} (os error ${Math.abs(errno)})`, { cause: e });
 }
 
+/** A file that is in memory. */
 export class MemorySource implements ByteSource {
   readonly bytes: Uint8Array;
   constructor(bytes: Uint8Array | ArrayBuffer) { this.bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); }

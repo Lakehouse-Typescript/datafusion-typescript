@@ -4,7 +4,9 @@ import { cmpRaw, cmpStr } from './compare.ts';
 import { radix } from './radix.ts';
 import { manyDistinct, orderStrings } from './sort-strings.ts';
 
+/** How one column is sorted. */
 export interface SortOptions { descending: boolean; nullsFirst: boolean }
+/** A column to sort by. The ones that follow decide between rows that are equal in it. */
 export interface SortColumn extends SortOptions { values: Vector }
 
 const buf = new Float64Array(1), words = new Uint32Array(buf.buffer);

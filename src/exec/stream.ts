@@ -17,6 +17,7 @@ abstract class Source extends ExecutionPlan {
 }
 /** One partition of a `StreamingTableExec`. */
 export interface PartitionStream { readonly schema: Schema; open(ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> }
+/** What is known about the rows of a `StreamingTableExec`. */
 export interface StreamingOptions {
   readonly projection?: readonly number[] | null;
   /** Orders of the projected rows. */
@@ -25,6 +26,7 @@ export interface StreamingOptions {
   readonly fetch?: number | null;
   readonly partitioning?: Partitioning | null;
 }
+/** Reads rows from code, one stream for each partition. */
 export class StreamingTableExec extends Source {
   readonly name = 'StreamingTableExec';
   readonly tableSchema: Schema;

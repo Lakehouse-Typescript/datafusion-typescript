@@ -6,6 +6,7 @@ import { arrowErr, internalErr, planErr } from '../util/errors.ts';
 import { IntervalValue, MAX_DAY, MIN_DAY, addMonthsToDays, getZone, localToOffset, floorDivBig, NS_PER_SEC, NS_PER_DAY } from '../util/time.ts';
 import { arithmeticType, type Operator } from './coercion.ts';
 
+/** An operation on two numbers, or on dates, times and intervals. */
 export type ArithOp = '+' | '-' | '*' | '/' | '%';
 type NumKernel = (a: ArrayLike<number> | number, b: ArrayLike<number> | number, out: NumData, n: number, p: number, q: number) => number;
 

@@ -16,6 +16,7 @@ export interface ColumnWriteOptions {
   readonly bloomFilterFpp?: number;
   readonly bloomFilterNdv?: number;
 }
+/** How a Parquet file is written. */
 export interface ParquetWriteOptions extends ColumnWriteOptions {
   /** Most rows in a row group. */
   readonly maxRowGroupSize?: number;

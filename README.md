@@ -60,6 +60,9 @@ list of these; compressed files and Hive folders (`year=2026/month=1/…`) work 
 `COPY … TO` and `INSERT INTO` do the same. Files that are not on the disk, such as objects in S3, can be read through a store
 of your own with `ctx.registerStore('s3://bucket', store)`.
 
+Parquet files can be encrypted, whole or column by column. The options have DataFusion's names:
+`OPTIONS ('format.crypto.file_encryption.footer_key_as_hex' '…')`, and `file_decryption` to read them.
+
 ## DataFrames
 
 ```ts
@@ -156,6 +159,21 @@ aggregates that need more than the limit move data to temporary files. Every err
 `SessionContext` has a `close()` method that stops its queries, and works with `await using`.
 
 `new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark.
+
+## Threads
+
+```ts
+import { SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext({ threads: 4 }); // or 'auto', for one per core
+const [row] = await ctx.sql('SELECT count(*) AS n FROM generate_series(1, 10) a, generate_series(1, 10) b').toRows();
+console.log(row?.n); // 100
+await ctx.close();
+```
+
+Queries normally run on the thread that asks for them, and let other work in between. With `threads`, large queries over files
+run in worker threads, which all sessions share. Small queries, and those that use functions or tables written in TypeScript, stay
+on the thread of the session. `close()` lets the workers go.
 
 ## Command line
 

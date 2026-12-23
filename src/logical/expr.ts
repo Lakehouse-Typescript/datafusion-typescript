@@ -44,6 +44,7 @@ export type NullTreatment = 'IGNORE NULLS' | 'RESPECT NULLS';
 /** What can appear where a value is expected: another expression or a plain JavaScript value. */
 export type IntoExpr = Expr | string | number | bigint | boolean | Date | null | Uint8Array;
 
+/** An expression of a logical plan. `kind` says which it is. Expressions never change. */
 export type Expr =
   | ColumnExpr | LiteralExpr | AliasExpr | BinaryExpr | UnaryExpr | LikeExpr | BetweenExpr | CaseExpr | CastExpr | InListExpr | InSubqueryExpr
   | ExistsExpr | ScalarSubqueryExpr | SetComparisonExpr | ScalarFnExpr | AggregateExpr | WindowExpr | HigherOrderExpr | LambdaExpr | LambdaVarExpr

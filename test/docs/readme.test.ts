@@ -18,6 +18,7 @@ const examples = [...readFileSync(join(root, 'README.md'), 'utf8').matchAll(/```
 const PRINTED: readonly RegExp[] = [
   /city: 'Paris', total: 20\.5, orders: 1[\s\S]*so_far[\s\S]*20\.5[\s\S]*27\.75/, /^3\n$/, /ADA +\| high +\| 1[\s\S]*CY +\| low +\| 2/, /^1000405\n100000\n$/, /^\{ p: 6, first: 'AL' \}\n$/,
   /^SCHEMA\nSchema error: No field named nme\. Did you mean 'name'\?\nValid fields are name\.\n$/,
+  /^100\n$/,
 ];
 
 test('the examples in the README have the right types', async () => {

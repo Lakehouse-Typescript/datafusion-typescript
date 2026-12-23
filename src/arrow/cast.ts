@@ -8,6 +8,7 @@ import { utf8Error } from '../util/utf8.ts';
 import { TICK_NS, decimalLimit, mapWide, overDict } from './arith.ts';
 import { canCast } from './coercion.ts';
 
+/** How values are converted to another type. */
 export interface CastOptions { /** Turn values that cannot be converted into nulls instead of failing. */ safe: boolean; format?: FormatOptions }
 const STRICT: CastOptions = { safe: false };
 
@@ -75,6 +76,7 @@ function castDict(dict: Vector, to: DataType, opts: CastOptions): Vector {
   dictCasts.set(dict, { to, opts, cast: c });
   return c;
 }
+/** Converts all values to another type, as `CAST` does. With `safe`, as `TRY_CAST` does. */
 export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): Vector {
   const f = v.type;
   if (typeEquals(f, t)) return f === t ? v : v.withType(t);

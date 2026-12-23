@@ -36,6 +36,7 @@ export interface ListingOptions {
   /** How the rows are spread over groups of files, each of which becomes a partition of its own. In terms of the table's columns. */
   readonly partitioning?: Partitioning | null;
 }
+/** Where the files of a table are and how to read them. */
 export interface ListingTableOptions extends ListingOptions {
   readonly urls: readonly TableUrl[];
   /** Columns that the files hold. */
@@ -177,6 +178,7 @@ function commonOrder(groups: readonly FileGroup[]): Ordering | null {
   return common === null ? null : ordering(common);
 }
 
+/** A table made of files in one format. Its folders are listed again for every query. */
 export class ListingTable implements TableProvider {
   readonly type = 'base';
   readonly schema: Schema;

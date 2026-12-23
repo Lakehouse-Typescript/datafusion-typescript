@@ -13,11 +13,13 @@ export interface FileDecryption {
   /** Checks the signature of a footer that is signed only. True by default. */
   readonly verifyFooter?: boolean;
 }
+/** An AES key of 16 or 32 bytes. */
 export interface EncryptionKey {
   readonly key: Uint8Array;
   /** Stored in the file, so that readers know which key they need. */
   readonly metadata?: Uint8Array | null;
 }
+/** How a Parquet file is encrypted when it is written. */
 export interface FileEncryption {
   readonly footerKey: EncryptionKey;
   /** Keys by column path. Columns without one stay readable. If there are none at all, all columns use the key of the footer. */

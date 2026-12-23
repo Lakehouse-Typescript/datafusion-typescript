@@ -67,6 +67,7 @@ function over(args: readonly Datum[], n: number, type: DataType, run: (vs: reado
   return new Scalar(type, run(args.map((a) => toVector(a, 1)), 1).get(0));
 }
 
+/** Defines a function of single rows, for `udf`. */
 export interface UdfOptions<A extends Types, R extends DataType, N extends boolean, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
   /** Call the function for nulls too. Without it, the result is null when an argument is, and `run` never sees one. */
   readonly nulls?: N;
@@ -103,6 +104,7 @@ export function udf<const A extends Types, const R extends DataType, const N ext
     }),
   });
 }
+/** Defines a function that is awaited, for `asyncUdf`. */
 export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean, O extends RowOptions> extends Omit<UdfOptions<A, R, N, O>, 'run'> {
   /** Computes the result of one row. */
   readonly run: (...args: Values<A, O, N extends true ? null : never>) => PromiseLike<Result<R>>;
@@ -125,6 +127,7 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
     },
   });
 }
+/** Defines a function of whole columns, for `columnUdf`. */
 export interface ColumnUdfOptions<A extends Types, R extends DataType> extends FunctionInfo<A, R> {
   readonly volatility?: Volatility;
   /** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. */
@@ -144,6 +147,7 @@ export function columnUdf<const A extends Types, const R extends DataType>(optio
   });
 }
 
+/** Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group. */
 export interface UdafOptions<A extends Types, R extends DataType, S, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
   /** The state of a group before its first row. */
   readonly init: () => S;
@@ -204,6 +208,7 @@ export interface WindowRowsOf<A extends Types, O extends RowOptions = RowOptions
   readonly frameStart: ArrayLike<number>;
   readonly frameEnd: ArrayLike<number>;
 }
+/** Defines a window function, for `udwf`. */
 export interface UdwfOptions<A extends Types, R extends DataType, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
   /** Computes the results of all rows of a partition. */
   readonly run: (partition: WindowRowsOf<A, O>) => ArrayLike<Result<R>>;

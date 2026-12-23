@@ -83,6 +83,7 @@ export function checkSplits(splits: readonly SplitPoint[], options: readonly Sor
     if (compareKeys(splits[i - 1]!, splits[i]!, options) >= 0) throw planErr(`Range partitioning split points must be strictly ordered: split point ${i - 1} (${splitText(splits[i - 1]!)}) must be less than split point ${i} (${splitText(splits[i]!)})`);
   }
 }
+/** How the rows of a plan are divided into partitions that can be read independently. */
 export type Partitioning = RoundRobin | HashPartitioning | RangePartitioning | UnknownPartitioning;
 
 /** What a plan asks of an input: anything, one partition, or equal keys together. */

@@ -11,6 +11,7 @@ import { ProjectionMapping, projectOrdering } from '../physical/projection.ts';
 import { planErr } from '../util/errors.ts';
 import type { ScanRequest, TableProvider } from './provider.ts';
 
+/** What is known about the rows of a `StreamingTable`. */
 export interface StreamingTableOptions { readonly infinite?: boolean; /** Order of the rows in each partition. */ readonly sortOrder?: readonly SortKey[]; readonly partitioning?: Partitioning | null }
 /** A table whose rows are made when a query reads them. */
 export class StreamingTable implements TableProvider {

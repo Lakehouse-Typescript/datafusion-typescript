@@ -37,6 +37,10 @@ export type Selection = Readonly<Record<string, Expr | Literal>>;
 type Known<V> = 0 extends 1 & V ? unknown : V;
 /** Rows that a selection gives. */
 export type Selected<S> = { -readonly [K in keyof S]: Known<ValueIn<S[K]>> };
+/**
+ * Which rows a join gives: pairs only (`inner`), also rows without a partner of one or both sides (`left`, `right`, `full`), or
+ * rows of one side that have a partner (`leftSemi`, `rightSemi`) or have none (`leftAnti`, `rightAnti`).
+ */
 export type JoinKind = 'inner' | 'left' | 'right' | 'full' | 'leftSemi' | 'rightSemi' | 'leftAnti' | 'rightAnti';
 type OrNull<T> = { [K in keyof T]: T[K] | null };
 type Suffixed<T, U, S extends string> = { [K in keyof U as K extends keyof T ? (S extends '' ? never : `${K & string}${S}`) : K]: U[K] };
@@ -49,6 +53,7 @@ export type Joined<T, U, How extends JoinKind, S extends string = ''> =
 type Either<T, U> = { [K in keyof T]: T[K] | (K extends keyof U ? U[K] : U[keyof U]) };
 const JOINS: Record<JoinKind, JoinType> = { inner: 'Inner', left: 'Left', right: 'Right', full: 'Full', leftSemi: 'LeftSemi', rightSemi: 'RightSemi', leftAnti: 'LeftAnti', rightAnti: 'RightAnti' };
 
+/** How two frames are joined. */
 export interface JoinOptions<T, U, How extends JoinKind = 'inner', S extends string = '', K extends string = string> {
   /** Columns that both sides have and that must be equal, or a condition: `(l, r) => l.customer.eq(r.id)`. */
   readonly on: K | readonly K[] | ((left: Columns<T>, right: Columns<U>) => Expr<boolean | null>);
@@ -57,10 +62,12 @@ export interface JoinOptions<T, U, How extends JoinKind = 'inner', S extends str
   /** Ending for the names of right columns that the left side has too. Without it, such names are an error. */
   readonly suffix?: S;
 }
+/** What every method takes that runs a query. */
 export interface RunOptions {
   /** Stops the query when it is aborted. */
   readonly signal?: AbortSignal;
 }
+/** What `explain` shows. */
 export interface ExplainOptions extends RunOptions {
   /** Run the query and show what every step did: rows, times and memory. */
   readonly analyze?: boolean;

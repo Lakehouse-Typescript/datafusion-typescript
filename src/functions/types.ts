@@ -19,6 +19,7 @@ export interface FunctionSession {
 /** What is known about a call before it runs. `scalars[i]` is the argument's value when it is a literal. */
 export interface ReturnArgs { readonly fields: readonly Field[]; readonly types: readonly DataType[]; readonly scalars: readonly (Scalar | null)[] }
 
+/** What a scalar function learns about a call besides its arguments. */
 export interface CallContext {
   /** Number of rows. Arguments that are vectors have this length, and so must a returned vector. */
   readonly n: number;
@@ -80,6 +81,7 @@ export interface SyntaxFunctions { readonly extract?: ScalarFunction | undefined
 /** Values of an argument from `lower` up to but not including `upper`. */
 export interface Preimage { readonly arg: Expr; readonly lower: Scalar; readonly upper: Scalar }
 export interface SimplifyInfo { readonly session: FunctionSession; /** Set when `now()` must stay a call. */ readonly keepNow?: boolean; field?(e: Expr): Field; typeOf(e: Expr): DataType; nullable(e: Expr): boolean }
+/** What `SHOW FUNCTIONS` says about a function. */
 export interface FunctionDoc {
   readonly description: string; readonly syntax: string; readonly example?: string; readonly section?: string;
   /** Names of the arguments, where the syntax line does not give them. */
@@ -97,6 +99,7 @@ export interface LambdaArg {
   evaluate(params: readonly Vector[], n: number, rows: Int32Array): Datum;
 }
 export type FieldOrLambda = { readonly field: Field } | { /** What the body returns. */ readonly lambda: Field };
+/** A function with lambdas among its arguments, such as `array_transform`. */
 export interface HigherOrderFunction {
   readonly name: string;
   readonly aliases?: readonly string[];
@@ -114,6 +117,7 @@ export interface HigherOrderFunction {
   readonly doc?: FunctionDoc;
 }
 
+/** What an aggregate function learns about a call. */
 export interface AggregateArgs {
   readonly argFields: readonly Field[];
   readonly argTypes: readonly DataType[];
@@ -149,6 +153,7 @@ export interface Accumulator {
   /** Bytes that DataFusion's implementation takes for the same groups. This decides when a memory limit is reached. */
   byteSize?(): number;
 }
+/** An aggregate function: how it computes its result over many groups at a time, and how partial results are put together. */
 export interface AggregateFunction {
   readonly name: string;
   readonly aliases?: readonly string[];
@@ -186,6 +191,7 @@ export interface AggregateFunction {
   readonly doc?: FunctionDoc;
 }
 
+/** What a window function learns about a call. */
 export interface WindowArgs {
   readonly argFields: readonly Field[];
   readonly scalars: readonly (Scalar | null)[];
@@ -238,6 +244,7 @@ export interface WindowEvaluator {
   /** The first `count` rows were dropped. */
   shift?(count: number): void;
 }
+/** A window function: how it computes its result for each row of a partition. */
 export interface WindowFunction {
   readonly name: string;
   readonly aliases?: readonly string[];

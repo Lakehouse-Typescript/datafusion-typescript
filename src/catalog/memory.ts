@@ -14,6 +14,7 @@ import type { ExecutionPlan, SessionState } from '../physical/plan.ts';
 import { notImpl, planErr } from '../util/errors.ts';
 import type { ScanRequest, TableProvider } from './provider.ts';
 
+/** What a table in memory has besides its rows. */
 export interface MemTableOptions {
   readonly constraints?: readonly Constraint[];
   readonly defaults?: Readonly<Record<string, Expr>>;

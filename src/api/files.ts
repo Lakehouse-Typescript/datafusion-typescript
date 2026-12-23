@@ -9,6 +9,7 @@ export type FileCompression = 'uncompressed' | 'gzip' | 'zstd' | 'bzip2' | 'xz';
 /** More options, by their name in `COPY ... OPTIONS` or `CREATE EXTERNAL TABLE ... OPTIONS`, such as `{ 'format.max_row_group_size': 100000 }`. */
 export type MoreOptions = Readonly<Record<string, string | number | boolean>>;
 
+/** What all formats have in common when files are read. */
 export interface ReadOptions {
   /** Columns of the files. Without it, they are found in the files. */
   readonly schema?: SchemaLike;
@@ -18,11 +19,13 @@ export interface ReadOptions {
   readonly sortedBy?: readonly (Expr | SortExpr)[];
   readonly options?: MoreOptions;
 }
+/** What CSV and JSON have in common when files are read. */
 export interface TextReadOptions extends ReadOptions {
   readonly compression?: FileCompression;
   /** Rows to look at to find the columns. The default is 1000. */
   readonly inferRows?: number;
 }
+/** How CSV files are read. */
 export interface CsvReadOptions extends TextReadOptions {
   /** The first line has the names of the columns. The default is true. */
   readonly header?: boolean;
@@ -39,11 +42,13 @@ export interface CsvReadOptions extends TextReadOptions {
   /** Rows may have fewer values than there are columns. The missing ones are null. */
   readonly truncatedRows?: boolean;
 }
+/** How JSON files are read. */
 export interface JsonReadOptions extends TextReadOptions {
   /** `lines` for one object in each line (the default), `array` for one array of objects. */
   readonly layout?: 'lines' | 'array';
 }
 
+/** What all formats have in common when files are written. */
 export interface WriteOptions {
   /** Columns to divide the files by. Each value gets a folder such as `year=2024`, and the files leave the column out. */
   readonly partitionBy?: readonly string[];
@@ -51,6 +56,7 @@ export interface WriteOptions {
   readonly singleFile?: boolean;
   readonly options?: MoreOptions;
 }
+/** How CSV files are written. */
 export interface CsvWriteOptions extends WriteOptions {
   readonly compression?: FileCompression;
   readonly header?: boolean;
@@ -59,13 +65,16 @@ export interface CsvWriteOptions extends WriteOptions {
   /** Text for null. The default is empty. */
   readonly nullValue?: string;
 }
+/** How JSON files are written: one object in each line. */
 export interface JsonWriteOptions extends WriteOptions { readonly compression?: FileCompression }
+/** How Parquet files are written. */
 export interface ParquetWriteOptions extends WriteOptions {
   /** The default is `zstd(3)`. */
   readonly compression?: 'uncompressed' | 'snappy' | 'zstd' | `zstd(${number})` | 'gzip' | `gzip(${number})` | 'brotli' | `brotli(${number})` | 'lz4' | 'lz4_raw';
   /** Most rows in a row group. The default is 1048576. */
   readonly rowGroupRows?: number;
 }
+/** How files in Arrow's IPC format are written. */
 export interface ArrowWriteOptions extends WriteOptions { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' }
 
 const NAMES: Record<string, string> = {

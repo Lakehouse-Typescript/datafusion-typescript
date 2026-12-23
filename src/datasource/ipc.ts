@@ -536,6 +536,7 @@ function columnStarts(h: Head, layouts: readonly Layout[]): Counters[] {
   return layouts.map((l) => { const start = { ...at }; skip(l, at, h); return start; });
 }
 
+/** What to read of data in Arrow's IPC format. */
 export interface IpcReadOptions {
   /** Columns to read, as positions in the schema. */
   projection?: readonly number[];
@@ -669,7 +670,9 @@ export class IpcFileReader {
 
 // --------------------------------------------------------------------------------------------------------------- writing
 
+/** How the buffers of Arrow's IPC format are compressed. */
 export type IpcCompression = 'uncompressed' | 'lz4_frame' | 'zstd';
+/** How data is written in Arrow's IPC format. */
 export interface IpcWriteOptions {
   /** `file` by default. */
   format?: 'file' | 'stream';

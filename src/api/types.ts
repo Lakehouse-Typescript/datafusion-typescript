@@ -33,6 +33,7 @@ export type Stored<V> =
   : V extends ArrayBufferView ? number[]
   : V extends object ? StoredRow<V>
   : V;
+/** The row that a frame made of rows of type `T` has: fields that may be `undefined` can be null. */
 export type StoredRow<T> = { -readonly [K in keyof T]-?: Stored<T[K]> };
 
 /** How rows show values that JavaScript has no exact counterpart for. */

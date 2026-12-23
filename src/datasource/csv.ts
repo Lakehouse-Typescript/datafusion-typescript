@@ -27,11 +27,13 @@ export interface CsvOptions {
   /** Fills records that are too short with nulls instead of failing. */
   truncatedRows?: boolean;
 }
+/** What to read of a CSV file. */
 export interface CsvReadOptions extends CsvOptions {
   /** Columns to read, as positions in the schema. */
   projection?: readonly number[];
   batchSize?: number;
 }
+/** How to find the columns of a CSV file. */
 export interface CsvInferOptions extends CsvOptions {
   /** Size of the pieces the input is looked at in, which can matter for the result as in DataFusion: 8192 for files, 4096 when decompressed. */
   chunkSize?: number;
@@ -471,7 +473,9 @@ export async function inferCsvSchema(chunks: Chunks, options: CsvInferOptions = 
   return { schema: new Schema(fields), rows: maxRows - left };
 }
 
+/** Which values get quotes: only those that need them, all, all but numbers, or none. */
 export type CsvQuoteStyle = 'Necessary' | 'Always' | 'NonNumeric' | 'Never';
+/** How a CSV file is written. */
 export interface CsvWriteOptions {
   hasHeader?: boolean;
   delimiter?: string;
@@ -491,6 +495,7 @@ export interface CsvWriteOptions {
   nullValue?: string | null;
 }
 
+/** Turns batches into the text of a CSV file. */
 export class CsvWriter {
   private readonly schema: Schema;
   private readonly format: FormatOptions;

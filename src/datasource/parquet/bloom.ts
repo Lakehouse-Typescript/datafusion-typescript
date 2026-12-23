@@ -84,6 +84,7 @@ export function hash64(b: Uint8Array): bigint { xxh64(b, 0, b.length); return Bi
 const SALT = new Int32Array([0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]);
 const MIN = 32, MAX = 128 << 20;
 
+/** A split block Bloom filter: tells that a value is surely not in a column chunk, or that it may be. */
 export class BloomFilter {
   /** Blocks of 8 words. */
   private words: Int32Array;

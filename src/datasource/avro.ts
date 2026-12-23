@@ -452,6 +452,7 @@ class SchemaParser {
   }
 }
 
+/** How the blocks of an Avro file are compressed. */
 export type AvroCodec = 'null' | 'deflate' | 'snappy' | 'zstandard' | 'bzip2' | 'xz';
 const isCodec = (s: string): s is AvroCodec => ['null', 'deflate', 'snappy', 'zstandard', 'bzip2', 'xz'].includes(s);
 
@@ -484,6 +485,7 @@ async function decompressBlock(b: Uint8Array, codec: AvroCodec): Promise<Uint8Ar
   }
 }
 
+/** What to read of an Avro file. */
 export interface AvroReadOptions {
   /** Which columns to read, by position in the file's schema. */
   readonly projection?: readonly number[] | undefined;
@@ -491,6 +493,7 @@ export interface AvroReadOptions {
   readonly batchSize?: number | undefined;
 }
 
+/** Reads an Avro object container file from pieces of its bytes. `AvroReader.open` reads the header. */
 export class AvroReader {
   readonly schema: Schema;
   readonly codec: AvroCodec;
@@ -587,9 +590,12 @@ async function varint(q: ByteQueue, eof: () => DataFusionError): Promise<number>
   return v;
 }
 
+/** The Arrow schema of an Avro file. Reads its header only. */
 export async function inferAvroSchema(chunks: Chunks): Promise<Schema> { const r = await AvroReader.open(chunks); await r.close(); return r.schema; }
+/** The rows of an Avro file in batches. */
 export async function* readAvro(chunks: Chunks, options: AvroReadOptions = {}): AsyncGenerator<RecordBatch> { yield* (await AvroReader.open(chunks)).batches(options); }
 
+/** How an Avro file is written. */
 export interface AvroWriteOptions { readonly codec?: AvroCodec; /** For deflate, zstandard and bzip2. */ readonly compressionLevel?: number }
 
 /** A growing buffer of Avro values. */

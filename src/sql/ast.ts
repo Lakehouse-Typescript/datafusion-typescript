@@ -194,6 +194,7 @@ export type MergeAction =
 export interface MergeClause { readonly when: 'MATCHED' | 'NOT MATCHED' | 'NOT MATCHED BY TARGET' | 'NOT MATCHED BY SOURCE'; readonly predicate: SqlExpr | null; readonly action: MergeAction }
 export interface FunctionParam { readonly name: Ident | null; readonly type: SqlType; readonly default: SqlExpr | null; readonly mode: string | null }
 
+/** A parsed SQL statement. */
 export type Statement =
   | { readonly k: 'query'; readonly query: Query }
   | { readonly k: 'explain'; readonly analyze: boolean; readonly verbose: boolean; readonly format: string | null; readonly options: readonly (readonly [string, string | null])[]; readonly statement: Statement }

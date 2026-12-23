@@ -14,6 +14,7 @@ import { objectId, precedence, scalarDebug, scalarText } from '../logical/expr.t
 import { arrowErr, execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
 import type { KeyRangeBitmap } from './key-range.ts';
 
+/** An expression whose columns are positions in a batch, ready to be computed. */
 export type PhysicalExpr =
   | Column | Literal | Binary | Not | Negative | IsNull | Like | SimilarPattern | InList | Case | Cast | ScalarCall | HigherOrderCall
   | Lambda | LambdaVariable | SubqueryValue | DynamicFilter | HashLookup | KeyRoute | NoOp | UnknownColumn | AsyncCall;

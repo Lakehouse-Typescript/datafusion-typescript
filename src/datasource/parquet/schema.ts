@@ -357,6 +357,7 @@ export function toParquetNode(f: Field): SchemaNode {
     case 'Union': throw nyiErr('See ARROW-8817.');
   }
 }
+/** The Parquet schema that columns of an Arrow schema are written with. */
 export function toParquetSchema(s: Schema, name = 'arrow_schema'): SchemaNode { return group(name, 'REQUIRED', s.fields.map(toParquetNode), null, null); }
 
 /** The schema to embed: run-end encoded and nested dictionary types are not read back as such, so they are written as plain. */

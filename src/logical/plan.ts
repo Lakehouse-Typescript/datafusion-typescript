@@ -14,6 +14,7 @@ import { DFSchema, type FunctionalDependency, type QualifiedField, TableRef, ref
 import { castTo, fieldOf, qualifiedFieldOf, typeOf } from './types.ts';
 
 export type JoinType = 'Inner' | 'Left' | 'Right' | 'Full' | 'LeftSemi' | 'RightSemi' | 'LeftAnti' | 'RightAnti' | 'LeftMark' | 'RightMark';
+/** What a query means, as a tree: each node has its `kind`, its `inputs()` and its `schema`, and never changes. `toString()` prints the tree. */
 export type LogicalPlan =
   | Projection | Filter | Window | Aggregate | Sort | Join | AsOfJoin | Repartition | Union | TableScan | EmptyRelation | SubqueryNode | SubqueryAlias | Limit | StatementNode
   | Values | Explain | Analyze | Distinct | DistinctOn | Dml | Ddl | CopyTo | Show | Unnest | RecursiveQuery | MaterializedCte | MaterializedCteScan;

@@ -38,6 +38,7 @@ export abstract class DataSource {
   expressions(): readonly PhysicalExpr[] { return []; }
   share(_config: Config): SourceState { return null; }
 }
+/** Reads the rows of a `DataSource`: files or batches in memory. */
 export class DataSourceExec extends ExecutionPlan {
   readonly name = 'DataSourceExec';
   readonly source: DataSource;

@@ -28,6 +28,7 @@ async function ifThere<T>(p: Promise<T>): Promise<T | null> {
 /** Files looked up at the same time. */
 const AT_ONCE = 64;
 
+/** The files on the disk of this computer. */
 export class LocalStore implements FileStore {
   async info(path: string): Promise<FileInfo | null> {
     const s = await ifThere(stat(`/${path}`));

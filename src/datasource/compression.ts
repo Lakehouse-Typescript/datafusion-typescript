@@ -7,6 +7,7 @@ import type { Chunks } from '../util/bytequeue.ts';
 import { XzEncoder, unxz } from '../util/xz.ts';
 import type { ByteSink, ByteSource } from './source.ts';
 
+/** How a whole file is compressed. */
 export type Compression = 'uncompressed' | 'gzip' | 'bzip2' | 'xz' | 'zstd';
 
 /** Parses the value of a `compression` option. */
@@ -102,6 +103,7 @@ function encoder(kind: Compression, level: number | undefined): Encoder {
   }
 }
 
+/** Compresses pieces of bytes as one file. */
 export async function* compress(chunks: Chunks, kind: Compression, level?: number): AsyncGenerator<Uint8Array> {
   const e = encoder(kind, level);
   for await (const c of chunks) for (const x of await e.write(c)) if (x.length > 0) yield x;

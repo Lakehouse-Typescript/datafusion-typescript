@@ -21,6 +21,7 @@ export type Raw = null | boolean | number | bigint | string | Uint8Array | Inter
 export type NumData = Int8Array | Int16Array | Int32Array | Uint8Array | Uint16Array | Uint32Array | Float32Array | Float64Array;
 export type BigData = BigInt64Array | BigUint64Array | bigint[];
 export type WideData = Float64Array | BigData;
+/** The memory of a vector. Its type decides which kind it is. */
 export type Data = NumData | BigData | string[] | Uint8Array[] | IntervalValue[];
 
 /**
@@ -405,6 +406,7 @@ function sameKind(d: Data, n: number): Data {
   return Array.isArray(d) ? (new Array(n) as string[]) : (new (d.constructor as new (n: number) => Float64Array)(n));
 }
 
+/** The rows of `v` at the positions `idx`. With `nullable`, a negative position gives a null. */
 export function take(v: Vector, idx: Int32Array, nullable = false): Vector {
   const n = idx.length;
   let validity: Uint8Array | null = null;

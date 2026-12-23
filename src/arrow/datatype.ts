@@ -1,7 +1,11 @@
 
+/** How exact a time, timestamp or duration is. */
 export type TimeUnit = 'Second' | 'Millisecond' | 'Microsecond' | 'Nanosecond';
+/** What an interval consists of: months, days with milliseconds, or months with days and nanoseconds. */
 export type IntervalUnit = 'YearMonth' | 'DayTime' | 'MonthDayNano';
+/** Whether every child of a union is as long as the union (`Sparse`), or an offset for each row points into them (`Dense`). */
 export type UnionMode = 'Sparse' | 'Dense';
+/** Texts that a field or schema carries along. */
 export type Metadata = Readonly<Record<string, string>>;
 
 type Simple<K extends string> = { readonly kind: K };
@@ -29,6 +33,7 @@ export type DataType =
   | { readonly kind: 'FixedSizeBinary'; readonly size: number }
   | { readonly kind: 'Time32' | 'Time64' | 'Duration'; readonly unit: TimeUnit }
   | { readonly kind: 'Interval'; readonly unit: IntervalUnit };
+/** The name of a type without its parameters, such as `Timestamp`. */
 export type TypeKind = DataType['kind'];
 
 declare const VALUE: unique symbol;
@@ -140,6 +145,7 @@ export const DataType = Object.freeze({
     ({ kind: 'RunEndEncoded', runEnds: new Field('run_ends', runEnds, false), values: new Field('values', values, true) }),
 });
 
+/** Whether two types are the same in all parameters. */
 export function typeEquals(a: DataType, b: DataType): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind) return false;
@@ -267,14 +273,23 @@ const LISTS = new Set<TypeKind>(['List', 'LargeList', 'ListView', 'LargeListView
 const TEMPORAL = new Set<TypeKind>(['Date32', 'Date64', 'Time32', 'Time64', 'Timestamp', 'Duration', 'Interval']);
 export const isSigned = (t: DataType): boolean => SIGNED.has(t.kind);
 export const isUnsigned = (t: DataType): boolean => UNSIGNED.has(t.kind);
+/** Whether a type is a signed or unsigned integer. */
 export const isInteger = (t: DataType): boolean => SIGNED.has(t.kind) || UNSIGNED.has(t.kind);
+/** Whether a type is a floating-point number. */
 export const isFloat = (t: DataType): boolean => FLOATS.has(t.kind);
+/** Whether a type is a decimal of any width. */
 export const isDecimal = (t: DataType): t is DecimalType => DECIMALS.has(t.kind);
+/** Whether a type is an integer, a floating-point number or a decimal. */
 export const isNumeric = (t: DataType): boolean => isInteger(t) || isFloat(t) || isDecimal(t);
+/** Whether a type holds text, in any layout. */
 export const isString = (t: DataType): boolean => STRINGS.has(t.kind);
+/** Whether a type holds bytes, in any layout. */
 export const isBinary = (t: DataType): boolean => BINARIES.has(t.kind);
+/** Whether a type is a list, in any layout. */
 export const isList = (t: DataType): t is ListType | FixedSizeListType => LISTS.has(t.kind);
+/** Whether a type is a date, time, timestamp, duration or interval. */
 export const isTemporal = (t: DataType): boolean => TEMPORAL.has(t.kind);
+/** Whether a type has children: lists, structs, maps and unions. */
 export const isNested = (t: DataType): boolean => isList(t) || t.kind === 'Struct' || t.kind === 'Map' || t.kind === 'Union';
 export const isNull = (t: DataType): boolean => t.kind === 'Null';
 /** The type values have once any dictionary or run-end encoding is removed. */

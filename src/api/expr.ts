@@ -121,6 +121,10 @@ const isSubquery = (v: unknown): v is Subquery => v !== null && typeof v === 'ob
  */
 // An expression whose type is not known is an Expr<any>, which fits wherever another is expected. Rows show such values as unknown.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/**
+ * An expression over the columns of a row. `T` is the JavaScript type of its value, with `null` if it can be null. Expressions
+ * never change: every method gives a new one. Columns come from the callbacks of a frame, or from `col`.
+ */
 export class Expr<out T = any> {
   declare readonly value: Typed<T>;
   /** The expression in terms of a logical plan. */
@@ -275,6 +279,10 @@ export function literalNode(v: unknown, type?: DataType): LiteralExpr {
  * it, what comes before the dot is the table: `col('orders.id')`.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/**
+ * A column by name: `col('price')`, or `col('price', 'orders')` if several tables have it. Capital letters matter. The callbacks
+ * of a frame give the same with types: `df.filter((r) => r.price.gt(5))`.
+ */
 export const col = <T = any>(name: string, table?: string): Expr<T> => new Expr<T>(new ColumnExpr(table === undefined ? null : TableRef.parse(table), name));
 /** A constant. Plain values can be used in place of expressions almost everywhere, so this is only needed to start an expression or to choose a type. */
 export function lit<const D extends DataType>(value: Literal | Date, type: D): Expr<ValueOf<D>>;

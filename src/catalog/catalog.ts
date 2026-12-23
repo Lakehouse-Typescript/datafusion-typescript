@@ -20,6 +20,7 @@ export interface CatalogProvider {
   /** Removes a schema; fails when it still has tables and `cascade` is false. */
   deregisterSchema?(name: string, cascade: boolean): SchemaProvider | undefined;
 }
+/** A schema whose tables are kept in memory. */
 export class MemorySchema implements SchemaProvider {
   private readonly tables = new Map<string, TableProvider>();
   tableNames(): readonly string[] { return [...this.tables.keys()]; }
@@ -30,6 +31,7 @@ export class MemorySchema implements SchemaProvider {
   }
   deregister(name: string): TableProvider | undefined { const t = this.tables.get(name); this.tables.delete(name); return t; }
 }
+/** A catalog whose schemas are kept in memory. */
 export class MemoryCatalog implements CatalogProvider {
   private readonly schemas = new Map<string, SchemaProvider>();
   schemaNames(): readonly string[] { return [...this.schemas.keys()]; }

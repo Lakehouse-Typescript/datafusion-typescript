@@ -6,6 +6,7 @@ import { notImpl } from '../util/errors.ts';
 import { cmpNaN } from '../util/num.ts';
 
 const HIGH = /[\ud800-\uffff]/;
+/** A comparison of two values. The result is null if one of them is. */
 export type CmpOp = '=' | '!=' | '<' | '<=' | '>' | '>=';
 
 /** Orders strings by code point (UTF-8 byte order), which differs from JavaScript's `<` only around surrogates. */
@@ -187,6 +188,7 @@ export function or(l: Datum, r: Datum, n: number): Datum {
   }
   return new Vector(D.Boolean, n, out, valid);
 }
+/** SQL's `NOT`: null stays null. */
 export function not(v: Datum): Datum {
   if (v instanceof Scalar) return Scalar.bool(v.value === null ? null : !v.value);
   const p = v.plain();
