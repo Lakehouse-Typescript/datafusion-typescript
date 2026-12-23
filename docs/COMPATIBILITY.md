@@ -32,7 +32,7 @@ What is left:
 
 | What | How | Result |
 | --- | --- | --- |
-| SQLite's own tests, which DataFusion runs as its extended suite | 129 of the 595 files, 1.2 million queries | rows of all queries the same |
+| SQLite's own tests, which DataFusion runs as its extended suite | 189 of the 595 files, 1.8 million queries | rows of all queries the same |
 | TPC-DS, 103 statements | random data, four sets, 1 to 4 partitions; rows and plans | rows of all the same, the text of all plans the same |
 | Join Order Benchmark, 113 queries with up to 17 tables | random data, 1 and 4 partitions; rows and plans | rows of all the same; plans the same but for the order of cast columns under a join, which is random in DataFusion |
 | Random queries, expressions, files and changes to tables | `test/fuzz`, against the Python package | what differed is fixed or listed below |
