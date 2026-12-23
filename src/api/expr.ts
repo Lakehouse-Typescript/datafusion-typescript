@@ -121,7 +121,12 @@ type MemberName<T> = unknown extends T ? string | number : NonNullable<T> extend
 type MemberValue<T, K> = unknown extends T ? T : NonNullable<T> extends ReadonlyMap<unknown, infer V> ? V | null : NullOf<T> | (K extends keyof NonNullable<T> ? NonNullable<T>[K] : never);
 /** A query as far as expressions need it. */
 export interface Subquery { readonly plan: LogicalPlan }
-const isSubquery = (v: unknown): v is Subquery => v !== null && typeof v === 'object' && 'plan' in v && 'schema' in v;
+/** The plan of a frame that something was given. */
+export function planOf(x: Subquery): LogicalPlan {
+  if (x instanceof Object && 'then' in x) throw planErr('A DataFrame is needed here, not a query that is one later. Await it first, as in `orders.join(await ctx.table(\'cities\'), …)`');
+  if (!(x instanceof Object && 'plan' in x)) throw planErr(`A DataFrame is needed here, not ${x === null ? 'null' : typeof x}`);
+  return x.plan;
+}
 
 // An expression whose type is not known is an Expr<any>, which fits wherever another is expected. Rows show such values as unknown.
 /**
@@ -168,7 +173,7 @@ export class Expr<out T = any> {
   /** Whether the value is not in a list. As in SQL, a null in the list makes the answer null rather than true. */
   notIn<V>(this: Expr<V>, values: readonly (Operand<V> | null)[] | Subquery): Expr<boolean | null> { return this.member(values, true); }
   private member(v: readonly unknown[] | Subquery, negated: boolean): Expr<boolean | null> {
-    return new Expr(isSubquery(v) ? new InSubqueryExpr(this.node, new SubqueryPlan(v.plan), negated) : new InListExpr(this.node, (v as readonly unknown[]).map(toNode), negated));
+    return new Expr(Array.isArray(v) ? new InListExpr(this.node, v.map(toNode), negated) : new InSubqueryExpr(this.node, new SubqueryPlan(planOf(v as Subquery)), negated));
   }
   isNull(): Expr<boolean> { return this.is('isNull'); }
   isNotNull(): Expr<boolean> { return this.is('isNotNull'); }
@@ -325,9 +330,9 @@ export class CaseBuilder<out T> {
 /** `when(o.age.lt(18), 'child').otherwise('adult')` */
 export const when = <const V extends Literal | Expr>(condition: Expr<boolean | null>, value: V): CaseBuilder<ValueIn<V>> => new CaseBuilder([[condition.node, toNode(value)]]);
 /** Whether a query has any rows. */
-export const exists = (query: Subquery): Expr<boolean> => new Expr(new ExistsExpr(new SubqueryPlan(query.plan), false));
+export const exists = (query: Subquery): Expr<boolean> => new Expr(new ExistsExpr(new SubqueryPlan(planOf(query)), false));
 /** The only value of a query that gives one row with one column. Null if it gives no row. */
-export const scalarSubquery = <T = unknown>(query: Subquery): Expr<T | null> => new Expr(new ScalarSubqueryExpr(new SubqueryPlan(query.plan)));
+export const scalarSubquery = <T = unknown>(query: Subquery): Expr<T | null> => new Expr(new ScalarSubqueryExpr(new SubqueryPlan(planOf(query))));
 /** Whether an expression contains an aggregate that is not part of a window. */
 export function hasAggregate(e: Node): boolean { let found = false; walk(e, (x) => { if (x.kind === 'aggregate') found = true; return !found; }); return found; }
 export { exprKey };

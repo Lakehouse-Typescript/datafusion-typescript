@@ -22,7 +22,7 @@ import { SessionState } from '../session/state.ts';
 import type { Statement } from '../sql/ast.ts';
 import { DataFusionError, execErr, planErr } from '../util/errors.ts';
 import { DataFrame, type FrameHost } from './dataframe.ts';
-import { type Literal, literalNode } from './expr.ts';
+import { type Literal, literalNode, planOf } from './expr.ts';
 import { type CsvReadOptions, type JsonReadOptions, type ReadOptions, externalTable } from './files.ts';
 import { type ColumnValues, columnsToBatches, rowsToBatches } from './rows.ts';
 import { Query } from './query.ts';
@@ -157,7 +157,7 @@ export class SessionContext implements AsyncDisposable {
     }
     const [name, what] = args, ref = TableRef.parse(name), schema = this.state.schema(ref);
     if (schema.register === undefined) throw execErr(`The schema of ${ref} takes no tables`);
-    const table = what instanceof DataFrame ? tableOf(what.plan) : what;
+    const table = 'scan' in what ? what : tableOf(planOf(what));
     schema.deregister?.(ref.table);
     schema.register(ref.table, table);
     return this;

@@ -19,10 +19,9 @@ import { formatTable } from '../session/format.ts';
 import { aggregatesIn, projectUnnest, windowsIn } from '../sql/planner-query.ts';
 import { planErr, schemaErr } from '../util/errors.ts';
 import { avg, count, max, median, min, stddev } from './functions.ts';
-import { type Computed, Expr, SortExpr, type ValueIn, hasAggregate, literalNode, sortKeyOf, toNode } from './expr.ts';
+import { type Computed, Expr, SortExpr, type ValueIn, hasAggregate, literalNode, planOf, sortKeyOf, toNode } from './expr.ts';
 import { type ArrowWriteOptions, type CsvWriteOptions, type JsonWriteOptions, type ParquetWriteOptions, type WriteOptions, formatSettings } from './files.ts';
 import { Resolver } from './resolve.ts';
-import { Query } from './query.ts';
 import { batchRows, checkRowNames, vectorValues } from './rows.ts';
 import type { Flat, Input, Only, Row, RowOptions, RowsAs } from './types.ts';
 
@@ -62,11 +61,6 @@ export type JoinedOn<T, U, K, How extends JoinKind, S extends string = ''> =
   : Flat<{ [C in keyof T]: C extends K & keyof U ? (How extends 'right' ? U[C] : How extends 'full' ? T[C] | U[C] : T[C]) : How extends 'right' | 'full' ? T[C] | null : T[C] } & Suffixed<T, How extends 'left' | 'full' ? OrNull<Omit<U, K & keyof U>> : Omit<U, K & keyof U>, S>>;
 /** Rows of either of two queries whose columns are matched by position. */
 export type Either<T, U> = { [K in keyof T]: T[K] | (K extends keyof U ? U[K] : U[keyof U]) };
-/** The plan of a frame that a method was given. */
-function planOf(x: DataFrame<any>): LogicalPlan {
-  if ((x as unknown) instanceof Query) throw planErr('A DataFrame can only be combined with another DataFrame. Await the query first, as in `orders.join(await ctx.table(\'cities\'), …)`');
-  return x.plan;
-}
 const JOINS: Record<JoinKind, JoinType> = { inner: 'Inner', left: 'Left', right: 'Right', full: 'Full', semi: 'LeftSemi', anti: 'LeftAnti', leftSemi: 'LeftSemi', rightSemi: 'RightSemi', leftAnti: 'LeftAnti', rightAnti: 'RightAnti' };
 
 /** Rows of either of two queries whose columns are matched by name. */
@@ -152,6 +146,7 @@ export class DataFrame<T extends object = Row> {
   /** Exact column names, as plan nodes. */
   private named(names: readonly string[]): ColumnExpr[] {
     const s = this.plan.schema;
+    for (const n of names) if (typeof n !== 'string') throw planErr(`A name of a column is needed here, not ${n === null ? 'null' : typeof n}`);
     return names.map((n) => { const c = this.resolve(new ColumnExpr(null, n)) as ColumnExpr; if (s.length === 0) throw missing(s, n); return plans.columnAt(s, s.indexOf(c.relation, c.name)); });
   }
   /** A projection, with nodes below it for the window functions and `unnest` in it. */

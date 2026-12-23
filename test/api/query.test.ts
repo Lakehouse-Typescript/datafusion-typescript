@@ -23,7 +23,7 @@ test('steps can follow a query at once', async () => {
   assert.deepEqual(await ctx.sql('SELECT 1 AS a, 2 AS b').withColumns(() => ({ c: f.abs(-3) })).drop('b').rename({ a: 'x' }).toRows(), [{ x: 1, c: 3 }]);
   assert.deepEqual(await ctx.fromRows(orders).join(await ctx.sql<{ id: number }>('SELECT 2 AS id'), { on: 'id' }).select('city').toRows(), [{ city: 'Paris' }]);
   // @ts-expect-error a query is no frame yet
-  assert.throws(() => ctx.fromRows(orders).join(ctx.table('cities'), { on: 'city' }), code('PLAN', /Await the query first/));
+  assert.throws(() => ctx.fromRows(orders).join(ctx.table('cities'), { on: 'city' }), code('PLAN', /Await it first/));
   const seen: unknown[] = [];
   for await (const r of ctx.sql('SELECT * FROM generate_series(1, 3) t(x)').filter((t) => t['x']!.gt(1))) seen.push(r['x']);
   assert.deepEqual(seen, [2, 3]);
