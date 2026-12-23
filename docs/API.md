@@ -506,12 +506,13 @@ Spark to SQL.
 
 **AsyncUdfOptions**: Defines a function that is awaited, for `asyncUdf`.
 
+- **`volatility`** `volatile` is the default here: every call counts. With `stable`, equal calls within a query can be made once, and conditions that need no call run first. `immutable` is for results that never change.
 - **`run`** Computes the result of one row. After the arguments comes a signal that is aborted when the result is not needed any more: pass it on, as in `run: (id, { signal }) => fetch(url(id), { signal })`.
 - **`concurrency`** Most calls at a time. The default is 16.
 
 **ColumnUdfOptions**: Defines a function of whole columns, for `columnUdf`.
 
-- **`run`** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values.
+- **`run`** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. `column.data` has the values as they are stored: 250 for the decimal 2.50, days since 1970 for a date. `column.isNull(i)` tells which are null.
 
 **UdafOptions**: Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group.
 

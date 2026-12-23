@@ -111,7 +111,12 @@ export function udf<const A extends Types, const R extends DataType, const N ext
 /** What a function that is awaited gets after its arguments. */
 export interface AsyncCallInfo { readonly signal: AbortSignal }
 /** Defines a function that is awaited, for `asyncUdf`. */
-export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends Omit<UdfOptions<A, R, N, O>, 'run'> {
+export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends Omit<UdfOptions<A, R, N, O>, 'run' | 'volatility'> {
+  /**
+   * `volatile` is the default here: every call counts. With `stable`, equal calls within a query can be made once, and conditions
+   * that need no call run first. `immutable` is for results that never change.
+   */
+  readonly volatility?: Volatility | undefined;
   /** Computes the result of one row. After the arguments comes a signal that is aborted when the result is not needed any more: pass it on, as in `run: (id, { signal }) => fetch(url(id), { signal })`. */
   readonly run: (...args: [...Values<A, O, N extends true ? null : never>, call: AsyncCallInfo]) => PromiseLike<Result<R>>;
   /** Most calls at a time. The default is 16. */
@@ -142,7 +147,10 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
 /** Defines a function of whole columns, for `columnUdf`. */
 export interface ColumnUdfOptions<A extends Types, R extends DataType> extends FunctionInfo<A, R> {
   readonly volatility?: Volatility | undefined;
-  /** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. */
+  /**
+   * Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. `column.data` has the values
+   * as they are stored: 250 for the decimal 2.50, days since 1970 for a date. `column.isNull(i)` tells which are null.
+   */
   readonly run: (columns: { readonly [I in keyof A]: Vector }, rows: number) => Vector | ArrayLike<Result<R>>;
 }
 /** A function that gets whole columns. This is the fastest kind, and has to take care of nulls itself. */
