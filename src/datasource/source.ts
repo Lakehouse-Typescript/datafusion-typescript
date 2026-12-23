@@ -1,0 +1,122 @@
+/* Where file formats read bytes from and write them to. */
+import { open, type FileHandle } from 'node:fs/promises';
+import { DataFusionError } from '../util/errors.ts';
+
+/** Random access to a file's bytes. */
+export interface ByteSource {
+  readonly size: number;
+  /** Reads `length` bytes from `offset`. Fails when the range is not inside the source. The bytes must not be modified. */
+  read(offset: number, length: number): Promise<Uint8Array>;
+  close?(): Promise<void>;
+}
+/** Takes a file's bytes in order. A chunk belongs to the sink once written. */
+export interface ByteSink {
+  write(chunk: Uint8Array): Promise<void> | void;
+  close?(): Promise<void>;
+}
+
+const outside = (offset: number, length: number, size: number): DataFusionError =>
+  new DataFusionError('IO', `cannot read ${length} bytes at offset ${offset} of a source of ${size} bytes`);
+const io = (e: unknown): DataFusionError => new DataFusionError('IO', (e as Error).message, { cause: e });
+
+export class MemorySource implements ByteSource {
+  readonly bytes: Uint8Array;
+  constructor(bytes: Uint8Array | ArrayBuffer) { this.bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); }
+  get size(): number { return this.bytes.length; }
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    if (!(offset >= 0 && length >= 0 && offset + length <= this.size)) throw outside(offset, length, this.size);
+    return this.bytes.subarray(offset, offset + length);
+  }
+}
+
+/** A file on disk. Close it when done. */
+export class FileSource implements ByteSource {
+  readonly path: string;
+  readonly size: number;
+  /** Last change, in milliseconds since the epoch. */
+  readonly mtimeMs: number;
+  private readonly handle: FileHandle;
+  private constructor(path: string, handle: FileHandle, size: number, mtimeMs: number) {
+    this.path = path;
+    this.handle = handle;
+    this.size = size;
+    this.mtimeMs = mtimeMs;
+  }
+  static async open(path: string): Promise<FileSource> {
+    let handle: FileHandle | undefined;
+    try {
+      handle = await open(path, 'r');
+      const s = await handle.stat();
+      if (s.isDirectory()) throw new Error(`${path} is a directory`);
+      return new FileSource(path, handle, s.size, s.mtimeMs);
+    } catch (e) { await handle?.close(); throw io(e); }
+  }
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    if (!(offset >= 0 && length >= 0 && offset + length <= this.size)) throw outside(offset, length, this.size);
+    // Not zeroed: every byte is filled below or the read fails.
+    const buf = Buffer.allocUnsafeSlow(length);
+    let at = 0;
+    try {
+      while (at < length) {
+        const { bytesRead } = await this.handle.read(buf, at, Math.min(length - at, 1 << 30), offset + at);
+        if (bytesRead === 0) throw new Error(`${this.path} is shorter than expected`);
+        at += bytesRead;
+      }
+    } catch (e) { throw io(e); }
+    return buf;
+  }
+  async close(): Promise<void> { await this.handle.close(); }
+}
+
+/** Collects everything in memory. */
+export class MemorySink implements ByteSink {
+  private readonly chunks: Uint8Array[] = [];
+  private n = 0;
+  get size(): number { return this.n; }
+  write(chunk: Uint8Array): void { this.chunks.push(chunk); this.n += chunk.length; }
+  bytes(): Uint8Array {
+    if (this.chunks.length === 1) return this.chunks[0]!;
+    const out = new Uint8Array(this.n);
+    let at = 0;
+    for (const c of this.chunks) { out.set(c, at); at += c.length; }
+    this.chunks.splice(0, this.chunks.length, out);
+    return out;
+  }
+}
+
+/** Writes a file on disk, gathering small chunks. */
+export class FileSink implements ByteSink {
+  private readonly handle: FileHandle;
+  private pending: Uint8Array[] = [];
+  private size = 0;
+  private constructor(handle: FileHandle) { this.handle = handle; }
+  /** Creates the file, or empties it if it exists. With `flags` 'a' appends to it, with 'wx' fails if it exists. */
+  static async create(path: string, flags: 'w' | 'wx' | 'a' = 'w'): Promise<FileSink> {
+    try { return new FileSink(await open(path, flags)); } catch (e) { throw io(e); }
+  }
+  async write(chunk: Uint8Array): Promise<void> {
+    if (chunk.length === 0) return;
+    this.pending.push(chunk);
+    this.size += chunk.length;
+    if (this.size >= 1 << 20) await this.flush();
+  }
+  private async flush(): Promise<void> {
+    let chunks = this.pending;
+    this.pending = [];
+    this.size = 0;
+    try {
+      while (chunks.length > 0) {
+        // The system takes at most 1024 pieces per call and may write fewer bytes than asked.
+        const part = chunks.slice(0, 1024);
+        let { bytesWritten: left } = await this.handle.writev(part);
+        let k = 0;
+        while (k < part.length && left >= part[k]!.length) left -= part[k++]!.length;
+        chunks = chunks.slice(k);
+        if (left > 0) chunks[0] = chunks[0]!.subarray(left);
+      }
+    } catch (e) { throw io(e); }
+  }
+  async close(): Promise<void> {
+    try { await this.flush(); } finally { await this.handle.close(); }
+  }
+}

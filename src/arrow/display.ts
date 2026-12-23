@@ -44,7 +44,9 @@ export function formatTimestamp(v: number | bigint, unit: TimeUnit, tz: string |
     const days = Math.floor(sec / 86400);
     return strftime(fmt, { days, secOfDay: sec - days * 86400, nanos, offset: null, zoneName: null, epochSec: sec });
   }
-  const off = getZone(tz).offsetAtUtc(sec), local = sec + off;
+  const zoned = getZone(tz).offsetAtUtc(sec);
+  // Old local mean times have offsets with seconds, which the text form has no room for: those print in UTC.
+  const off = fmt === null && zoned % 60 !== 0 ? 0 : zoned, local = sec + off;
   if (fmt === null) return dateTimeText(local, nanos) + (off === 0 ? 'Z' : formatOffset(off, true));
   const days = Math.floor(local / 86400);
   return strftime(fmt, { days, secOfDay: local - days * 86400, nanos, offset: off, zoneName: tz, epochSec: sec });

@@ -16,6 +16,8 @@ const pow10Num: number[] = [];
 for (let i = 0; i <= 22; i++) pow10Num.push(Number('1e' + i));
 export const pow10n = (n: number): number => (n <= 22 ? pow10Num[n]! : Number('1e' + n));
 
+/** Whether the digits `d` are all of `v`, not just the start of it. */
+function isTie(v: number, d: string): boolean { const all = v.toExponential(60); return all.startsWith(d) && /^0*e/.test(all.slice(d.length)); }
 /** Splits a finite float into shortest decimal digits and exponent: value = 0.d1d2d3... * 10^k. */
 function digits(v: number, f32: boolean): { d: string; k: number } {
   let s: string;
@@ -26,7 +28,7 @@ function digits(v: number, f32: boolean): { d: string; k: number } {
       if (Math.fround(Number(s)) !== v) continue;
       // Halfway between two candidates: take the even digit, as ryu does.
       const more = v.toExponential(p), at = s.indexOf('e') - 1;
-      if (more[more.indexOf('e') - 1] === '5' && Number(s[at]) % 2 === 1 && /^[\d.]*?50*e/.test(v.toExponential(60)) && v.toExponential(60).startsWith(more.slice(0, more.indexOf('e')))) {
+      if (more[more.indexOf('e') - 1] === '5' && Number(s[at]) % 2 === 1 && isTie(v, more.slice(0, more.indexOf('e')))) {
         const even = s.slice(0, at) + String(Number(s[at]) - 1) + s.slice(at + 1);
         if (Math.fround(Number(even)) === v) s = even;
       }
