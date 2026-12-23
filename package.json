@@ -48,7 +48,8 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "docs"
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -326,7 +326,7 @@ export class DataFrame<T extends object = Row> {
   }
   /** Runs the query and gives the first row, or undefined if there is none. */
   async first<const O extends RowOptions & RunOptions = RowOptions>(options?: O): Promise<RowsAs<T, O> | undefined> {
-    const [row] = await this.limit(1).toRows(options);
+    const [row] = await this.head(1).toRows(options);
     return row as RowsAs<T, O> | undefined;
   }
   /** Runs the query and gives the values of every column. */
@@ -349,8 +349,10 @@ export class DataFrame<T extends object = Row> {
     const [b] = await this.next(plans.aggregate(this.plan, [], [count().node])).collect(options);
     return Number(b!.columns[0]!.get(0));
   }
+  /** The first rows. EXPLAIN gives few and has to come last. */
+  private head(limit: number): DataFrame<T> { return this.plan.kind === 'explain' || this.plan.kind === 'analyze' ? this : this.limit(limit); }
   /** Runs the query and gives the first rows as a table of text. */
-  async toText(limit = 20, options: RunOptions = {}): Promise<string> { const some = this.limit(limit); return formatTable(await some.collect(options), some.schema, this.host.engine.state.config); }
+  async toText(limit = 20, options: RunOptions = {}): Promise<string> { const some = this.head(limit); return formatTable(await some.collect(options), some.schema, this.host.engine.state.config); }
   /** Runs the query and prints the first rows. */
   async show(limit = 20, options: RunOptions = {}): Promise<void> { console.log(await this.toText(limit, options)); }
   /** Runs the query and keeps the rows in memory for queries that build on the result. */

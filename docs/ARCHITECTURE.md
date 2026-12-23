@@ -6,15 +6,31 @@ suite decide.
 
 | Directory | What is in it |
 | --- | --- |
-| `src/util` | Errors, number/decimal formatting, dates and time zones, loop specialisation |
-| `src/arrow` | Arrow types, `Vector`/`Scalar`/`RecordBatch`, and the kernels: cast, arithmetic, compare, sort, interning, display |
+| `src/util` | Errors, number and decimal formatting, dates and time zones, compression, loop specialisation, WebAssembly loops |
+| `src/arrow` | Arrow types, `Vector`/`Scalar`/`RecordBatch`, and what works on them: cast, arithmetic, compare, sort, hash tables for keys, display |
 | `src/functions` | Scalar, higher-order, aggregate, window and table functions, plus signatures and argument coercion |
-| `src/sql` | Lexer, parser (AST) and the SQL-to-logical planner |
+| `src/sql` | Lexer, parser (AST) and the planner from SQL to logical plans |
 | `src/logical` | Expressions, schemas with table qualifiers, logical plans, type inference |
-| `src/optimizer` | Logical optimizer rules |
-| `src/physical` | Physical planner, expression evaluation and operators (async generators of batches) |
-| `src/datasource` | CSV, JSON, Parquet, Arrow IPC and Avro readers and writers, listing and memory tables |
-| `src/catalog`, `src/session` | Catalogs, `information_schema`, settings, `SessionContext`, `DataFrame` |
+| `src/optimizer` | Rules on logical plans |
+| `src/physical` | From logical to physical plans, physical expressions, orderings and partitionings, rules on physical plans, plan text |
+| `src/exec` | The operators: scans, joins, aggregates, sorts, windows, spilling, writing files. `src/exec/parallel` runs them in worker threads |
+| `src/datasource` | Readers and writers for CSV, JSON, Parquet, Arrow and Avro, and stores |
+| `src/catalog`, `src/session` | Catalogs, listing and memory tables, `information_schema`, settings, the engine that takes a statement to its result |
+| `src/api` | What users see: `SessionContext`, `DataFrame`, typed expressions, conversion of rows, functions and tables in TypeScript |
+| `src/cli` | The command line |
+
+The package has four entries: `src/index.ts` (the API), `src/arrow/index.ts`, `src/files.ts` and `src/engine.ts`.
+
+## From a query to rows
+
+1. `src/sql/parser.ts` makes an AST, `src/sql/planner-*.ts` turns it into a logical plan with checked types. Frames of the API build
+   the same logical plans.
+2. The rules in `src/optimizer` rewrite the logical plan.
+3. `src/physical/planner.ts` chooses operators, and the rules in `src/physical/rules` add exchanges and sorts where an operator
+   needs them, push limits and filters into scans, and so on. The order of the rules is DataFusion's, which is why the plans are, too.
+4. `plan.execute(partition, ctx)` gives an async generator of `RecordBatch`es. Plans never change: what an operator learns while
+   it runs is in the `TaskContext`, and `ctx.shared(plan, make, key)` holds what its partitions share. Whoever stops reading
+   ends the generators, and with them files, memory and temporary folders.
 
 ## Conventions
 
@@ -69,3 +85,18 @@ Arrow's layout (`src/arrow/size.ts`), so that a limit has the same effect as in 
   memory to read all of them at once.
 - Files are Arrow streams in one folder per query, which is deleted when the query ends, fails or is abandoned.
 - `state.pool` can be set to a pool that several sessions share.
+
+## Speed
+
+- Operators work on batches of 8192 rows. Loops over typed arrays that see many array types are specialised with `perKey` or
+  `compile` (`src/util/specialize.ts`), with a slower way for programs that forbid generated code.
+- Dictionaries are kept as long as possible. Numbers and texts of Parquet files stay `codes` + `dict`; filters, casts, hash tables
+  and joins then work once per dictionary entry and look up the rest. `src/datasource/parquet/pool.ts` gives columns of
+  plain texts a dictionary while they are read. Such a dictionary gets longer from batch to batch: all its versions have the
+  same `series`, which is what to compare (`seriesOf`), not the vector.
+- `KeyTable` (`src/arrow/intern.ts`) numbers distinct keys, `JoinTable` (`src/exec/join-table.ts`) finds the rows of a key. Both use
+  open addressing in typed arrays, with everything that a look-up needs in one place of 16 bytes.
+- A few loops over bytes are WebAssembly: Snappy, bit-packed runs, 64-bit integers, and the table of the text pool. Their source is
+  `wasm/kernels.ts` (AssemblyScript); `npm run wasm` compiles it into `src/util/wasm-code.ts`, and a test checks that the two
+  belong together. Without WebAssembly the same loops run in JavaScript. All kernels of `src/util/kernels.ts` share one memory:
+  nothing may be awaited between writing to it and reading the result.

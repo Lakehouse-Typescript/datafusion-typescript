@@ -42,3 +42,7 @@ export const configErr = (m: string): DataFusionError => new DataFusionError('CO
 export const internalErr = (m: string): DataFusionError => new DataFusionError('INTERNAL',
   `${m}.\nThis issue was likely caused by a bug in datafusion-typescript's code. Please help us to resolve this by filing a bug report in our issue tracker.`);
 export const sqlErr = (m: string): DataFusionError => new DataFusionError('SQL_PARSE', `ParserError("${m}")`);
+/** Turns the error for a full call stack into one of the engine. */
+export function tooDeep(e: unknown): unknown {
+  return e instanceof RangeError && e.message.startsWith('Maximum call stack') ? new DataFusionError('RESOURCES', 'The query has too many steps on top of each other. Run a part of it first and go on with the result', { cause: e }) : e;
+}

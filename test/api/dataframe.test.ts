@@ -242,3 +242,12 @@ test('writeTable appends or replaces', async () => {
   await assert.rejects(ctx.fromRows([{ p: 3 }]).writeTable('target'), /has 1 columns, but the table target has 2/);
   await assert.rejects(ctx.fromRows([{ p: 3 }]).writeTable('nope'), /table 'datafusion.public.nope' not found/);
 });
+test('many steps on top of each other', async () => {
+  const chain = (n: number): DataFrame<{ a: number }> => { let d = ctx.fromRows([{ a: 1 }]); for (let i = 0; i < n; i++) d = d.filter((r) => r.a.gt(-i)); return d; };
+  assert.deepEqual(await chain(500).toRows(), [{ a: 1 }]);
+  await assert.rejects(chain(6000).toRows(), (e) => e instanceof DataFusionError && e.code === 'RESOURCES' && /too many steps/.test(e.message));
+});
+test('plans as text', async () => {
+  assert.match(await ctx.sql('EXPLAIN SELECT 1 AS a').toText(), /\| logical_plan +\| Projection: Int64\(1\) AS a/);
+  assert.equal((await ctx.sql<{ plan_type: string }>('EXPLAIN ANALYZE SELECT 1 AS a').first())?.plan_type, 'Plan with Metrics');
+});
