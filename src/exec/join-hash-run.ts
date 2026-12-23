@@ -24,6 +24,12 @@ function metricsOf(plan: HashJoinExec, partition: number, ctx: TaskContext): Met
   return m === null || byPosition === null ? null : { ...m, byPosition };
 }
 
+/** How many positions the original would have for the keys, null if it looks them up by hash. */
+function positions(key: Vector, { min, max }: KeyRange, nullsMatch: boolean, { config }: TaskContext): number | null {
+  if (!isInteger(key.type) || min.isNull || (nullsMatch && key.nullCount > 0)) return null;
+  const span = Number(max.value) - Number(min.value);
+  return span < config.num('execution.perfect_hash_join_small_build_threshold') || key.length / (span + 1) > config.num('execution.perfect_hash_join_min_key_density') ? span + 1 : null;
+}
 /** The left input in memory, or one partition of it, and which of its rows have found a match. */
 class Build {
   readonly batch: RecordBatch;
@@ -37,34 +43,30 @@ class Build {
   /** How many of them may still need the rows. */
   private users: number;
   private readonly memory: BuildMemory;
-  constructor(plan: HashJoinExec, side: BuildSide, readers: number, ctx: TaskContext, m: Metrics | null, memory: BuildMemory) {
+  private constructor(batch: RecordBatch, readers: number, memory: BuildMemory, table: JoinTable, notIn: NotIn | null, visited: Uint8Array | null, summary: KeySummary | null) {
+    this.batch = batch; this.readers = this.users = readers; this.memory = memory; this.table = table; this.notIn = notIn; this.visited = visited; this.summary = summary;
+  }
+  /** Looks at all rows, giving other work a turn in between. */
+  static async of(plan: HashJoinExec, side: BuildSide, readers: number, ctx: TaskContext, m: Metrics | null, memory: BuildMemory): Promise<Build> {
     const { nullEqualsNull, type, filter, dynamicFilter } = plan, { batch } = side, n = batch.numRows, keys = plan.on.map(([l]) => l.column(batch));
-    this.batch = batch;
-    this.readers = this.users = readers;
-    this.memory = memory;
-    const ranges = n === 0 || (dynamicFilter === null && (!memory.counts || !isInteger(keys[0]!.type))) ? [] : keys.map(keyRange);
-    const span = keys.length === 1 && ranges.length === 1 ? this.positions(keys[0]!, ranges[0]!, nullEqualsNull, ctx) : null;
+    const ranges: KeyRange[] = [];
+    if (n > 0 && (dynamicFilter !== null || (memory.counts && isInteger(keys[0]!.type)))) for (const k of keys) { ranges.push(keyRange(k)); await ctx.breathe(); }
+    const span = keys.length === 1 && ranges.length === 1 ? positions(keys[0]!, ranges[0]!, nullEqualsNull, ctx) : null;
     if (memory.counts && span !== null) memory.reservation.mustGrow((span + n) * 4);
     else if (memory.counts) memory.take(hashTableBytes(n));
     if (memory.counts) {
       memory.take(side.copied);
       memory.move(side.taken + side.copied, side.size);
     }
-    this.table = new JoinTable(keys, n, nullEqualsNull);
+    const table = await JoinTable.build(keys, n, nullEqualsNull, ctx);
     if (memory.counts) {
-      if (m !== null && span !== null) { m.byPosition.value++; m.buildMemory.value += (span + (this.table.isUnique ? 0 : n)) * 4; }
+      if (m !== null && span !== null) { m.byPosition.value++; m.buildMemory.value += (span + (table.isUnique ? 0 : n)) * 4; }
       memory.take(batchBytes(keys.filter((k) => !batch.columns.includes(k))));
       if (emitsLeftAtEnd(type)) memory.take(bitmapBytes(n));
     }
-    this.notIn = plan.nullAware ? new NotIn(plan, batch, keys, memory) : null;
-    this.visited = emitsLeftAtEnd(type) ? new Uint8Array(isExistence(type) && filter === null && !this.table.isUnique ? this.table.distinct : n) : null;
-    this.summary = dynamicFilter === null ? null : summarize(keys, n, this.table, ranges, span !== null, ctx, memory);
-  }
-  /** How many positions the original would have for the keys, null if it looks them up by hash. */
-  private positions(key: Vector, { min, max }: KeyRange, nullsMatch: boolean, { config }: TaskContext): number | null {
-    if (!isInteger(key.type) || min.isNull || (nullsMatch && key.nullCount > 0)) return null;
-    const span = Number(max.value) - Number(min.value);
-    return span < config.num('execution.perfect_hash_join_small_build_threshold') || key.length / (span + 1) > config.num('execution.perfect_hash_join_min_key_density') ? span + 1 : null;
+    const notIn = plan.nullAware ? new NotIn(plan, batch, keys, memory) : null;
+    const visited = emitsLeftAtEnd(type) ? new Uint8Array(isExistence(type) && filter === null && !table.isUnique ? table.distinct : n) : null;
+    return new Build(batch, readers, memory, table, notIn, visited, dynamicFilter === null ? null : summarize(keys, n, table, ranges, span !== null, ctx, memory));
   }
   /** To be called when a partition is done with the rows. */
   release(): void { if (--this.users === 0) this.memory.reservation.close(); }
@@ -92,7 +94,7 @@ async function build(plan: HashJoinExec, partition: number, readers: number, ctx
   const { left, on, filter, columns, mode } = plan, memory = new BuildMemory(ctx, mode === 'CollectLeft' ? 'HashJoinInput' : `HashJoinInput[${partition}]`, m?.buildMemory ?? null), ofLeft = (cs: readonly ColumnIndex[]): number[] => cs.flatMap((c) => (c.side === 'left' ? [c.index] : []));
   const side = await readBuildSide(left, partition, ctx, m, memory, [...ofLeft(columns), ...ofLeft(filter?.columns ?? []), ...on.flatMap(([l]) => columnsOf(l).map((c) => c.index))]);
   await ctx.breathe();
-  const stop = m?.buildTime.time(), b = new Build(plan, side, readers, ctx, m, memory);
+  const stop = m?.buildTime.time(), b = await Build.of(plan, side, readers, ctx, m, memory);
   stop?.();
   return b;
 }

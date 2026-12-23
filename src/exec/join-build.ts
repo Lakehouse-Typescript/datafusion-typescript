@@ -1,8 +1,8 @@
 /* Reading the input that a join keeps in memory. */
-import { RecordBatch, concatBatches } from '../arrow/batch.ts';
+import { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import { SharedBytes, batchSize, copyBytes, joinedBytes } from '../arrow/size.ts';
-import { Vector } from '../arrow/vector.ts';
+import { Vector, concat } from '../arrow/vector.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
 import type { BuildMemory } from './join-memory.ts';
 import type { JoinMetrics } from './join-utils.ts';
@@ -25,11 +25,18 @@ export class BuildRows {
   }
   /** Gives away the batches as they came. */
   drain(): readonly RecordBatch[] { const { parts } = this; this.parts = []; this.rows = 0; return parts; }
-  finish(): RecordBatch {
-    const { schema, kept, rows } = this, all = concatBatches(this.parts[0]?.schema ?? schema, this.parts);
+  /** All rows as one batch. Other work gets a turn after each column. */
+  async finish(ctx: TaskContext): Promise<RecordBatch> {
+    const { schema, kept, rows, parts } = this;
     this.parts = [];
-    if (rows === 0 || kept === null) return all;
-    return new RecordBatch(schema, schema.fields.map((f, i) => { const at = kept.indexOf(i); return at < 0 ? Vector.empty(f.type) : all.columns[at]!; }), rows);
+    if (rows === 0 || (parts.length === 1 && kept === null)) return parts[0] ?? RecordBatch.empty(schema);
+    const columns: Vector[] = [];
+    for (const [i, f] of schema.fields.entries()) {
+      const at = kept === null ? i : kept.indexOf(i);
+      columns.push(at < 0 ? Vector.empty(f.type) : concat(parts.map((p) => p.columns[at]!), f.type));
+      await ctx.breathe();
+    }
+    return new RecordBatch(schema, columns, rows);
   }
 }
 /** The rows of an input. Sizes are 0 if nobody asks for them. */
@@ -57,7 +64,7 @@ export async function readBuildSide(input: ExecutionPlan, partition: number, ctx
     if (m !== null) { m.buildBatches.value++; m.buildRows.value += b.numRows; }
     rows.add(b);
   }
-  const stop = m?.buildTime.time(), batch = rows.finish();
+  const stop = m?.buildTime.time(), batch = await rows.finish(ctx);
   stop?.();
   if (batches < 2 || !counts || whole) return { batch, taken, copied: 0, size: taken };
   const copied = parts.reduce((sum, cs) => cs.reduce((n, c) => n + copyBytes(c), sum), 0);

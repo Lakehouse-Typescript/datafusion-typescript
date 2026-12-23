@@ -56,7 +56,7 @@ test('tables and hashes for dictionaries that get longer', async () => {
   let versions = 0;
   for (const cols of [['many'], ['few', 'many'], ['nulls', 'short', 'many'], ['odd'], ['late', 'few', 'ordered', 'nulls']]) {
     const at = cols.map((c) => names.indexOf(c)), types = cols.map(() => D.Utf8), a = new KeyTable(types), b = new KeyTable(types);
-    const build = at.map((c) => concat(all.slice(0, 4).map((x) => x.columns[c]!.plain()), D.Utf8)), [ja, jb] = [new JoinTable(build, build[0]!.length, false), new JoinTable(build, build[0]!.length, false)];
+    const build = at.map((c) => concat(all.slice(0, 4).map((x) => x.columns[c]!.plain()), D.Utf8)), [ja, jb] = [JoinTable.of(build, build[0]!.length, false), JoinTable.of(build, build[0]!.length, false)];
     const dicts = new Set<unknown>(), series = new Set<unknown>();
     for (const [i, x] of all.entries()) {
       const vs = at.map((c) => x.columns[c]!), plain = vs.map((v) => v.plain()), n = x.numRows;

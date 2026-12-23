@@ -86,7 +86,7 @@ const wider = (a: KeyRange, b: KeyRange): KeyRange => {
 function merged(keys: readonly PhysicalExpr[], parts: readonly KeySummary[], ctx: TaskContext): PhysicalExpr {
   const ranges = parts[0]!.ranges.map((r, i) => parts.slice(1).reduce((a, p) => wider(a, p.ranges[i]!), r)), lists = parts.flatMap((p) => (p.list === null ? [] : [p.list])), { config } = ctx;
   if (lists.length === parts.length && lists.reduce((n, l) => n + l.length, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && parts.reduce((n, p) => n + p.listBytes, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_size')) return within(keys, ranges, inList(keys, concat(lists), ctx));
-  const tables = parts.flatMap((p) => { const { table: t, list: l } = p; return t !== null ? [t] : l !== null ? [new JoinTable(keys.length === 1 ? [l] : l.children, l.length, false)] : []; });
+  const tables = parts.flatMap((p) => { const { table: t, list: l } = p; return t !== null ? [t] : l !== null ? [JoinTable.of(keys.length === 1 ? [l] : l.children, l.length, false)] : []; });
   if (tables.length < parts.length) return within(keys, ranges, null);
   let bitmap: KeyRangeBitmap | null = null;
   if (keys.length === 1 && parts.some((p) => p.bitmap !== null || p.list !== null)) bitmap = KeyRangeBitmap.union(ranges[0]!.min, ranges[0]!.max, parts.map((p): KeyRangePart => p.bitmap ?? (p.list !== null ? { keys: p.list } : p.ranges[0]!)), ctx.analyze);

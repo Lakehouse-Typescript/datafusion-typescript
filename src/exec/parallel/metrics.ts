@@ -39,7 +39,7 @@ export function filtersOf(p: ExecutionPlan): readonly DynamicFilter[] {
   return out;
 }
 /** A filter that only shows what it does. The keys that it looks for can be many. */
-const shown = (e: PhysicalExpr): PhysicalExpr => mapUp(e, (x) => (x.kind === 'hashLookup' ? new HashLookup(x.keys, new JoinTable([], 0, false), x.bitmap) : x.kind === 'keyRoute' ? new KeyRoute(x.keys, NO_ROUTE, x.text) : x));
+const shown = (e: PhysicalExpr): PhysicalExpr => mapUp(e, (x) => (x.kind === 'hashLookup' ? new HashLookup(x.keys, JoinTable.of([], 0, false), x.bitmap) : x.kind === 'keyRoute' ? new KeyRoute(x.keys, NO_ROUTE, x.text) : x));
 export function report(origins: ReadonlyMap<ExecutionPlan, number>, filters: readonly DynamicFilter[], known: Known, ctx: TaskContext): Report {
   return { metrics: packMetrics(origins, ctx), filters: filters.flatMap((f, i) => (f.generation === 1 ? [] : [[i, pack(shown(f.current), known)] as const])) };
 }

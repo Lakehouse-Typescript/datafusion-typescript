@@ -8,6 +8,7 @@ import type { FunctionSession } from '../functions/types.ts';
 import type { Config } from '../session/config.ts';
 import type { SessionState } from '../session/state.ts';
 import { execErr, internalErr } from '../util/errors.ts';
+import { isDue, pause } from '../util/turns.ts';
 import { type EquivalenceProperties, type Ordering, type OrderingRequirements } from './equivalence.ts';
 import { type DynamicFilter, type PhysicalExpr, type PhysicalSortKey, columnsOf, mapUp, Column } from './expr.ts';
 import { type Baseline, MetricSet } from './metrics.ts';
@@ -165,10 +166,6 @@ export function transformUp(p: ExecutionPlan, f: (p: ExecutionPlan) => Execution
 export function transformDown(p: ExecutionPlan, f: (p: ExecutionPlan) => ExecutionPlan): ExecutionPlan { const n = f(p); return n.rebuild(n.children.map((c) => transformDown(c, f))); }
 export function* everyPlan(p: ExecutionPlan): Iterable<ExecutionPlan> { yield p; for (const c of p.children) yield* everyPlan(c); }
 
-const SLICE_MS = 12;
-let turn = 0;
-const pause = (): Promise<void> => new Promise((r) => { setImmediate(() => { turn = performance.now(); r(); }); });
-
 /** Gives the rows of a materialized CTE, one item per partition. */
 export type CteRows = () => Promise<readonly { replay(): AsyncIterable<RecordBatch> }[]>;
 /** What a query needs while it runs. Every run of a plan has its own, which also holds the operators' working state. */
@@ -251,7 +248,7 @@ export class TaskContext {
   breathe(): Promise<void> | undefined {
     this.signal?.throwIfAborted();
     if (this.folder.over) throw queryOver();
-    return performance.now() - turn > SLICE_MS ? pause() : undefined;
+    return isDue() ? pause() : undefined;
   }
   /** Makes time count for `to` from now on. Returns what it counted for before. */
   timeFor(to: Baseline | null): Baseline | null { return this.clock.switch(to); }
@@ -276,7 +273,7 @@ class Running implements AsyncGenerator<RecordBatch, void, undefined> {
   next(): Promise<IteratorResult<RecordBatch, void>> {
     const { signal } = this.ctx;
     if (signal?.aborted) return this.inner.return().then(() => { throw signal.reason; });
-    if (performance.now() - turn > SLICE_MS) return pause().then(() => this.step());
+    if (isDue()) return pause().then(() => this.step());
     return this.step();
   }
   private step(): Promise<IteratorResult<RecordBatch, void>> {

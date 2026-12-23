@@ -55,8 +55,8 @@ export class NotIn {
     }
     const scope = keys.slice(valueKeys);
     if (scope.length > 0) {
-      this.scope = new JoinTable(scope, batch.numRows, false);
-      if (this.nulls !== null) { const { nulls } = this; this.nullScope = new JoinTable(scope.map((k) => k.take(nulls)), nulls.length, false); }
+      this.scope = JoinTable.of(scope, batch.numRows, false);
+      if (this.nulls !== null) { const { nulls } = this; this.nullScope = JoinTable.of(scope.map((k) => k.take(nulls)), nulls.length, false); }
     }
   }
   /** Takes note of a batch of the right input. Gives the rows that are unknown, null for none, or `skip` if the batch is of no use. */

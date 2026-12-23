@@ -58,7 +58,7 @@ test('zeros of both signs are one key unless they must differ', () => {
 
 test('rows of a join by key', () => {
   for (const kinds of [...Object.keys(DRAWS).map((k) => [k]), ['few', 'negative'], ['text', 'dense']]) for (const nullsMatch of [false, true]) for (const size of [0, 1, 40, 3000]) {
-    const at = `${kinds}, ${size} rows${nullsMatch ? ', nulls match' : ''}`, build = kinds.map((k) => column(k, size)), table = new JoinTable(kinds.map((k, i) => vector(k, build[i]!, null)), size, nullsMatch);
+    const at = `${kinds}, ${size} rows${nullsMatch ? ', nulls match' : ''}`, build = kinds.map((k) => column(k, size)), table = JoinTable.of(kinds.map((k, i) => vector(k, build[i]!, null)), size, nullsMatch);
     const rows = new Map<string, number[]>(), key = (cols: readonly (readonly Raw[])[], i: number): string | null => (!nullsMatch && cols.some((c) => c[i] === null) ? null : cols.map((c) => text(c[i]!)).join('|'));
     for (let i = 0; i < size; i++) { const k = key(build, i); if (k !== null) { const l = rows.get(k); if (l === undefined) rows.set(k, [i]); else l.push(i); } }
     assert.equal(table.distinct, rows.size, at);

@@ -3,6 +3,7 @@ import { type DataType, DataType as D } from '../arrow/datatype.ts';
 import { KeyTable } from '../arrow/intern.ts';
 import { type NumData, Vector, andValidity, seriesOf, storageOf } from '../arrow/vector.ts';
 import type { KeySet } from '../physical/expr.ts';
+import type { TaskContext } from '../physical/plan.ts';
 import { cls, perKey } from '../util/specialize.ts';
 
 /** Where the search for matches of a batch goes on. `at`: position within the rows of a repeated key, -1 for its first. */
@@ -64,6 +65,91 @@ function asNumbers(v: Vector, n: number): Vector {
   return new Vector(D.Float64, n, out);
 }
 
+export interface Found {
+  readonly distinct: number;
+  readonly groupOf: Int32Array | null;
+  readonly extent: Extent | null;
+  readonly marks: Int32Array | null;
+  readonly hash: KeyTable | null;
+  readonly groups: Int32Array | null;
+  readonly start: Int32Array | null;
+  readonly rows: Int32Array | null;
+}
+/** How many rows are done in one go. */
+const STEP = 1 << 16;
+function* index(keys: readonly Vector[], n: number, nullsMatch: boolean): Generator<undefined, Found, undefined> {
+  let usable: Uint8Array | null = null;
+  if (!nullsMatch) for (const k of keys) usable = andValidity(usable, k.validBytes());
+  const whole = keys.length === 1 && (usable !== null || keys[0]!.nullCount === 0) ? asWhole(keys[0]!) : null, d = whole === null ? null : whole.data as NumData, kind = d === null ? '' : cls(d);
+  const dataOf = (at: number): NumData => d!.subarray(at, at + STEP), validOf = (at: number): Uint8Array | null => usable?.subarray(at, at + STEP) ?? null;
+  let extent: Extent | null = null, marks: Int32Array | null = null;
+  if (d !== null && n > 0) {
+    let low = Infinity, high = -Infinity;
+    for (let at = 0; at < n; at += STEP) { const e = extentOf(kind)(dataOf(at), validOf(at)); low = Math.min(low, e.low); high = Math.max(high, e.high); yield; }
+    const span = high - low + 1;
+    if (span > 0 && span <= Math.max(1 << 16, n * 8)) extent = { low, span };
+    else if (span > 0 && span <= Math.min(n * 512, 2 ** 31)) { extent = { low, span }; marks = new Int32Array(Math.ceil(span / 32) * 2); }
+  }
+  const hash = extent === null ? new KeyTable(keys.map((k) => k.type), false) : null, slots = new Int32Array(n);
+  let count = extent?.span ?? 0;
+  if (extent !== null) {
+    const { low, span } = extent;
+    if (marks !== null) {
+      for (let at = 0; at < n; at += STEP) { mark(kind)(dataOf(at), validOf(at), low, marks); yield; }
+      count = countMarks(marks);
+      yield;
+    }
+    for (let at = 0; at < n; at += STEP) {
+      const out = slots.subarray(at, at + STEP);
+      if (marks !== null) places(kind)(dataOf(at), validOf(at), low, span, marks, null, out); else offsets(kind)(dataOf(at), validOf(at), low, span, out);
+      yield;
+    }
+  } else {
+    hash!.expect(n);
+    for (let at = 0; at < n; at += STEP) {
+      const size = Math.min(STEP, n - at), ids = hash!.intern(n <= STEP ? keys : keys.map((k) => k.slice(at, size)), size);
+      if (usable !== null) for (let i = 0; i < size; i++) if (usable[at + i] === 0) ids[i] = -1;
+      slots.set(ids, at);
+      yield;
+    }
+    count = hash!.size;
+    if (count === n && usable === null) return { distinct: n, groupOf: null, extent, marks, hash, groups: null, start: null, rows: null };
+  }
+  const groups = new Int32Array(count);
+  let distinct = 0, used = 0;
+  for (let at = 0; at < n; at += STEP) {
+    for (let i = at, to = Math.min(n, at + STEP); i < to; i++) { const s = slots[i]!; if (s >= 0) { used++; if (groups[s] === 0) { distinct++; groups[s] = i + 1; } } }
+    yield;
+  }
+  if (distinct === used) {
+    if (used < n) for (let i = 0; i < n; i++) if (slots[i]! >= 0) slots[i] = i;
+    return { distinct, groupOf: used === n ? null : slots, extent, marks, hash, groups, start: null, rows: null };
+  }
+  // Number the groups in the order in which they appear, so that rows of neighbouring groups are close to each other.
+  const start = new Int32Array(distinct + 1), rows = new Int32Array(used);
+  groups.fill(0);
+  let next = 0;
+  for (let at = 0; at < n; at += STEP) {
+    for (let i = at, to = Math.min(n, at + STEP); i < to; i++) {
+      const s = slots[i]!;
+      if (s < 0) continue;
+      let g = groups[s]!;
+      if (g === 0) g = groups[s] = ++next;
+      start[g]!++;
+      slots[i] = g - 1;
+    }
+    yield;
+  }
+  for (let g = 1; g <= distinct; g++) start[g]! += start[g - 1]!;
+  // `start[g]` moves to the end of the group while its rows are filled in from the back.
+  for (let g = 0; g < distinct; g++) start[g] = start[g + 1]!;
+  for (let to = n; to > 0; to -= STEP) {
+    for (let i = to - 1, from = Math.max(0, to - STEP); i >= from; i--) { const g = slots[i]!; if (g >= 0) rows[--start[g]!] = i; }
+    yield;
+  }
+  return { distinct, groupOf: slots, extent, marks, hash, groups, start, rows };
+}
+
 /**
  * Build rows by key. Every key has a group: the row itself while no key occurs twice, and otherwise a number whose rows
  * are listed together, in their old order. Whole numbers close to each other are looked up by position, those further apart
@@ -86,68 +172,18 @@ export class JoinTable implements KeySet {
   private readonly start: Int32Array | null;
   private readonly rows: Int32Array | null;
 
-  constructor(keys: readonly Vector[], n: number, nullsMatch: boolean) {
-    let usable: Uint8Array | null = null;
-    if (!nullsMatch) for (const k of keys) usable = andValidity(usable, k.validBytes());
-    const whole = keys.length === 1 && (usable !== null || keys[0]!.nullCount === 0) ? asWhole(keys[0]!) : null;
-    let extent: Extent | null = null, marks: Int32Array | null = null;
-    if (whole !== null && n > 0) {
-      const { low, high } = extentOf(cls(whole.data))(whole.data as NumData, usable), span = high - low + 1;
-      if (span > 0 && span <= Math.max(1 << 16, n * 8)) extent = { low, span };
-      else if (span > 0 && span <= Math.min(n * 512, 2 ** 31)) { extent = { low, span }; marks = new Int32Array(Math.ceil(span / 32) * 2); }
-    }
-    this.extent = extent;
-    this.marks = marks;
-    this.hash = extent === null ? new KeyTable(keys.map((k) => k.type), false) : null;
-    let slots: Int32Array;
-    let count = extent?.span ?? 0;
-    if (marks !== null) {
-      const d = whole!.data as NumData, kind = cls(d);
-      mark(kind)(d, usable, extent!.low, marks);
-      count = countMarks(marks);
-      places(kind)(d, usable, extent!.low, extent!.span, marks, null, (slots = new Int32Array(n)));
-    } else if (extent !== null) offsets(cls(whole!.data))(whole!.data as NumData, usable, extent.low, extent.span, (slots = new Int32Array(n)));
-    else {
-      this.hash!.expect(n);
-      slots = this.hash!.intern(keys, n);
-      if (usable !== null) for (let i = 0; i < n; i++) if (usable[i] === 0) slots[i] = -1;
-    }
-    if (extent === null) count = this.hash!.size;
-    if (extent === null && count === n && usable === null) {
-      this.isUnique = true; this.distinct = n; this.groupOf = this.groups = this.start = this.rows = null;
-      return;
-    }
-    const groups = new Int32Array(count);
-    let distinct = 0, used = 0;
-    for (let i = 0; i < n; i++) { const s = slots[i]!; if (s >= 0) { used++; if (groups[s] === 0) { distinct++; groups[s] = i + 1; } } }
-    this.distinct = distinct;
-    this.isUnique = distinct === used;
-    this.groups = groups;
-    if (this.isUnique) {
-      if (used === n) this.groupOf = null;
-      else { for (let i = 0; i < n; i++) if (slots[i]! >= 0) slots[i] = i; this.groupOf = slots; }
-      this.start = this.rows = null;
-      return;
-    }
-    // Number the groups in the order in which they appear, so that rows of neighbouring groups are close to each other.
-    const start = new Int32Array(distinct + 1), rows = new Int32Array(used);
-    groups.fill(0);
-    let next = 0;
-    for (let i = 0; i < n; i++) {
-      const s = slots[i]!;
-      if (s < 0) continue;
-      let g = groups[s]!;
-      if (g === 0) g = groups[s] = ++next;
-      start[g]!++;
-      slots[i] = g - 1;
-    }
-    for (let g = 1; g <= distinct; g++) start[g]! += start[g - 1]!;
-    // `start[g]` moves to the end of the group while its rows are filled in from the back.
-    for (let g = 0; g < distinct; g++) start[g] = start[g + 1]!;
-    for (let i = n - 1; i >= 0; i--) { const g = slots[i]!; if (g >= 0) rows[--start[g]!] = i; }
-    this.groupOf = slots;
-    this.start = start;
-    this.rows = rows;
+  constructor(p: Found) {
+    this.isUnique = p.start === null; this.distinct = p.distinct; this.groupOf = p.groupOf; this.extent = p.extent; this.marks = p.marks;
+    this.hash = p.hash; this.groups = p.groups; this.start = p.start; this.rows = p.rows;
+  }
+  static of(keys: readonly Vector[], n: number, nullsMatch: boolean): JoinTable {
+    const steps = index(keys, n, nullsMatch);
+    for (;;) { const r = steps.next(); if (r.done) return new JoinTable(r.value); }
+  }
+  /** The same, giving other work a turn in between. */
+  static async build(keys: readonly Vector[], n: number, nullsMatch: boolean, ctx: TaskContext): Promise<JoinTable> {
+    const steps = index(keys, n, nullsMatch);
+    for (;;) { const r = steps.next(); if (r.done) return new JoinTable(r.value); await ctx.breathe(); }
   }
 
   /** The dictionary of the last keys, and the group of each of its entries once that pays off. */

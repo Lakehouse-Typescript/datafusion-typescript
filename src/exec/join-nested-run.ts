@@ -53,12 +53,12 @@ async function readLeft(plan: NestedLoopJoinExec, partition: number, ctx: TaskCo
       await writer!.append(b);
     }
     if (writer === null && (!atEnd || !memory.counts || (await fits(bitmapBytes(rows.rows))))) {
-      const stop = m?.buildTime.time(), batch = rows.finish();
+      const stop = m?.buildTime.time(), batch = await rows.finish(ctx);
       stop?.();
       return new Build(batch, atEnd ? new Uint8Array(batch.numRows) : null, readers, memory);
     }
     const file = await writer!.finish();
-    return file === null ? new Build(rows.finish(), atEnd ? new Uint8Array(0) : null, readers, memory) : new SpilledLeft(file, atEnd, readers, reservation, ctx);
+    return file === null ? new Build(await rows.finish(ctx), atEnd ? new Uint8Array(0) : null, readers, memory) : new SpilledLeft(file, atEnd, readers, reservation, ctx);
   } catch (e) { await (writer as SpillWriter | null)?.abort(); throw e; }
 }
 export async function* runNestedLoop(plan: NestedLoopJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
