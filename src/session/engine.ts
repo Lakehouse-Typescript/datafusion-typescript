@@ -54,11 +54,11 @@ export class Engine implements StatementHost {
   constant(e: Expr): Expr { return simplifyExpr(e, DFSchema.empty(), createContext(this.state)); }
   externalTable(op: CreateExternalTable): Promise<TableProvider> { return createExternalTable(op, this.state); }
 
-  /** Optimizes the plan of an EXPLAIN and takes notes. */
-  private explained(e: Explain): { readonly plan: Explain; readonly notes: ExplainedStages } {
+  /** Optimizes the plan of an EXPLAIN and takes notes: of every step if they are wanted, or if one fails. */
+  private explained(e: Explain, every = e.verbose && e.format === 'indent'): { readonly plan: Explain; readonly notes: ExplainedStages } {
     const stages: PlanStage[] = [{ name: 'initial_logical_plan', text: e.plan.toString() }];
     const add = (name: string, p: LogicalPlan): void => { stages.push({ name, text: p.toString() }); };
-    const wants = e.verbose && e.format === 'indent', observe = wants ? (_: unknown, rule: string, p: LogicalPlan): void => add(`logical_plan after ${rule}`, p) : undefined;
+    const observe = every ? (_: unknown, rule: string, p: LogicalPlan): void => add(`logical_plan after ${rule}`, p) : undefined;
     let plan = e.plan;
     try {
       const analyzed = analyzePlan(plan, this.state, observe && { observe });
@@ -66,6 +66,7 @@ export class Engine implements StatementHost {
       plan = optimizePlan(analyzed, this.state, { analyzed: true, ...(observe && { observe }) });
     } catch (x) {
       if (!(x instanceof DataFusionError) || x.wrapped === null) throw x;
+      if (!every) return this.explained(e, true);
       stages.push({ name: `logical_plan after ${x.wrapped.by}`, text: x.wrapped.error.message });
       return { plan: e, notes: { stages, failed: true } };
     }

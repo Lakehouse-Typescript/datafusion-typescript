@@ -254,4 +254,8 @@ test('many steps on top of each other', async () => {
 test('plans as text', async () => {
   assert.match(await ctx.sql('EXPLAIN SELECT 1 AS a').toText(), /\| logical_plan +\| Projection: Int64\(1\) AS a/);
   assert.equal((await ctx.sql<{ plan_type: string }>('EXPLAIN ANALYZE SELECT 1 AS a').first())?.plan_type, 'Plan with Metrics');
+  // Where planning fails, EXPLAIN tells how far it got.
+  const failed = await ctx.sql<{ plan_type: string; plan: string }>("EXPLAIN SELECT * FROM (VALUES (1)) t(a) WHERE a + INTERVAL '1 day' > 3").toRows();
+  assert.deepEqual(failed.map((r) => r.plan_type), ['initial_logical_plan', 'logical_plan after resolve_grouping_function', 'logical_plan after type_coercion']);
+  assert.match(failed[2]!.plan, /Cannot infer common argument type/);
 });
