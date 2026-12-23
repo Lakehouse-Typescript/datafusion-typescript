@@ -54,7 +54,16 @@ export function splitIdent(s: string): string[] {
 
 export interface QualifiedField { readonly qualifier: TableRef | null; readonly field: Field }
 /** `source` columns determine `target` columns: rows equal on the former are equal on the latter. */
-export interface FunctionalDependency { readonly source: readonly number[]; readonly target: readonly number[]; readonly nullable: boolean; /** Each source value occurs once, rather than any number of times. */ readonly single: boolean }
+export interface FunctionalDependency {
+  readonly source: readonly number[];
+  readonly target: readonly number[];
+  /** Source columns may hold nulls. */
+  readonly nullable: boolean;
+  /** Each source value occurs once, rather than any number of times. */
+  readonly single: boolean;
+  /** Nulls count as equal to each other in the source columns, so the rule also covers rows holding nulls. */
+  readonly nullsEqual?: boolean;
+}
 
 const columnText = (q: TableRef | null, n: string): string => (q === null ? quoteIdent(n) : `${q.quoted()}.${quoteIdent(n)}`);
 
