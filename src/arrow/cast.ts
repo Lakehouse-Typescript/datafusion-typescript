@@ -338,6 +338,16 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
       if (iv.nanos % 1_000_000n !== 0n) throw castErr(`Cannot cast ${x as string} to IntervalDayTime because the nanos part isn't multiple of milliseconds`);
       return new IntervalValue(0, iv.months * 30 + iv.days, iv.nanos);
     }, fail);
+    // As arrow 60.2 does: a whole number counts units, other text is read like an interval of days and less.
+    case 'Duration': { const ns = TICK_NS[t.unit]; return each(v, t, opts, (x) => {
+      const i = parseInteger(x as string);
+      if (i !== null) return fitsInt(D.Int64, i) ? norm(BigInt(i)) : undefined;
+      let iv: IntervalValue;
+      try { iv = parseInterval(x as string, t.unit); } catch (e) { if (e instanceof DataFusionError) return undefined; throw e; }
+      if (iv.months !== 0) throw arrowErr('Compute error: Cannot convert interval containing non-zero months to duration');
+      const ticks = (BigInt(iv.days) * NS_PER_DAY + iv.nanos) / ns;
+      return fitsInt(D.Int64, ticks) ? norm(ticks) : undefined;
+    }, fail); }
     case 'Binary': case 'LargeBinary': case 'BinaryView': case 'FixedSizeBinary': {
       const out = new Array<Uint8Array>(n);
       for (let i = 0; i < n; i++) { out[i] = valid !== null && valid[i] === 0 ? EMPTY_BYTES : utf8(d[i]!); if (t.kind === 'FixedSizeBinary' && (valid === null || valid[i] === 1) && out[i]!.length !== t.size) throw arrowErr(`Invalid argument error: Byte slice has incorrect length: expected ${t.size}, got ${out[i]!.length}`); }

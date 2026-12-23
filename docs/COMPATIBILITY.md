@@ -12,7 +12,7 @@ DataFusion checks its SQL with `sqllogictest` files: statements with their expec
 | Rows of queries | 12,994 of 12,998 | 2,443 of 2,443 |
 | Statements | 11,119 of 11,119 | 114 of 114 |
 | `EXPLAIN` plans | 2,232 of 2,232 | 2 of 2 |
-| Errors of queries | 889 of 900 | 82 of 82 |
+| Errors of queries | 888 of 900 | 82 of 82 |
 | Errors of statements | 716 of 717 | 74 of 74 |
 
 With everything on worker threads (`DATAFUSION_TEST_THREADS=2 npm run slt`), rows and errors are the same. 4 plans differ: tables
@@ -25,6 +25,7 @@ What is left:
 | 9 | Text with a wall-clock time that a zone skips or has twice. The suite was recorded with arrow 60.1, the released 56.0.0 is built with 60.2, which behaves differently. This engine does what the release does. |
 | 2 | `from_unixtime` of years far outside the calendar, for the same reason. |
 | 2 | `ORDER BY … LIMIT` with ties (`clickbench_extended`): other rows of the same rank. |
+| 1 | A cast of text to `Duration`, which arrow 60.1 refuses. The release allows it, and so does this engine. |
 | 3 | Error messages that print a Rust structure (`array_transform`). |
 
 ## Other checks
