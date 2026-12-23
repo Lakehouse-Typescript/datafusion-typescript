@@ -7,13 +7,13 @@ The yardstick is Apache DataFusion **56.0.0**: its own test suite, and its Pytho
 DataFusion checks its SQL with `sqllogictest` files: statements with their expected rows, plans and error messages.
 `npm run slt` runs the same files against this engine, unchanged. Results have to be the same text, plans the same plan.
 
-| Records | outside `spark/`, 301 files | `spark/`, 299 files |
+| Records | outside `spark/`, 301 files | `spark/`, 245 files |
 | --- | --- | --- |
-| Rows of queries | 12,994 of 12,998 | <!-- spark --> |
-| Statements | 11,119 of 11,119 | |
-| `EXPLAIN` plans | 2,232 of 2,232 | |
-| Errors of queries | 889 of 900 | |
-| Errors of statements | 716 of 717 | |
+| Rows of queries | 12,994 of 12,998 | 2,443 of 2,443 |
+| Statements | 11,119 of 11,119 | 114 of 114 |
+| `EXPLAIN` plans | 2,232 of 2,232 | 2 of 2 |
+| Errors of queries | 889 of 900 | 82 of 82 |
+| Errors of statements | 716 of 717 | 74 of 74 |
 
 What is left:
 
@@ -24,20 +24,48 @@ What is left:
 | 2 | `ORDER BY … LIMIT` with ties (`clickbench_extended`): other rows of the same rank. |
 | 3 | Error messages that print a Rust structure (`array_transform`). |
 
+## Other checks
+
+| What | How | Result |
+| --- | --- | --- |
+| SQLite's own tests, which DataFusion runs as its extended suite | 129 of the 595 files, 1.2 million queries | rows of all queries the same |
+| TPC-DS, 103 statements | random data, four sets, 1 to 4 partitions; rows and plans | rows of all the same, the text of all plans the same |
+| Join Order Benchmark, 113 queries with up to 17 tables | random data, 1 and 4 partitions; rows and plans | rows of all the same; plans the same but for the order of cast columns under a join, which is random in DataFusion |
+| Random queries, expressions, files and changes to tables | `test/fuzz`, against the Python package | what differed is fixed or listed below |
+
+"Rows the same" allows for another order where the query leaves it open, and compares floating point numbers to 9 digits.
+
 ## Differences you may notice
 
 **Order.** Without `ORDER BY` the order of rows is not defined in either engine. Among rows that `ORDER BY` calls equal, this
 engine keeps the order of the input; DataFusion does not promise one.
 
-**Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits. `sin`, `exp`, `ln` and the like come from JavaScript's
+**Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits on one partition; with several, the last digits depend on
+which rows meet first, in both engines. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
+negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's
 `Math` and differ from Rust's in the last digit for fewer than 1 in 500 arguments (`asin` of a `FLOAT`: 1 in 30). `var` and
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.
 
 **Files.** A folder is listed anew for every query and its files are read in the order of their paths. A `COPY` or `INSERT`
 that fails leaves no files behind. `bytes_scanned` of `EXPLAIN ANALYZE` does not count page indexes.
 
+**Text that is not UTF-8.** Parquet's `binary_as_string` reads bytes without a check in both engines. Strings in JavaScript cannot
+hold bytes that are not UTF-8: they become `\ufffd` here, so two different values can look the same.
+
+**Time zones** come from the ICU data of Node, and in DataFusion from tables in the program. They can differ where the rules changed
+lately, and for the future where changes are only predicted, as in Morocco.
+
 **`EXPLAIN ANALYZE`.** The same metrics have the same names. Times differ, of course; memory metrics are computed from the same
-rules and mostly agree, but not to the byte. The `agg_expr_*_internal_*_time` metrics are missing.
+rules and mostly agree, but not to the byte. Plans with several partitions can swap the sides of a join, as tables in memory have
+other sizes in bytes. The `agg_expr_*_internal_*_time` metrics are missing.
+
+**Files that name their compression.** `orders.csv.gz` is read and written as gzip without an option. DataFusion needs
+`OPTIONS ('format.compression' 'gzip')`, except in `SELECT … FROM 'orders.csv.gz'`.
+
+**Command line.** The exit code is 1 if a statement of a file or of standard input failed. `datafusion-cli` gives 0.
+
+**Nesting.** SQL can be nested as deeply as in DataFusion. Where that has no limit, as in a sum of thousands of numbers, a query that
+is too deep for the stack is an error with the code `RESOURCES`, while DataFusion can end the process.
 
 **Settings.** All settings exist with the same names, defaults and checks. `execution.sort_in_place_threshold_bytes` and
 settings about Tokio's threads have no effect.

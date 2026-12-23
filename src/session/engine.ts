@@ -6,6 +6,7 @@ import { mergePartitions } from '../exec/batches.ts';
 import type { PlanStage } from '../exec/explain.ts';
 import { distribute } from '../exec/parallel/distribute.ts';
 import type { Expr } from '../logical/expr.ts';
+import { type Bindings, replaceParameters } from '../logical/params.ts';
 import { type CreateExternalTable, EmptyRelation, Explain, type LogicalPlan } from '../logical/plan.ts';
 import { DFSchema } from '../logical/schema.ts';
 import { createContext } from '../optimizer/context.ts';
@@ -35,9 +36,15 @@ export class Engine implements StatementHost {
     if (p.kind === 'ddl') return (await runDdl(this, p)) ? new EmptyRelation(false) : p;
     return p.kind === 'statement' ? runStatement(this, p) ?? p : p;
   }
-  /** Plans a statement and runs `begin` for it. */
-  async sql(statement: string | Statement): Promise<LogicalPlan> {
-    try { return await this.begin(await this.state.plan(typeof statement === 'string' ? this.parseOne(statement) : statement)); } catch (e) { throw tooDeep(e); }
+  /** Plans a statement with the values for its parameters, and runs `begin` for it. */
+  async sql(statement: string | Statement, parameters: Bindings | null = null): Promise<LogicalPlan> {
+    try {
+      const p = await this.state.plan(typeof statement === 'string' ? this.parseOne(statement) : statement, parameters);
+      if (parameters === null) return await this.begin(p);
+      const q = replaceParameters(p, parameters);
+      parameters.checkUsed();
+      return await this.begin(q);
+    } catch (e) { throw tooDeep(e); }
   }
 
   optimize(p: LogicalPlan, options: { readonly keepNow?: boolean } = {}): LogicalPlan {

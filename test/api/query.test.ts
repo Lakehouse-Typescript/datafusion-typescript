@@ -148,3 +148,8 @@ test('a column without nulls must be in every file', async () => {
     assert.deepEqual(await make(optional).toRows(), [{ a: 1, z: null }]);
   }
 });
+test('a query that is nested too deeply is an error', async () => {
+  const ctx = new SessionContext();
+  await assert.rejects(ctx.sql(`SELECT ${'('.repeat(60)}1${')'.repeat(60)}`).toRows(), code('SQL_PARSE', /RecursionLimitExceeded/));
+  await assert.rejects(ctx.sql(`SELECT ${Array.from({ length: 30_000 }, () => '1').join('+')}`).toRows(), code('RESOURCES', /too many steps/));
+});

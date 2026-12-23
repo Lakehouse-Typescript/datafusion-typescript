@@ -13,7 +13,7 @@ import type { MemoryPool } from '../exec/memory.ts';
 import { MOST_THREADS, Pool } from '../exec/parallel/pool.ts';
 import { scan } from '../logical/builder.ts';
 import { LiteralExpr } from '../logical/expr.ts';
-import { Bindings, replaceParameters } from '../logical/params.ts';
+import { Bindings } from '../logical/params.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { PATHLESS, TableRef } from '../logical/schema.ts';
 import { Config, type SettingKey } from '../session/config.ts';
@@ -127,9 +127,7 @@ export class SessionContext implements AsyncDisposable {
   private async statement<T extends object>(s: Statement, parameters?: Parameters): Promise<DataFrame<T>> {
     this.open();
     const literalOf = (v: Literal): LiteralExpr => literalNode(v), given = parameters === undefined ? null : new Bindings(Array.isArray(parameters) ? (parameters as readonly Literal[]).map(literalOf) : new Map(Object.entries(parameters as Readonly<Record<string, Literal>>).map(([k, v]) => [k, literalOf(v)])), (v, t) => inZoneOf(v, t) as LiteralExpr);
-    let plan = await this.state.plan(s, given);
-    if (given !== null) { plan = replaceParameters(plan, given); given.checkUsed(); }
-    const df = this.frame<T>(await this.engine.begin(plan));
+    const df = this.frame<T>(await this.engine.sql(s, given));
     return changes(df.plan) ? df.cache() : df;
   }
 
