@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { DataFrame, DataFusionError, DataType, SessionContext, col, defineTable, f, notNull } from '../../src/index.ts';
+import { DataFrame, DataFusionError, DataType, SessionContext, asyncUdf, col, defineTable, f, notNull } from '../../src/index.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'df-ctx-'));
 after(() => { rmSync(dir, { recursive: true, force: true }); });
@@ -49,7 +49,7 @@ test('settings', async () => {
   await ctx.sql("SET datafusion.execution.batch_size = '3'");
   assert.equal(ctx.get('datafusion.execution.batch_size'), '3');
   assert.throws(() => ctx.set('execution.nope' as never, 1), /not found/);
-  assert.throws(() => new SessionContext({ settings: { 'execution.batch_size': 'x' } }), /batch_size/);
+  assert.throws(() => new SessionContext({ settings: { 'execution.batch_size': 'x' } }), (e: unknown) => e instanceof DataFusionError && e.code === 'CONFIGURATION' && /batch_size/.test(e.message));
 });
 test('DataFrames see the functions of the session', async () => {
   const ctx = new SessionContext({ settings: { 'execution.time_zone': 'America/New_York' } }), one = ctx.fromRows([{ s: '2024-07-01T00:00:00Z' }]);
@@ -73,6 +73,8 @@ test('register, deregister and names', async () => {
   ctx.register('s.x', df);
   assert.deepEqual(await ctx.tableNames('s'), ['x']);
   assert.throws(() => ctx.register('nope.x', df), /failed to resolve schema: nope/);
+  await ctx.register('q', ctx.sql('SELECT 7 AS a'));
+  assert.equal(await ctx.table('q').count(), 1);
   const joined = (await ctx.table('s.x')).join(await ctx.table('"T1"'), { on: 'a' });
   assert.deepEqual(await joined.toRows(), [{ a: 2 }, { a: 3 }]);
 });
@@ -88,7 +90,21 @@ test('files', async () => {
   assert.deepEqual((await ctx.readCsv(csv, { header: false, comment: '#', delimiter: '|', nullRegex: '^$' })).columns, ['column_1', 'column_2']);
   writeFileSync(join(dir, 'plain.csv'), 'a,b\n1,2\n');
   assert.deepEqual(await ctx.sql(`SELECT b FROM '${join(dir, 'plain.csv')}'`).toRows(), [{ b: 2 }]);
-  await rejects(ctx.readCsv(join(dir, 'none.csv')), /No files found|not found|none\.csv/, 'PLAN');
+  const none = join(dir, 'none.csv'), schema = { a: DataType.Int64, b: DataType.Int64 };
+  for (const p of [none, join(dir, 'none/'), join(dir, 'none/*.csv'), [join(dir, 'plain.csv'), none]]) for (const o of [{}, { schema }]) await rejects(ctx.readCsv(p, o).toRows(), /There is no file or folder ".*none/, 'IO');
+  await rejects(ctx.readParquet(none, { schema }).toRows(), /There is no file or folder/, 'IO');
+  await rejects(ctx.readCsv(join(dir, '*.none')), /There are no CSV files at .*\*\.none/, 'IO');
+  assert.deepEqual(await ctx.readCsv(join(dir, '*.none'), { schema }).toRows(), [], 'a pattern may match nothing');
+  await rejects(ctx.readCsv([]), /A path is needed/, 'PLAN');
+  await rejects(ctx.readParquet(csv, { schema }).toRows(), /in\.csv[^]*Invalid Parquet file/, 'PARQUET');
+  await rejects(ctx.readParquet(csv), /in\.csv[^]*Invalid Parquet file/, 'PARQUET');
+  // Files that are called like patterns.
+  writeFileSync(join(dir, 'r[1].csv'), 'a,b\n5,6\n');
+  assert.deepEqual(await ctx.readCsv(join(dir, 'r[1].csv')).toRows(), [{ a: 5, b: 6 }]);
+  // Columns of a schema go by position, which must not mix them up.
+  await rejects(ctx.readCsv(join(dir, 'plain.csv'), { schema: { b: DataType.Int64, a: DataType.Int64 } }).toRows(), /Column 1 of the file is called "a", but the schema has "b" there/, 'PLAN');
+  await rejects(ctx.readCsv(join(dir, 'plain.csv'), { schema: { b: DataType.Int64, a: DataType.Int64 } }).select('a').toRows(), /Column 2 of the file is called "b"/, 'PLAN');
+  assert.deepEqual(await ctx.readCsv(join(dir, 'plain.csv'), { schema: { x: DataType.Int64, b: DataType.Int64 } }).toRows(), [{ x: 1, b: 2 }]);
   await rejects(ctx.readCsv(csv, { options: { nope: 1 } }), /nope/, 'CONFIGURATION');
   await rejects(new SessionContext().sql(`SELECT * FROM '${csv}'`), /not found/, 'PLAN');
 });
@@ -117,8 +133,31 @@ test('queries stop when they are aborted, left early or the session closes', asy
   assert.equal(ended, true);
   setTimeout(() => void ctx.close(), 50);
   await assert.rejects(forever.toRows(), /closed|abort/i);
-  await rejects(ctx.sql('SELECT 1'), /The session is closed/, 'EXECUTION');
+  await rejects(ctx.sql('SELECT 1'), /The session is closed/, 'CANCELLED');
   await ctx[Symbol.asyncDispose]();
+});
+test('nothing comes after an abort, and sources and functions that go on are not waited for', async () => {
+  const ctx = new SessionContext(), t = ctx.fromRows(Array.from({ length: 20_000 }, (_, i) => ({ i }))), why = new Error('enough');
+  const soon = (ms: number): AbortSignal => { const c = new AbortController(); setTimeout(() => { c.abort(why); }, ms); return c.signal; }, isWhy = (e: unknown): boolean => e === why;
+  const c = new AbortController(), seen: number[] = [];
+  await assert.rejects(async () => { for await (const r of t.rows({ signal: c.signal })) { seen.push(r.i); if (r.i === 5) c.abort(why); } }, isWhy);
+  assert.deepEqual(seen, [0, 1, 2, 3, 4, 5]);
+  // A table that does not listen.
+  const deaf = defineTable({ schema: { x: DataType.Int64 }, async *scan() { yield { x: 1 }; await new Promise((r) => { setTimeout(r, 3000).unref(); }); yield { x: 2 }; } });
+  let start = performance.now();
+  await assert.rejects(ctx.fromTable(deaf).toRows({ signal: soon(30) }), isWhy);
+  assert.ok(performance.now() - start < 1500);
+  // A function that is awaited starts no more calls and hears of it.
+  let calls = 0, told = 0;
+  const slow = asyncUdf({ name: 'slow', args: [DataType.Int64], returns: DataType.Int64, concurrency: 4, run: async (x, { signal }) => { calls++; signal.addEventListener('abort', () => { told++; }); await new Promise((r) => { setTimeout(r, 400).unref(); }); return x; } });
+  start = performance.now();
+  await assert.rejects(t.select((r) => ({ y: slow(r.i) })).toRows({ signal: soon(30) }), isWhy);
+  assert.ok(performance.now() - start < 350);
+  await new Promise((r) => { setTimeout(r, 450); });
+  assert.deepEqual([calls, told], [4, 4]);
+  const failing = asyncUdf({ name: 'failing', args: [DataType.Int64], returns: DataType.Int64, run: async (x, { signal }) => { if (x === 0) throw new Error('no answer'); await new Promise((_, reject) => { signal.addEventListener('abort', () => { told++; reject(signal.reason as Error); }); }); return x; } });
+  await rejects(t.select((r) => ({ y: failing(r.i) })).toRows(), /The function failing failed: no answer/, 'EXTERNAL');
+  assert.equal(told, 19, 'the other 15 calls are told');
 });
 test('long queries leave time for other work', async () => {
   const ctx = new SessionContext();

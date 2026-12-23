@@ -27,6 +27,8 @@ export interface CallContext {
   readonly returnType: DataType;
   readonly argFields: readonly Field[];
   readonly session: FunctionSession;
+  /** For `invokeAsync`: aborted when the query is aborted or ends early, so that the results are not needed any more. */
+  readonly signal?: AbortSignal;
 }
 
 /**

@@ -12,6 +12,7 @@ import { verifyArguments } from '../functions/signature.ts';
 import type { CallContext, FieldOrLambda, FunctionSession, HigherOrderFunction, LambdaArg, Placement, ScalarFunction } from '../functions/types.ts';
 import { objectId, precedence, scalarDebug, scalarText } from '../logical/expr.ts';
 import { arrowErr, execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
+import { unlessAborted } from '../util/turns.ts';
 import type { KeyRangeBitmap } from './key-range.ts';
 
 /** An expression whose columns are positions in a batch, ready to be computed. */
@@ -710,7 +711,7 @@ export class ScalarCall extends PhysicalExprBase {
     return { args: this.args.map((a) => a.evaluate(b)), ctx: { n: b.numRows, returnField: this.returnField, returnType: this.returnField.type, argFields: this.argFields!, session: this.session } };
   }
   evaluate(b: RecordBatch): Datum { const { args, ctx } = this.prepare(b); return checkRows(this.func.invoke(args, ctx), args, ctx.n, `UDF ${this.name}`); }
-  async evaluateAsync(b: RecordBatch): Promise<Datum> { const { args, ctx } = this.prepare(b); return checkRows(await this.func.invokeAsync!(args, ctx), args, ctx.n, `UDF ${this.name}`); }
+  async evaluateAsync(b: RecordBatch, signal: AbortSignal): Promise<Datum> { const { args, ctx } = this.prepare(b); return checkRows(await unlessAborted(this.func.invokeAsync!(args, { ...ctx, signal }), signal), args, ctx.n, `UDF ${this.name}`); }
   toString(): string { return `${this.name}(${this.args.join(', ')})`; }
   sql(): string { return `${this.name}(${this.args.map((a) => a.sql()).join(', ')})`; }
   protected makeKey(): string { return `f${objectId(this.func)}${fieldKey(this.returnField)}(${keysOf(this.args)})`; }

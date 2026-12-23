@@ -13,7 +13,7 @@ export type MoreOptions = Readonly<Record<string, string | number | boolean>>;
 export interface ReadOptions {
   /**
    * Columns of the files. Without it, they are found in the files. In Parquet, JSON, Arrow and Avro they are matched by name, and a
-   * column that a file does not have is null. In CSV files they are matched by position: the names in the first line are not looked at.
+   * column that a file does not have is null. In CSV files they are matched by position, so give all of them, in the order of the file.
    */
   readonly schema?: SchemaLike | undefined;
   /** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them. */

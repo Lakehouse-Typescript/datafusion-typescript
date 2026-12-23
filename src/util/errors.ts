@@ -23,9 +23,9 @@ export class DataFusionError extends Error {
     this.detail = detail;
     this.wrapped = wrapped;
   }
-  /** Wraps the error with a line of context, keeping its code. */
-  context(description: string): DataFusionError {
-    const e = new DataFusionError(this.code, this.detail, { cause: this }, { by: description, error: this });
+  /** Wraps the error with a line of context. It keeps its code unless another is given. */
+  context(description: string, code = this.code): DataFusionError {
+    const e = new DataFusionError(code, this.detail, { cause: this }, { by: description, error: this });
     e.message = `${description}\ncaused by\n${this.message}`;
     return e;
   }

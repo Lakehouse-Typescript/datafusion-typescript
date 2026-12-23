@@ -6,7 +6,7 @@ import { RecordBatch } from '../arrow/batch.ts';
 import { DEFAULT_FORMAT, formatter, type FormatOptions } from '../arrow/display.ts';
 import { fitsInt } from '../arrow/cast.ts';
 import { parseInteger } from '../util/num.ts';
-import { DataFusionError, arrowErr, execErr } from '../util/errors.ts';
+import { DataFusionError, arrowErr, execErr, planErr } from '../util/errors.ts';
 import { joinBytes, type Chunks } from '../util/bytequeue.ts';
 import { StringColumn, asBuffer, cellParser, debugType, type Cells } from './textparse.ts';
 
@@ -26,6 +26,8 @@ export interface CsvOptions {
   nullRegex?: string | null;
   /** Fills records that are too short with nulls instead of failing. */
   truncatedRows?: boolean;
+  /** Fails if the header has the names of the schema in another order. Columns are matched by position, so that would mix them up. */
+  checkHeader?: boolean;
 }
 /** What to read of a CSV file. */
 export interface CsvReadOptions extends CsvOptions {
@@ -341,9 +343,17 @@ export async function* readCsv(chunks: Chunks, schema: Schema, options: CsvReadO
     scan.clear();
     return b;
   };
+  const checkHeader = (): void => {
+    if (scan.rows === 0) return;
+    const names = schema.names(), ascii = scan.settle(), rows: Rows = { b: scan.buf, P: scan.P, stride: scan.stride, n: scan.rows, ascii, scan, line: 0 };
+    for (const c of projection) {
+      const found = columnReader(D.Utf8, c, scan.slot(c), isNull)(rows).get(0), at = names.indexOf(String(found));
+      if (at >= 0 && at !== c && names.indexOf(names[c]!) === c) throw planErr(`Column ${c + 1} of the file is called ${JSON.stringify(found)}, but the schema has ${JSON.stringify(names[c])} there. The columns of a schema must be in the order of the file`);
+    }
+  };
   function* ready(): Generator<RecordBatch> {
     for (;;) {
-      if (skip) { if (!scan.scan(1)) return; skip = false; scan.clear(); }
+      if (skip) { if (!scan.scan(1)) return; skip = false; if (options.checkHeader === true) checkHeader(); scan.clear(); }
       if (!scan.scan(batchSize)) return;
       if (scan.rows === 0) return;
       yield batch();

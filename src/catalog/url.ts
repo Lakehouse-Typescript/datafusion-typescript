@@ -1,11 +1,11 @@
 // Ported from Apache DataFusion's datasource/url.rs (Apache-2.0).
 /* Locations of tables: a file, a directory, or a pattern that files in a directory match. */
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { FileInfo, FileStore } from '../datasource/store.ts';
+import { type FileInfo, type FileStore, LOCAL } from '../datasource/store.ts';
 import type { SessionState } from '../physical/plan.ts';
-import { DataFusionError, internalErr } from '../util/errors.ts';
+import { DataFusionError, configErr } from '../util/errors.ts';
 import { globRegExp } from '../util/glob.ts';
 
 const hidesValue = (s: string): boolean => s.includes('=');
@@ -16,7 +16,8 @@ function splitGlob(path: string): readonly [string, string | null] {
   const at = path.lastIndexOf('/', i) + 1;
   return at === 0 ? ['.', path] : [path.slice(0, at), path.slice(at)];
 }
-const isDirectory = (path: string): boolean => { try { return statSync(path).isDirectory(); } catch { return path.endsWith('/'); } };
+const isFolder = (path: string): boolean => { try { return statSync(path).isDirectory(); } catch { return false; } };
+const isDirectory = (path: string): boolean => isFolder(path) || (path.endsWith('/') && !existsSync(path));
 /** The path of a file as part of a URL would name it, without its first and last slash. */
 function decoded(path: string): string { try { return decodeURIComponent(path).replace(/^\//, '').replace(/\/$/, ''); } catch { throw new DataFusionError('EXTERNAL', `Path "${path}" contained non-unicode characters`); } }
 
@@ -33,7 +34,11 @@ export class TableUrl {
   }
   /** Reads a URL, or a path of the local disk that may have wildcards. */
   static parse(s: string): TableUrl {
-    if (!isAbsolute(s) && URL.canParse(s)) return new TableUrl(new URL(s).href);
+    if (!isAbsolute(s) && URL.canParse(s)) {
+      // The original takes `*` in a URL for a part of the name. A `?` begins a query in a URL.
+      const [path, glob] = /^file:/i.test(s) || s.search(/[*[]/) < 0 ? [s, null] : splitGlob(s);
+      return new TableUrl(new URL(path).href, glob);
+    }
     if (s === '') throw new DataFusionError('EXTERNAL', 'Failed to convert path to URL: ');
     const [path, glob] = splitGlob(s), full = resolve(path);
     return new TableUrl(pathToFileURL(isDirectory(path) && full !== '/' ? `${full}/` : full).href, glob);
@@ -71,8 +76,19 @@ export class TableUrl {
   }
   toString(): string { return this.href; }
 }
+/**
+ * The location for a path that is to be read. Other than the location of a new table, which may be filled later, it must be there.
+ * A file that is called like a pattern, such as `r[1].csv`, goes before the pattern.
+ */
+export async function locate(path: string, state: SessionState): Promise<string> {
+  const url = TableUrl.parse(path), store = storeOf(state, url), literal = url.glob !== null && (isAbsolute(path) || !URL.canParse(path)) ? resolve(path) : null;
+  if (literal !== null && await store.info(literal.slice(1)) !== null) return pathToFileURL(literal).href;
+  const there = url.isCollection ? store !== LOCAL || isFolder(`/${url.prefix}`) : await store.info(url.prefix) !== null || (await store.list(url.prefix)).length > 0;
+  if (!there) throw new DataFusionError('IO', `There is no file or folder ${JSON.stringify(path)}`);
+  return path;
+}
 export function storeOf(state: SessionState, url: TableUrl): FileStore {
   const s = state.stores.get(url.origin);
-  if (s === undefined) throw internalErr(`No suitable object store found for ${url}. See \`RuntimeEnv::register_object_store\``);
+  if (s === undefined) throw configErr(`Nothing is known about where files of ${url.origin} are. Register a store for them: ctx.registerStore('${url.origin}', store)`);
   return s;
 }

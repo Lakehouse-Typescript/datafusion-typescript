@@ -8,6 +8,7 @@ import { projectPartitioning } from '../physical/partitioning.ts';
 import { type DisplayFormat, ExecutionPlan, PlanProperties, type TaskContext } from '../physical/plan.ts';
 import { ProjectionMapping } from '../physical/projection.ts';
 import { Coalescer } from './batches.ts';
+import { queryOver } from './spill.ts';
 
 /** Appends one column per call to its input. */
 export class AsyncFuncExec extends ExecutionPlan {
@@ -32,9 +33,14 @@ export class AsyncFuncExec extends ExecutionPlan {
   override expressions(): readonly PhysicalExpr[] { return this.calls; }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const { input, calls, out } = this, ready = new Coalescer(input.schema, ctx.batchSize);
+    const stop = new AbortController(), signal = ctx.signal === null ? stop.signal : AbortSignal.any([ctx.signal, stop.signal]);
+    let working = false;
+    ctx.atEnd(() => { if (working) stop.abort(queryOver()); });
     const compute = async (b: RecordBatch): Promise<RecordBatch> => {
       const extra = [];
-      for (const c of calls) extra.push(toVector(await c.call.evaluateAsync(b), b.numRows));
+      working = true;
+      for (const c of calls) extra.push(toVector(await c.call.evaluateAsync(b, signal), b.numRows));
+      working = false;
       return new RecordBatch(out, [...b.columns, ...extra], b.numRows);
     };
     for await (const b of input.execute(partition, ctx)) { ready.push(b); if (input.isUnbounded) ready.finish(); for (let r = ready.take(); r !== null; r = ready.take()) yield await compute(r); }

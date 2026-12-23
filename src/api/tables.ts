@@ -90,12 +90,16 @@ async function* batches(schema: Schema, ctx: TaskContext, scan: (signal: AbortSi
   // The source learns when nobody wants its rows any more, also while it waits for the next ones.
   const stop = new AbortController();
   ctx.atEnd(() => { if (!done) stop.abort(); });
-  const rows = scan(ctx.signal === null ? stop.signal : AbortSignal.any([ctx.signal, stop.signal]));
+  const signal = ctx.signal === null ? stop.signal : AbortSignal.any([ctx.signal, stop.signal]), rows = scan(signal);
   if (!isAsync(rows)) { for (const x of rows) yield* add(x); yield* flush(); done = true; return; }
   const it = rows[Symbol.asyncIterator]();
-  let timer: NodeJS.Timeout | undefined, late: Promise<null> | null = null, waiting = false;
+  let timer: NodeJS.Timeout | undefined, late: Promise<null> | null = null, waiting = false, giveUp: ((why: Error) => void) | null = null;
+  // Not every source listens to the signal. The query does not wait for those that do not.
+  const abandon = (): void => { giveUp?.(signal.reason as Error); };
+  signal.addEventListener('abort', abandon, { once: true });
   try {
     for (;;) {
+      signal.throwIfAborted();
       const next = it.next();
       waiting = true;
       if (held.length > 0) {
@@ -103,7 +107,7 @@ async function* batches(schema: Schema, ctx: TaskContext, scan: (signal: AbortSi
         if (await Promise.race([next, late]) === null) yield* flush();
       }
       if (held.length === 0) { clearTimeout(timer); late = null; }
-      const r = await next;
+      const r = await new Promise<Awaited<typeof next>>((resolve, reject) => { giveUp = reject; next.then(resolve, reject); if (signal.aborted) abandon(); });
       waiting = false;
       if (r.done === true) { done = true; break; }
       yield* add(r.value);
@@ -111,6 +115,7 @@ async function* batches(schema: Schema, ctx: TaskContext, scan: (signal: AbortSi
     yield* flush();
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener('abort', abandon);
     if (!done) {
       if (waiting) stop.abort();
       const end = it.return?.();

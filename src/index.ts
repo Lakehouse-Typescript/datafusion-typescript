@@ -7,7 +7,7 @@ export type { ArrowWriteOptions, CsvReadOptions, CsvWriteOptions, FileCompressio
 export * as f from './api/functions.ts';
 export { type Condition, type Table, type TableDefinition, type TableRows, type TableScanRequest, defineTable } from './api/tables.ts';
 export { type Flat, type Input, type InputRow, type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, decimal, notNull } from './api/types.ts';
-export { type AnyFunction, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
+export { type AnyFunction, type AsyncCallInfo, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
 export { RecordBatch } from './arrow/batch.ts';
 export { Vector } from './arrow/vector.ts';
 export { IntervalValue } from './util/time.ts';

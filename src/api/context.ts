@@ -5,6 +5,7 @@ import { Schema } from '../arrow/datatype.ts';
 import type { CatalogProvider } from '../catalog/catalog.ts';
 import { MemTable } from '../catalog/memory.ts';
 import type { TableProvider } from '../catalog/provider.ts';
+import { locate } from '../catalog/url.ts';
 import { ViewTable } from '../catalog/view.ts';
 import { IpcFileReader, IpcStreamReader } from '../datasource/ipc.ts';
 import { MemorySource } from '../datasource/source.ts';
@@ -90,7 +91,7 @@ export class SessionContext implements AsyncDisposable {
     if (options.memoryPool !== undefined) this.state.pool = options.memoryPool;
     this.state.urlTables = options.filesAsTables ?? false;
   }
-  private open(): void { if (this.abort.signal.aborted) throw execErr('The session is closed'); }
+  private open(): void { if (this.abort.signal.aborted) throw new DataFusionError('CANCELLED', 'The session is closed'); }
   private frame<T extends object>(plan: LogicalPlan): DataFrame<T> { return new DataFrame<T>(this.host, plan); }
 
   // ---- SQL ----
@@ -148,14 +149,17 @@ export class SessionContext implements AsyncDisposable {
    */
   register(name: string, table: AnyFrame | TableProvider): this;
   register(func: AnyFunction): this;
-  register(...args: readonly [string, AnyFrame | TableProvider] | readonly [AnyFunction]): this {
+  /** A query first has to find its tables, so wait for it: `await ctx.register('orders', ctx.readCsv('orders.csv'))`. */
+  register(name: string, query: Query<any>): Promise<this>;
+  register(...args: readonly [string, AnyFrame | TableProvider | Query<any>] | readonly [AnyFunction]): this | Promise<this> {
     this.open();
+    if (args[1] instanceof Query) return args[1].then((df: AnyFrame) => this.register(args[0] as string, df));
     if (args.length === 1) {
       const { definition: d } = args[0], f = this.state.functions;
       if ('call' in d) f.table.add(d); else if ('invoke' in d) f.scalar.add(d); else if ('returnField' in d && 'usesFrame' in d) f.window.add(d); else if ('create' in d && 'returnType' in d) f.aggregate.add(d); else f.window.add(d);
       return this;
     }
-    const [name, what] = args, ref = TableRef.parse(name), schema = this.state.schema(ref);
+    const [name, what] = args as readonly [string, AnyFrame | TableProvider], ref = TableRef.parse(name), schema = this.state.schema(ref);
     if (schema.register === undefined) throw execErr(`The schema of ${ref} takes no tables`);
     const table = 'scan' in what ? what : tableOf(planOf(what));
     schema.deregister?.(ref.table);
@@ -210,13 +214,22 @@ export class SessionContext implements AsyncDisposable {
 
   // ---- files ----
   private files<T extends object>(type: string, paths: string | readonly string[], options: ReadOptions): Query<T> {
-    return new Query<T>(async () => { this.open(); const ref = new TableRef(PATHLESS); return this.frame<T>(scan(ref, await this.engine.externalTable(externalTable(ref, paths, type, options)))); });
+    return new Query<T>(async () => {
+      this.open();
+      const ref = new TableRef(PATHLESS), given = typeof paths === 'string' ? [paths] : paths;
+      if (given.length === 0) throw planErr('A path is needed. To read a list of files that may be empty, check its length first');
+      const found = await Promise.all(given.map((p) => locate(p, this.state)));
+      try { return this.frame<T>(scan(ref, await this.engine.externalTable(externalTable(ref, found, type, options)))); } catch (e) {
+        if (!(e instanceof DataFusionError) || !e.detail.startsWith('No files found at')) throw e;
+        throw new DataFusionError('IO', `There are no ${type} files at ${given.join(', ')}. Give a schema if that is right`, { cause: e });
+      }
+    });
   }
   private named<T extends object>(name: string, q: Query<T>): Query<T> { return this.now(q.then((df) => { this.register(name, df); return this.table<T>(name); })); }
   /** Reads CSV files: a file, a folder, a pattern such as `logs/*.csv`, or a list of these. Columns and types are found in the files, or given by `schema`. */
   readCsv<const S extends SchemaLike>(paths: string | readonly string[], options: CsvReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   readCsv<T extends object = Row>(paths: string | readonly string[], options?: CsvReadOptions): Query<T>;
-  readCsv(paths: string | readonly string[], options: CsvReadOptions = {}): Query<any> { return this.files('CSV', paths, options); }
+  readCsv(paths: string | readonly string[], options: CsvReadOptions = {}): Query<any> { return this.files('CSV', paths, { ...options, options: { 'format.check_header': true, ...options.options } }); }
   /** Reads JSON files that have one object in each line, or one array of objects with `{ layout: 'array' }`. */
   readJson<const S extends SchemaLike>(paths: string | readonly string[], options: JsonReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   readJson<T extends object = Row>(paths: string | readonly string[], options?: JsonReadOptions): Query<T>;

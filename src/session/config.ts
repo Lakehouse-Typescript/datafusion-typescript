@@ -12,7 +12,7 @@ export type SettingKey = SettingName | `datafusion.${SettingName}`;
 
 const GROUPS: Record<string, string> = { catalog: 'CatalogOptions', execution: 'ExecutionOptions', optimizer: 'OptimizerOptions', sql_parser: 'SqlParserOptions', explain: 'ExplainOptions', format: 'FormatOptions', spark: 'SparkOptions' };
 const known = (k: string): k is SettingName => Object.hasOwn(SETTINGS, k);
-export const external = (why: string, value: string, type: string): DataFusionError => new DataFusionError('EXTERNAL', why).context(`Error parsing '${value}' as ${type}`);
+export const external = (why: string, value: string, type: string): DataFusionError => new DataFusionError('EXTERNAL', why).context(`Error parsing '${value}' as ${type}`, 'CONFIGURATION');
 const LIMITS: Record<string, readonly [bigint, bigint]> = { usize: [0n, (1n << 64n) - 1n], u64: [0n, (1n << 64n) - 1n], u32: [0n, (1n << 32n) - 1n], i32: [-(1n << 31n), (1n << 31n) - 1n], i64: [-(1n << 63n), (1n << 63n) - 1n], u8: [0n, 255n] };
 /** Reads an integer the way Rust does. */
 export function int(s: string, type: keyof typeof LIMITS): bigint {

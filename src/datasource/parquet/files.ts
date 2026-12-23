@@ -60,7 +60,10 @@ export async function openTableFile(state: SessionState, store: FileStore, file:
       if (keys === null) cache.put(file, meta, read.length, limit === null ? Infinity : parseSize('runtime.metadata_cache_limit', limit));
     }
     return new ParquetFile(source, meta, readerOptions(options, table));
-  } catch (e) { await source.close?.(); throw e instanceof DataFusionError ? e : new DataFusionError('PARQUET', `Invalid Parquet file. ${(e as Error).message}`); }
+  } catch (e) {
+    await source.close?.();
+    throw (e instanceof DataFusionError ? e : new DataFusionError('PARQUET', `Invalid Parquet file. ${(e as Error).message}`)).context(`Error when processing Parquet file ${file.path}`);
+  }
 }
 
 /** The best bound of all row groups: a null value if there are only nulls, and null if a row group that has values does not say. */

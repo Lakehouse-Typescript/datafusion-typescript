@@ -11,12 +11,12 @@ export interface TextOptions {
   hasHeader: boolean | null; delimiter: string; quote: string; terminator: string | null; escape: string | null; doubleQuote: boolean | null; quoteStyle: CsvQuoteStyle;
   ignoreLeadingWhitespace: boolean | null; ignoreTrailingWhitespace: boolean | null; newlinesInValues: boolean | null; compression: Compression; compressionLevel: number | null; schemaInferMaxRec: number | null;
   dateFormat: string | null; datetimeFormat: string | null; timestampFormat: string | null; timestampTzFormat: string | null; timeFormat: string | null; nullValue: string | null; nullRegex: string | null;
-  comment: string | null; truncatedRows: boolean | null; newlineDelimited: boolean; ipcCompression: IpcCompression; alignment: number;
+  comment: string | null; truncatedRows: boolean | null; checkHeader: boolean; newlineDelimited: boolean; ipcCompression: IpcCompression; alignment: number;
 }
 export const DEFAULT_OPTIONS: Readonly<TextOptions> = {
   hasHeader: null, delimiter: ',', quote: '"', terminator: null, escape: null, doubleQuote: null, quoteStyle: 'Necessary', ignoreLeadingWhitespace: null, ignoreTrailingWhitespace: null, newlinesInValues: null,
   compression: 'uncompressed', compressionLevel: null, schemaInferMaxRec: null, dateFormat: null, datetimeFormat: null, timestampFormat: null, timestampTzFormat: null, timeFormat: null, nullValue: null, nullRegex: null,
-  comment: null, truncatedRows: null, newlineDelimited: true, ipcCompression: 'lz4_frame', alignment: 64,
+  comment: null, truncatedRows: null, checkHeader: false, newlineDelimited: true, ipcCompression: 'lz4_frame', alignment: 64,
 };
 type Parse<T> = (value: string, rest: string) => T;
 type Setter = (o: TextOptions, value: string, rest: string) => void;
@@ -64,6 +64,8 @@ const CSV_OPTIONS: Record<string, Setter> = {
   escape: into('escape', char), double_quote: into('doubleQuote', bool), quote_style: into('quoteStyle', quoteStyle), ignore_leading_whitespace: into('ignoreLeadingWhitespace', bool), ignore_trailing_whitespace: into('ignoreTrailingWhitespace', bool),
   newlines_in_values: into('newlinesInValues', bool), date_format: into('dateFormat', text), datetime_format: into('datetimeFormat', text), timestamp_format: into('timestampFormat', text), timestamp_tz_format: into('timestampTzFormat', text),
   time_format: into('timeFormat', text), null_value: into('nullValue', text), null_regex: into('nullRegex', text), comment: into('comment', char), truncated_rows: into('truncatedRows', bool),
+  // Not an option of the original.
+  check_header: into('checkHeader', bool),
 };
 const ARROW_OPTIONS: Record<string, Setter> = { compression: into('ipcCompression', ipcCompression), compression_level: into('compressionLevel', (s) => Number(int(s, 'i32'))), alignment: into('alignment', size) };
 const FORMATS = { csv: [CSV_OPTIONS, 'CsvOptions'], json: [JSON_OPTIONS, 'JsonOptions'], arrow: [ARROW_OPTIONS, 'ArrowOptions'] } as const;

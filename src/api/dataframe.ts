@@ -400,7 +400,9 @@ export class DataFrame<T extends object = Row> {
   /** Runs the query and gives its rows one by one, as they are computed. Leaving the loop stops the query. */
   async *rows<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): AsyncGenerator<RowsAs<T, O>, void, undefined> {
     checkRowNames(this.schema);
-    for await (const b of this.batches(options)) yield* batchRows(b, options) as RowsAs<T, O>[];
+    const signal = this.signal(options ?? {});
+    // A batch has thousands of rows, and none of them may come after the signal was aborted.
+    for await (const b of this.host.engine.stream(await this.physical(this.plan), { signal })) for (const r of batchRows(b, options)) { signal.throwIfAborted(); yield r as RowsAs<T, O>; }
   }
   [Symbol.asyncIterator](): AsyncGenerator<Members<T>, void, undefined> { return this.rows() as AsyncGenerator<Members<T>, void, undefined>; }
   /** Runs the query and gives all rows. */

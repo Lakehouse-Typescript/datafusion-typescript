@@ -108,9 +108,9 @@ export class CsvFormat extends TextFormat {
   protected infer(chunks: AsyncIterable<Uint8Array>, max: number, state: SessionState): Promise<{ readonly schema: Schema; readonly rows: number }> {
     return inferCsvSchema(chunks, { ...this.reading, hasHeader: this.hasHeader(state), chunkSize: this.compression === 'uncompressed' ? 8192 : 4096 }, max);
   }
-  private get reading(): { delimiter: string; quote: string; escape: string | null; terminator: string | null; comment: string | null; nullRegex: string | null; truncatedRows: boolean } {
-    const { delimiter, quote, escape, terminator, comment, nullRegex, truncatedRows } = this.options;
-    return { delimiter, quote, escape, terminator, comment, nullRegex, truncatedRows: truncatedRows ?? false };
+  private get reading(): { delimiter: string; quote: string; escape: string | null; terminator: string | null; comment: string | null; nullRegex: string | null; truncatedRows: boolean; checkHeader: boolean } {
+    const { delimiter, quote, escape, terminator, comment, nullRegex, truncatedRows, checkHeader } = this.options;
+    return { delimiter, quote, escape, terminator, comment, nullRegex, truncatedRows: truncatedRows ?? false, checkHeader };
   }
   source(table: TableSchema, state: SessionState): FormatSource {
     return new CsvSource(table, { ...this.reading, hasHeader: this.hasHeader(state), newlinesInValues: this.options.newlinesInValues ?? state.config.bool('catalog.newlines_in_values') });

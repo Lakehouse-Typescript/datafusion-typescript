@@ -113,10 +113,12 @@ export function udf<const A extends Types, const R extends DataType, const N ext
     }),
   });
 }
+/** What a function that is awaited gets after its arguments. */
+export interface AsyncCallInfo { readonly signal: AbortSignal }
 /** Defines a function that is awaited, for `asyncUdf`. */
 export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends Omit<UdfOptions<A, R, N, O>, 'run'> {
-  /** Computes the result of one row. */
-  readonly run: (...args: Values<A, O, N extends true ? null : never>) => PromiseLike<Result<R>>;
+  /** Computes the result of one row. After the arguments comes a signal that is aborted when the result is not needed any more: pass it on, as in `run: (id, { signal }) => fetch(url(id), { signal })`. */
+  readonly run: (...args: [...Values<A, O, N extends true ? null : never>, call: AsyncCallInfo]) => PromiseLike<Result<R>>;
   /** Most calls at a time. The default is 16. */
   readonly concurrency?: number | undefined;
 }
@@ -129,9 +131,15 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
     invoke: () => { throw planErr(`${name} has to be awaited, which is not possible here`); },
     async invokeAsync(args, ctx) {
       const vs = args.map((a) => toVector(a, ctx.n)), cols = vs.map((v) => vectorValues(v, options, name)), live = nulls ? null : complete(vs, ctx.n), out: unknown[] = new Array(ctx.n).fill(null);
+      const failure = new AbortController(), signal = ctx.signal === undefined ? failure.signal : AbortSignal.any([ctx.signal, failure.signal]), call: AsyncCallInfo = { signal };
       let next = 0;
-      const work = async (): Promise<void> => { while (next < ctx.n) { const i = next++; if (live === null || live[i] === 1) out[i] = await run(...cols.map((c) => c[i])); } };
-      try { await Promise.all(Array.from({ length: Math.min(concurrency, ctx.n) }, work)); } catch (e) { next = ctx.n; throw failed(name, e); }
+      const work = async (): Promise<void> => { while (next < ctx.n && !signal.aborted) { const i = next++; if (live === null || live[i] === 1) out[i] = await run(...cols.map((c) => c[i]), call); } };
+      try { await Promise.all(Array.from({ length: Math.min(concurrency, ctx.n) }, work)); } catch (e) {
+        if (signal.aborted) throw e;
+        const why = failed(name, e);
+        failure.abort(why);
+        throw why;
+      }
       return encode(returns, out, name);
     },
   });
