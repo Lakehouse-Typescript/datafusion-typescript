@@ -46,7 +46,7 @@ class Task {
     this.calls = calls;
     this.session = session;
     this.partition = partitionBy;
-    this.order = orderBy.map((k) => columns.add(k.expr));
+    this.order = calls.some((c) => c instanceof AggregateWindow || c.func.usesPeers !== false) ? orderBy.map((k) => columns.add(k.expr)) : [];
     const source = (e: PhysicalExpr): Source => { if (e.kind !== 'literal') return { column: columns.add(e) }; const s = e.value; return { value: (n) => Vector.constant(s.type, s.value, n) }; };
     this.sources = calls.map((c) => [...c.args.map(source), ...(c.filter === null ? [] : [{ column: columns.add(c.filter) }])]);
   }

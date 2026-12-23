@@ -1,0 +1,72 @@
+CREATE TABLE e(f DOUBLE, i BIGINT, s VARCHAR)
+
+SELECT i, approx_distinct(f) FROM e GROUP BY i
+
+SELECT approx_distinct(f) FROM e
+----
+error: This feature is not implemented: Support for 'approx_distinct' for data type Float64 is not implemented
+
+INSERT INTO e VALUES (1.5, 1, 'a'), ('-Infinity', 1, 'b'), ('Infinity', 2, NULL), (NULL, 2, 'd'), (-0.0, 3, 'e'), (0.0, 3, 'f'), ('NaN', NULL, 'g')
+----
+7
+
+SELECT i, approx_distinct(f) FROM e GROUP BY i
+----
+error: This feature is not implemented: Support for 'approx_distinct' for data type Float64 is not implemented
+
+SELECT f FROM (SELECT f FROM e WHERE f IS NOT NULL UNION ALL SELECT NULL FROM e) ORDER BY f DESC NULLS LAST LIMIT 3
+----
+1.5
+NaN
+inf
+
+SELECT f FROM (SELECT f FROM e WHERE f IS NOT NULL UNION ALL SELECT NULL FROM e) ORDER BY f NULLS FIRST LIMIT 8
+----
+-inf
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+SELECT f, i FROM e ORDER BY f DESC NULLS FIRST LIMIT 3
+----
+NULL | 2
+NaN | NULL
+inf | 2
+
+SELECT i, max(NULL) OVER (), min(NULL) OVER (ORDER BY i ROWS 1 PRECEDING), count(NULL) OVER () FROM e WHERE i = 1
+----
+1 | NULL | NULL | 0
+1 | NULL | NULL | 0
+
+SELECT avg(NULL) OVER () FROM e
+----
+error: Execution error: AvgAccumulator for (Null --> Float64)
+
+SELECT avg(NULL) OVER (ORDER BY i ROWS 1 PRECEDING) FROM e
+----
+error: Execution error: AvgAccumulator for (Null --> Float64)
+
+SELECT f, count(*) FROM (SELECT f FROM e WHERE i = 3 ORDER BY f) GROUP BY f
+----
+0.0 | 2
+
+SELECT z, count(*) FROM (SELECT column1 AS z FROM (VALUES (-0.0::double), (0.0::double), (1.0::double)) ORDER BY z) GROUP BY z
+----
+0.0 | 2
+1.0 | 1
+
+SELECT i, lag(i) OVER (ORDER BY factorial(-2)), row_number() OVER (ORDER BY factorial(-2)), ntile(2) OVER (ORDER BY factorial(-2)) FROM e WHERE i = 1
+----
+error: Execution error: factorial of a negative number is undefined
+
+SELECT rank() OVER (ORDER BY factorial(-2)) FROM e
+----
+error: Execution error: factorial of a negative number is undefined
+
+SELECT sum(i) OVER (ORDER BY factorial(-2)) FROM e
+----
+error: Execution error: factorial of a negative number is undefined

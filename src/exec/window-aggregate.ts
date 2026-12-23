@@ -489,6 +489,7 @@ function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
   if (func === count && !distinct) return new MovingCount();
   if (func === count) { if (grows && a.argFields.length > 1) throw notImpl('COUNT DISTINCT with multiple arguments'); return new MovingDistinct(type); }
   if ((func === min || func === max) && (numbersOf(Vector.empty(input)) !== null || ['Utf8', 'LargeUtf8', 'Utf8View'].includes(input.kind))) return new MovingExtreme(to, func === max, grows);
+  if (func === avg && type.kind === 'Null') a.createAccumulator(session, false); // which refuses
   if (!distinct && (func === sum || func === avg) && to.kind === 'Float64') return new MovingFloatSum(func === avg);
   if (!distinct && func === sum && (isDecimal(to) || to.kind === 'Int64' || to.kind === 'UInt64' || to.kind === 'Duration')) return new MovingSum(to, null);
   if (!distinct && func === avg) {

@@ -279,7 +279,8 @@ class ColumnTable {
       const { dense, size } = this;
       if (x < dense.length && dense[x] !== 0) return dense[x]! - 1;
       const most = directly(size);
-      if (x < most) {
+      // The table grows by a half at least. Keys in between are hashed, or else it would be copied again for every few of them.
+      if (x < dense.length || (x < most && (most === DENSE || most >= dense.length * 1.5))) {
         // It may have come when there were fewer values.
         if (x >= this.low) { const id = this.number(x, false); if (id >= 0) return id; }
         if (!insert) return -1;

@@ -362,12 +362,12 @@ export abstract class ExprPlanner {
     if (op === '-') {
       if (x.k === 'value' && x.value.k === 'number') return this.number(x.value.text, true);
       if (x.k === 'interval') return this.interval(true, x);
-      const e = this.expr(x, s, scope), t = typeOf(e, s);
+      const e = this.expr(x, s, scope), t = fieldOf(e, s).type;
       if (t.kind === 'Null' || isSigned(t) || t.kind === 'Interval' || t.kind === 'Timestamp') return e.neg();
       throw planErr("Unary operator '-' only supports signed numeric, interval and timestamp types");
     }
     if (op === '!' || op === '~') throw notImpl(`Unsupported SQL unary operator ${op === '!' ? 'BangNot' : 'BitwiseNot'}`);
-    const e = this.expr(x, s, scope), t = typeOf(e, s);
+    const e = this.expr(x, s, scope), t = fieldOf(e, s).type;
     if (op === '+') {
       if (isNumeric(t) || t.kind === 'Interval' || t.kind === 'Timestamp') return e;
       throw planErr("Unary operator '+' only supports numeric, interval and timestamp types");

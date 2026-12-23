@@ -3,7 +3,7 @@ import { Scalar, type Raw, Vector, UnionValue } from '../arrow/vector.ts';
 import type { Operator } from '../arrow/coercion.ts';
 import { DEFAULT_FORMAT, formatValue } from '../arrow/display.ts';
 import { formatDecimal, rustFloat, rustF16, norm } from '../util/num.ts';
-import { IntervalValue, formatDate } from '../util/time.ts';
+import { IntervalValue, MAX_DAY, MIN_DAY, formatDate } from '../util/time.ts';
 import type { ScalarFunction, AggregateFunction, WindowFunction, HigherOrderFunction } from '../functions/types.ts';
 import { TableRef, refEquals, splitIdent, columnText } from './schema.ts';
 import type { LogicalPlan } from './plan.ts';
@@ -465,6 +465,8 @@ export class VariableExpr extends ExprBase {
 }
 const NONE: readonly Expr[] = Object.freeze([]);
 
+/** A date the calendar of the original does not reach has no text. */
+const dateText = (days: number): string => { const d = Math.trunc(days); return d < MIN_DAY || d > MAX_DAY ? '' : formatDate(d); };
 /** `ScalarValue`'s Display text. */
 export function scalarText(s: Scalar): string {
   const { type: t, value: v } = s;
@@ -479,8 +481,8 @@ export function scalarText(s: Scalar): string {
     case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return formatDecimal(v as number, t.scale);
     case 'Utf8': case 'LargeUtf8': case 'Utf8View': return v as string;
     case 'Binary': case 'LargeBinary': case 'BinaryView': case 'FixedSizeBinary': { const b = v as Uint8Array; return Array.from(b.subarray(0, 10), (x) => x.toString(16).toUpperCase().padStart(2, '0')).join('') + (b.length > 10 ? '...' : ''); }
-    case 'Date32': return formatDate(v as number);
-    case 'Date64': return formatDate(Math.trunc((v as number) / 86400000));
+    case 'Date32': return dateText(v as number);
+    case 'Date64': return dateText(Number(v) / 86400000);
     case 'Interval': {
       const iv = v as IntervalValue;
       if (t.unit === 'YearMonth') return String(iv.months);

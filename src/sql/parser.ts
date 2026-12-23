@@ -1172,7 +1172,7 @@ export class Parser {
   private inExpr(expr: SqlExpr, negated: boolean): SqlExpr {
     if (this.kw('UNNEST')) return { k: 'inUnnest', expr, negated, array: this.parens(() => this.expr()) };
     this.expectOp('(');
-    const query = this.startsQuery() ? this.attempt(() => { const q = this.query(); if (!this.isOp(')')) this.fail(')'); return q; }) : null;
+    const query = this.startsQuery() ? this.attempt(() => this.query()) : null;
     if (query !== null) { this.expectOp(')'); return { k: 'inSubquery', expr, query, negated }; }
     const list = this.has('emptyInList') ? this.commaList0(() => this.expr(), ')') : this.commaList(() => this.expr());
     this.expectOp(')');

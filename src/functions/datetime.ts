@@ -2,7 +2,7 @@
 import { DataType as D, Field, isDecimal, isFloat, isInteger, isString, typeEquals, typeToString, unitPerSecond, type DataType, type IntervalUnit, type TimeUnit, type TimestampType } from '../arrow/datatype.ts';
 import { Scalar, Vector, allocBig, andValidity, isBig, type Datum, type NumData, type Raw, type WideData } from '../arrow/vector.ts';
 import { TICK_NS, mapWide, overDict } from '../arrow/arith.ts';
-import { castVector } from '../arrow/cast.ts';
+import { castColumn, castVector } from '../arrow/cast.ts';
 import { DEFAULT_FORMAT, formatter, type FormatOptions } from '../arrow/display.ts';
 import { LiteralExpr, type Expr } from '../logical/expr.ts';
 import { DataFusionError, computeErr, arrowErr, execErr, internalErr, notImpl } from '../util/errors.ts';
@@ -24,7 +24,7 @@ export function onColumn(d: Datum, f: (v: Vector) => Vector): Datum {
   if (d instanceof Scalar) return Scalar.fromVector(f(d.toVector(1)), 0);
   return d.codes === null ? f(d) : overDict(d, f);
 }
-const castTo = (d: Datum, t: DataType, safe = false): Datum => onColumn(d, (v) => castVector(v, t, { safe }));
+const castTo = (d: Datum, t: DataType, safe = false): Datum => onColumn(d, (v) => castColumn(v, t, { safe }));
 /** Text of a constant string argument, or null for anything else. */
 const constantText = (d: Datum | null | undefined): string | null => (d instanceof Scalar && isString(d.type) ? (d.value as string | null) : null);
 const isTimeOfDay = (t: DataType): boolean => t.kind === 'Time32' || t.kind === 'Time64';

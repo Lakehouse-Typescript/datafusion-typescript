@@ -3,7 +3,7 @@ import type { Scalar } from '../arrow/vector.ts';
 import type { FunctionRegistry } from '../functions/registry.ts';
 import type { FunctionSession, SimplifyInfo } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
-import { type LogicalPlan, mapInputs, mapPlanExprs, mapSubqueries, planSome, recompute, samePlan, subqueriesOf } from '../logical/plan.ts';
+import { type LogicalPlan, hasSubqueries, mapInputs, mapPlanExprs, mapSubqueries, recompute, samePlan, subqueriesOf } from '../logical/plan.ts';
 import type { DFSchema } from '../logical/schema.ts';
 import type { Config } from '../session/config.ts';
 
@@ -69,4 +69,3 @@ export function applyRule(plan: LogicalPlan, rule: OptimizerRule, ctx: OptimizeC
   };
   return go(plan);
 }
-export const hasSubqueries = (p: LogicalPlan): boolean => planSome(p, (x) => subqueriesOf(x).length > 0);

@@ -250,6 +250,8 @@ export interface WindowFunction {
   readonly streams?: boolean;
   /** The results depend on the frame. */
   readonly usesFrame?: boolean;
+  /** False if it makes no difference which rows are peers. The values of ORDER BY are then not even computed. */
+  readonly usesPeers?: boolean;
   /** Results never go down within a partition. */
   readonly rises?: boolean;
   /** The function that gives the same results for rows in opposite order when `reversed` is set. */

@@ -4,6 +4,7 @@ import { DFSchema } from '../../logical/schema.ts';
 import { fieldOf, typeOf } from '../../logical/types.ts';
 import { DataFusionError } from '../../util/errors.ts';
 import type { OptimizeContext } from '../rule.ts';
+import { Coercer } from '../type-coercion.ts';
 import { isCostlyPattern, isRegexOp } from './regex.ts';
 
 const NOWHERE = DFSchema.empty();
@@ -32,9 +33,12 @@ const isKept = (e: Expr): boolean =>
 /** An expression that fails stays as it is, so that the error comes only when the value is needed; a cast of a literal fails at once. */
 export function foldConstants(e: Expr, ctx: OptimizeContext): Expr {
   const failed = new Set<Expr>(); // what is around them may still have a value
+  // A prepared statement gets here before its operands have been cast to what functions and operators take.
+  const types = ctx.foldNow ? null : new Coercer(NOWHERE, ctx.config.get('execution.time_zone'));
   return mapUp(e, (x) => {
     if (x.kind === 'literal' || x.kind === 'column' || !x.children().every((c) => c.kind === 'literal' || failed.has(c)) || !isComputable(x, ctx) || isKept(x)) return x;
     try {
+      if (types !== null && types.expr(x) !== x) { failed.add(x); return x; }
       const v = ctx.evaluate(x), meta = orNull(() => fieldOf(x, NOWHERE).metadata);
       return new LiteralExpr(v, meta === null || Object.keys(meta).length === 0 ? null : meta);
     } catch (error) {

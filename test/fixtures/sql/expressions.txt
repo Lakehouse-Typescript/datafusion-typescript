@@ -1,0 +1,236 @@
+CREATE TABLE one AS SELECT 1 AS id
+
+CREATE TABLE n AS SELECT column1 AS a, column2 AS s FROM (VALUES (1, '5'), (2, NULL), (NULL, 'x'), (4, '7'))
+
+SELECT a, CASE CASE WHEN a > 1 THEN a END WHEN CASE WHEN a IS NULL THEN 1 / (a - a) WHEN a = 1 THEN 1 / (a - 1) ELSE 2 END THEN 'two' ELSE 'other' END FROM n WHERE a IS DISTINCT FROM 1
+----
+2 | two
+4 | other
+NULL | other
+
+SELECT id, CASE CAST(NULL AS BIGINT) WHEN 1 / (id - 1) THEN 'a' ELSE 'b' END FROM one
+----
+1 | b
+
+SELECT id IN ((SELECT 1), 1) FROM one
+----
+error: SQL error: ParserError("Expected: ), found: , at Line: 1, Column: 25")
+
+SELECT id IN ((SELECT 1)) FROM one
+----
+true
+
+SELECT -TRY_CAST(id AS BIGINT) FROM one JOIN (SELECT 1 AS id) AS two ON true
+----
+error: Schema error: Ambiguous reference to unqualified field id
+
+SELECT 0 - s FROM n JOIN one ON a = id
+----
+error: Error during planning: Cannot coerce arithmetic expression Int64 - Utf8 to valid types
+
+SELECT arrow_cast(-1, 'Timestamp(ms)') + INTERVAL '-1500 microseconds', arrow_cast(1, 'Timestamp(s)') - INTERVAL '1 nanosecond', arrow_cast(1, 'Timestamp(s, "Europe/Paris")') + INTERVAL '1 month -1 nanosecond'
+----
+1969-12-31T23:59:59.997 | 1970-01-01T00:00:00 | 1970-02-01T01:00:00+01:00
+
+SELECT arrow_cast(a * 1000, 'Timestamp(ms)') - arrow_cast(a, 'Interval(MonthDayNano)') FROM (SELECT INTERVAL '1 nanosecond' AS a) JOIN (SELECT 1 AS b) ON true
+----
+error: Error during planning: Cannot get result type for temporal operation Interval(MonthDayNano) * Int64: Invalid argument error: Invalid interval arithmetic operation: Interval(MonthDayNano) * Interval(MonthDayNano)
+
+SELECT t + i FROM (VALUES (arrow_cast(0, 'Timestamp(ms)'), INTERVAL '1 microsecond'), (arrow_cast(0, 'Timestamp(ms)'), INTERVAL '-1 microsecond'), (arrow_cast(0, 'Timestamp(ms)'), INTERVAL '1 day -1 microsecond')) AS x(t, i)
+----
+1969-12-31T23:59:59.999
+1970-01-01T00:00:00
+1970-01-01T23:59:59.999
+
+SELECT arrow_cast(d, 'Int64'), arrow_cast(d + INTERVAL '1 day 5 hours', 'Int64'), arrow_cast(d - INTERVAL '1 month 23 hours', 'Int64') FROM (SELECT arrow_cast(column1, 'Date64') AS d FROM (VALUES (-1), (0), (86399999), (1710028800001)))
+----
+-1 | 86400000 | -2678400000
+0 | 86400000 | -2678400000
+1710028800001 | 1710115200000 | 1707523200000
+86399999 | 86400000 | -2678400000
+
+SELECT DATE '2024-01-31' + INTERVAL '25 hours', DATE '2024-01-31' - INTERVAL '-1 month 1 hour'
+----
+2024-02-01 | 2024-02-29
+
+SELECT arrow_cast(9223372036854775807, 'Date64') + INTERVAL '1 day'
+----
+error: Arrow error: Compute error: Date arithmetic overflow: 9223372036854775807 + IntervalMonthDayNano { months: 0, days: 1, nanoseconds: 0 }
+
+SELECT arrow_cast(95026236, 'Date32') + INTERVAL '1 month'
+----
+error: Arrow error: Compute error: Date arithmetic overflow: 95026236 + IntervalMonthDayNano { months: 1, days: 0, nanoseconds: 0 }
+
+SELECT arrow_cast(-96465292, 'Date32') - INTERVAL '1 day'
+----
+error: Arrow error: Compute error: Date arithmetic overflow: -96465292 - IntervalMonthDayNano { months: 0, days: 1, nanoseconds: 0 }
+
+EXPLAIN SELECT id FROM one WHERE arrow_cast(2147483647, 'Date32') > CASE WHEN id = 1 THEN arrow_cast(9223372036854775807, 'Date64') END
+----
+logical_plan | Filter: Date64("") > CASE WHEN one.id = Int64(1) THEN Date64("") END
+    TableScan: one projection=[id]
+physical_plan | FilterExec:  > CASE WHEN id@0 = 1 THEN  END
+    DataSourceExec: partitions=1, partition_sizes=[1]
+
+SELECT arrow_cast(a, 'Dictionary(Int32, Duration(ms))') FROM n
+----
+error: Failed to cast field 'a' from Int64 to Dictionary(Int32, Duration(ms))
+caused by
+Arrow error: Invalid argument error: Unsupported output type for dictionary packing: Duration(ms)
+
+CREATE TABLE d AS SELECT a, arrow_cast(s, 'Dictionary(Int32, Utf8)') AS s FROM n
+
+SELECT TRY_CAST(s AS BIGINT) FROM d
+----
+5
+7
+NULL
+NULL
+
+SELECT CASE WHEN a < 0 THEN CAST(s AS BIGINT) END FROM d
+----
+NULL
+NULL
+NULL
+NULL
+
+SELECT min(CAST(s AS BIGINT)) FILTER (WHERE a < 0) FROM d
+----
+NULL
+
+SELECT CAST(s AS BIGINT) FROM d WHERE a = 1
+----
+error: Failed to cast field 's' from Dictionary(Int32, Utf8) to Int64
+caused by
+Arrow error: Cast error: Cannot cast string 'x' to value of Int64 type
+
+SELECT arrow_cast(253402300799999, 'Timestamp(ms)')::timestamptz
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Timestamp(ms) to Timestamp(ns)
+caused by
+Execution error: Cannot cast Timestamp(ms) value 253402300799999 to Timestamp(ns): converted value exceeds the representable i64 range
+
+SELECT arrow_cast(1, 'Timestamp(ns, "Europe/Paris")')::timestamp, arrow_cast(-9223372036854775808, 'Timestamp(ns)')::timestamptz
+----
+1970-01-01T00:00:00.000000001 | 1677-09-21T00:12:43.145224192
+
+SELECT array_min(x), array_max(x) FROM (SELECT [{a: 2, b: 'x'}, {a: 1, b: 'z'}, {a: 1, b: 'y'}] AS x)
+----
+{a: 1, b: y} | {a: 2, b: x}
+
+SELECT array_min(x), array_max(x) FROM (SELECT [{a: 2, b: 'x'}, {a: NULL, b: 'z'}, {a: 1, b: 'y'}] AS x)
+----
+{a: 1, b: y} | {a: NULL, b: z}
+
+SELECT array_any_value(arrow_cast(make_array(NULL, 5), 'List(RunEndEncoded("run_ends": non-null Int32, "values": Int64))'))
+----
+NULL
+
+SELECT arrow_cast(12.5::decimal(10,2), 'Null') IS NULL, CAST(arrow_cast(a::decimal(10,2), 'Null') AS INT) FROM n
+----
+false | NULL
+false | NULL
+false | NULL
+false | NULL
+
+SELECT arrow_cast(1, 'Null')
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+This feature is not implemented: Unsupported CAST from Int64 to Null
+
+CREATE TABLE k AS SELECT arrow_cast(a, 'Dictionary(Int32, Int64)') AS k FROM n
+
+SELECT k & k, k | NULL, k ^ 1 FROM k
+----
+1 | NULL | 0
+2 | NULL | 3
+4 | NULL | 5
+NULL | NULL | NULL
+
+SELECT k ^ k FROM k
+----
+error: Error during planning: Data type Dictionary(Int32, Int64) not supported for binary operation 'bitwise_xor' on dyn arrays
+
+SELECT k << arrow_cast(1, 'Dictionary(Int32, Int64)') FROM k
+----
+error: Error during planning: Data type Dictionary(Int32, Int64) not supported for binary operation 'bitwise_shift_left_scalar' on dyn arrays
+
+SELECT arrow_cast(DATE '2024-01-01', 'Dictionary(Int32, Date64)'), arrow_cast(arrow_cast(5, 'Timestamp(s)'), 'Dictionary(Int32, Timestamp(ns))'), arrow_cast(DATE '2024-01-01', 'Dictionary(Int32, Date32)')
+----
+1970-01-01T00:00:19.723 | 1970-01-01T00:00:00.000000005 | 2024-01-01
+
+SELECT arrow_cast('2024-01-01', 'Dictionary(Int32, Date32)')
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Utf8 to Dictionary(Int32, Date32)
+caused by
+Arrow error: Cast error: Cannot cast string '2024-01-01' to value of Int32 type
+
+SELECT DATE '9999-12-31'::timestamp
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Date32 to Timestamp(ns)
+caused by
+Execution error: Cannot cast Date32 value 2932896 to Timestamp(ns): converted value exceeds the representable i64 range
+
+SELECT arrow_cast([DATE '9999-12-31'], 'List(Timestamp(ns))')
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from List(Date32) to List(Timestamp(ns))
+caused by
+Arrow error: Arithmetic overflow: Overflow happened on: 2932896 * 86400000000000
+
+SELECT arrow_cast(d, 'Timestamp(ns)') FROM (SELECT arrow_cast(DATE '9999-12-31', 'Dictionary(Int32, Date32)') AS d FROM n)
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Dictionary(Int32, Date32) to Timestamp(ns)
+caused by
+Arrow error: Arithmetic overflow: Overflow happened on: 2932896 * 86400000000000
+
+CREATE TABLE b AS VALUES (X'6162'), (NULL), (X'63ff'), (X'82')
+
+SELECT arrow_cast(column1, 'Utf8') FROM b
+----
+error: Failed to cast field 'column1' from Binary to Utf8
+caused by
+Arrow error: Invalid argument error: Encountered non UTF-8 data: invalid utf-8 sequence of 1 bytes from index 3
+
+SELECT arrow_cast(arrow_cast(column1, 'BinaryView'), 'Utf8View') FROM b
+----
+error: Failed to cast field 'column1' from BinaryView to Utf8View
+caused by
+Arrow error: Invalid argument error: Encountered non-UTF-8 data at index 2: invalid utf-8 sequence of 1 bytes from index 1
+
+SELECT arrow_cast(column1, 'Utf8') FROM (VALUES (X'61e282'), (X'ac'))
+----
+error: Failed to cast field 'column1' from Binary to Utf8
+caused by
+Arrow error: Invalid argument error: Split UTF-8 codepoint at offset 3
+
+SELECT arrow_cast(X'61e282', 'LargeUtf8')
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Binary to LargeUtf8
+caused by
+Arrow error: Invalid argument error: Encountered non UTF-8 data: incomplete utf-8 byte sequence from index 1
+
+SELECT arrow_try_cast(column1, 'Utf8') FROM b
+----
+NULL
+NULL
+NULL
+ab
+
+SELECT arrow_cast(column1, 'FixedSizeBinary(2)') FROM b
+----
+error: Failed to cast field 'column1' from Binary to FixedSizeBinary(2)
+caused by
+Arrow error: Invalid argument error: Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths

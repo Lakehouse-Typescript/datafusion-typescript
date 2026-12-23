@@ -50,13 +50,13 @@ function thresholdFilter(keys: Ordering, values: readonly Scalar[]): PhysicalExp
 export function numbersOf(v: Vector): Float64Array | null {
   if (v.codes !== null) return null;
   const s = storageOf(v.type), d = v.data;
-  return (s === 'wide' ? d instanceof Float64Array : ArrayBuffer.isView(d) && s !== 'list' && s !== 'struct' && s !== 'union') ? d as Float64Array : null;
+  return (s === 'wide' ? d instanceof Float64Array : ArrayBuffer.isView(d) && s !== 'list' && s !== 'struct' && s !== 'union' && s !== 'null') ? d as Float64Array : null;
 }
-/** Numbers that sort in ascending order like the values of a key do, or null if there are none. */
+/** Numbers that sort in ascending order like the values of a key do, also against those of other batches, where infinities stand for nulls. Null if there are none. */
 export function sortNumbers(v: Vector, k: PhysicalSortKey, type: DataType): Float64Array | null {
   const d = numbersOf(v), n = v.length, valid = v.validity, float = isFloat(type);
   if (d === null) return null;
-  if (float) for (let i = 0; i < n; i++) { const x = d[i]!; if (x !== x || (x === 0 && Object.is(x, -0)) || (valid !== null && (x === Infinity || x === -Infinity))) return null; }
+  if (float) for (let i = 0; i < n; i++) { const x = d[i]!; if (x !== x || (x === 0 && Object.is(x, -0)) || x === Infinity || x === -Infinity) return null; }
   if (valid === null && !k.descending && d instanceof Float64Array) return d;
   const out = new Float64Array(n), sign = k.descending ? -1 : 1, ofNull = k.nullsFirst ? -Infinity : Infinity;
   for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? ofNull : sign * d[i]!;

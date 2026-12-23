@@ -4,6 +4,7 @@ import { formatter, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
 import { castErr, execErr, arrowErr, planErr, DataFusionError } from '../util/errors.ts';
 import { MAX_SAFE, I64_MAX, I64_MIN, U64_MAX, decimalToFloat, divRoundHalfUp, f16round, floatToDecimal, formatDecimal, norm, parseDecimal, parseFloatStrict, parseInteger, pow10, pow10n, powi, rustFloatDebug } from '../util/num.ts';
 import { IntervalValue, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, parseDate, parseInterval, parseTime, parseTimestamp, resolveLocal, toNanos } from '../util/time.ts';
+import { utf8Error } from '../util/utf8.ts';
 import { TICK_NS, decimalLimit, mapWide, overDict } from './arith.ts';
 import { canCast } from './coercion.ts';
 
@@ -45,9 +46,22 @@ export function cast(d: Datum, t: DataType, opts: CastOptions = STRICT): Datum {
   if (d instanceof Scalar) {
     if (typeEquals(d.type, t)) return d;
     if (d.value === null) { if (!canCast(d.type, t)) throw unsupported(d.type, t); return Scalar.null(t); }
-    return new Scalar(t, castVector(d.toVector(1), t, opts).get(0));
+    return new Scalar(t, castColumn(d.toVector(1), t, opts).get(0));
   }
-  return castVector(d, t, opts);
+  return castColumn(d, t, opts);
+}
+/** Like `castVector`, but with the original's own message for dates and timestamps that do not fit. Values inside of others get Arrow's. */
+export function castColumn(v: Vector, t: DataType, opts: CastOptions = STRICT): Vector {
+  const f = v.type;
+  if (opts.safe || t.kind !== 'Timestamp' || (f.kind !== 'Date32' && f.kind !== 'Date64' && f.kind !== 'Timestamp')) return castVector(v, t, opts);
+  try { return castVector(v, t, opts); } catch (e) {
+    const m = (f.kind === 'Date32' ? NS_PER_DAY : TICK_NS[f.kind === 'Date64' ? 'Millisecond' : f.unit]) / TICK_NS[t.unit], fits = (x: bigint): boolean => x * m >= I64_MIN && x * m <= I64_MAX;
+    let lo: bigint | null = null, hi = 0n;
+    for (const x of v) if (x !== null) { const y = BigInt(x as number); if (lo === null) lo = hi = y; else if (y < lo) lo = y; else if (y > hi) hi = y; }
+    if (lo === null || (fits(lo) && fits(hi))) throw e;
+    // The smallest value of the column is checked first, then the largest.
+    throw execErr(`Cannot cast ${typeToString(f)} value ${fits(lo) ? hi : lo} to Timestamp(${{ Second: 's', Millisecond: 'ms', Microsecond: 'us', Nanosecond: 'ns' }[t.unit]}): converted value exceeds the representable i64 range`);
+  }
 }
 
 /** Types whose values Arrow does not put into a new dictionary. */
@@ -68,12 +82,15 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
   if (t.kind === 'Dictionary') {
     if (f.kind === 'Dictionary') { const d = castDict(v.dict!, t.value, opts); return Vector.encoded(t, v.codes!, d, v.validity); }
     if (UNPACKED.has(t.value.kind)) throw arrowErr(`Invalid argument error: Unsupported output type for dictionary packing: ${typeToString(t.value)}`);
-    const p = castVector(v, t.value, opts);
+    // Dates and times get there as plain numbers, whatever the unit they had.
+    const whole = t.value.kind === 'Date32' || t.value.kind === 'Time32' ? D.Int32 : t.value.kind === 'Date64' || t.value.kind === 'Time64' || t.value.kind === 'Timestamp' ? D.Int64 : t.value.kind === 'Utf8View' && f.kind === 'BinaryView' ? D.Utf8 : null;
+    const p = castVector(whole === null || typeEquals(f, t.value) ? v : castVector(v, whole, opts), t.value, opts);
     if (p.codes !== null) return new Vector(t, p.length, NO_DATA, p.validity, null, [], p.codes, p.dict);
     return encodeAs(t, p);
   }
   if (t.kind === 'RunEndEncoded') return encodeAs(t, castVector(v.plain(), t.values.type, opts));
-  if (f.kind === 'Dictionary' || f.kind === 'RunEndEncoded') {
+  if (f.kind === 'RunEndEncoded') return castVector(v.plain(), t, opts); // which leaves out the values of runs that a filter has removed
+  if (f.kind === 'Dictionary') {
     if (v.length === 0) return Vector.empty(t); // values that no row uses do not matter then
     const d = castDict(v.dict!, t, opts);
     if (d.codes !== null) return castVector(v.plain(), t, opts);
@@ -95,7 +112,7 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
   if (isString(f)) return fromText(v, t, opts);
   if (isBinary(f)) {
     if (!isBinary(t)) throw unsupported(f, t);
-    if (t.kind === 'FixedSizeBinary') return each(v, t, opts, (x) => ((x as Uint8Array).length === t.size ? x : undefined), () => (f.kind === 'FixedSizeBinary' ? unsupported(f, t) : arrowErr(`Invalid argument error: Byte slice has incorrect length. Expected ${t.size}`)));
+    if (t.kind === 'FixedSizeBinary') return each(v, t, opts, (x) => ((x as Uint8Array).length === t.size ? x : undefined), () => (f.kind === 'FixedSizeBinary' ? unsupported(f, t) : arrowErr('Invalid argument error: Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths')));
     return v.withType(t);
   }
   if (isInteger(f) && (t.kind === 'Binary' || t.kind === 'LargeBinary')) {
@@ -229,7 +246,7 @@ function toText(v: Vector, t: DataType, opts: CastOptions): Vector {
       if (v.validity !== null && v.validity[i] === 0) { out[i] = ''; continue; }
       const b = (v.data as Uint8Array[])[i]!;
       try { out[i] = dec.decode(b); } catch {
-        if (!opts.safe) throw arrowErr(`Invalid argument error: Encountered non UTF-8 data: invalid utf-8 sequence of 1 bytes from index ${badUtf8(b)}`);
+        if (!opts.safe) throw notUtf8(v, t, i);
         out[i] = '';
         if (valid === v.validity) valid = valid === null ? new Uint8Array(n).fill(1) : valid.slice();
         valid![i] = 0;
@@ -242,10 +259,15 @@ function toText(v: Vector, t: DataType, opts: CastOptions): Vector {
   for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? '' : fmt(v.get(i));
   return new Vector(t, n, out, valid);
 }
-function badUtf8(b: Uint8Array): number {
-  const d = new TextDecoder('utf-8', { fatal: true });
-  for (let i = b.length; i >= 0; i--) { try { d.decode(b.subarray(0, i)); return i; } catch { /* keep shrinking */ } }
-  return 0;
+/** Views are checked one by one, and the values of other columns all at once. */
+function notUtf8(v: Vector, t: DataType, row: number): Error {
+  const d = v.data as Uint8Array[];
+  if (v.type.kind === 'BinaryView' && t.kind === 'Utf8View') return arrowErr(`Invalid argument error: Encountered non-UTF-8 data at index ${row}: ${utf8Error(d[row]!)}`);
+  const all = Array.from({ length: v.length }, (_, i) => (v.validity !== null && v.validity[i] === 0 ? EMPTY_BYTES : d[i]!)), error = utf8Error(Buffer.concat(all));
+  if (error !== '') return arrowErr(`Invalid argument error: Encountered non UTF-8 data: ${error}`);
+  let at = 0; // a character goes on in the next value
+  for (const b of all) { if (b.length > 0 && b[0]! >> 6 === 2) break; at += b.length; }
+  return arrowErr(`Invalid argument error: Split UTF-8 codepoint at offset ${at}`);
 }
 
 const TRUE = new Set(['t', 'tr', 'tru', 'true', 'y', 'ye', 'yes', 'on', '1']);
@@ -326,13 +348,7 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
 function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
   const f = v.type, n = v.length, valid = v.validity;
   const val = (i: number): number | bigint => v.get(i) as number | bigint;
-  const over = (x: Raw, m: bigint): Error => {
-    if (t.kind !== 'Timestamp' || (f.kind !== 'Date32' && f.kind !== 'Date64' && f.kind !== 'Timestamp')) return arrowErr(`Arithmetic overflow: Overflow happened on: ${String(x)} * ${m}`);
-    // DataFusion checks the smallest value of the column first, then the largest.
-    let lo = x as number | bigint, hi = lo;
-    for (let i = 0; i < n; i++) if (v.isValid(i)) { const y = val(i); if (y < lo) lo = y; if (y > hi) hi = y; }
-    return execErr(`Cannot cast ${typeToString(f)} value ${BigInt(lo) * m < I64_MIN || BigInt(lo) * m > I64_MAX ? lo : hi} to Timestamp(${{ Second: 's', Millisecond: 'ms', Microsecond: 'us', Nanosecond: 'ns' }[t.unit]}): converted value exceeds the representable i64 range`);
-  };
+  const over = (x: Raw, m: bigint): Error => arrowErr(`Arithmetic overflow: Overflow happened on: ${String(x)} * ${m}`);
   /** Multiplies ticks up or divides them down (toward zero). */
   const rescale = (x: number | bigint, from: bigint, to: bigint): number | bigint | undefined => {
     if (from === to) return x;

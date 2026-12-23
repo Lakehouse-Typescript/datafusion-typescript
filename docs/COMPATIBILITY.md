@@ -7,7 +7,13 @@ The yardstick is Apache DataFusion **56.0.0**: its own test suite, and its Pytho
 DataFusion checks its SQL with `sqllogictest` files: statements with their expected rows, plans and error messages.
 `npm run slt` runs the same files against this engine, unchanged. Results have to be the same text, plans the same plan.
 
-<!-- slt -->
+| Records | outside `spark/`, 301 files | `spark/`, 299 files |
+| --- | --- | --- |
+| Rows of queries | 12,994 of 12,998 | <!-- spark --> |
+| Statements | 11,119 of 11,119 | |
+| `EXPLAIN` plans | 2,232 of 2,232 | |
+| Errors of queries | 889 of 900 | |
+| Errors of statements | 716 of 717 | |
 
 What is left:
 
@@ -38,7 +44,7 @@ settings about Tokio's threads have no effect.
 
 **`SHOW FUNCTIONS`** lists the same functions with descriptions in other words.
 
-**Spark functions** (`dialect: 'spark'`): `weekday` of a day outside the calendar of chrono is NULL and not 0, `collect_set`
+**Spark functions** (`functions: 'spark'`): `weekday` of a day outside the calendar of chrono is NULL and not 0, `collect_set`
 may give its values in another order.
 
 ## Not there

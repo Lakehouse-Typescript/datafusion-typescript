@@ -174,8 +174,20 @@ const zeroArgs = (s: TypeSignature): boolean => (s.kind === 'exact' ? s.types.le
 const wellSupported = (s: TypeSignature): boolean => (s.kind === 'oneOf' ? s.options.every(wellSupported) : ['userDefined', 'numeric', 'string', 'coercible', 'any', 'nullary', 'comparable'].includes(s.kind));
 const same = (a: readonly DataType[], b: readonly DataType[]): boolean => a.length === b.length && a.every((t, i) => typeEquals(t, b[i]!));
 
+/** The last answers for each function: planning asks for the same call many times. */
+const answers = new WeakMap<Callable, { readonly from: readonly DataType[]; readonly to: DataType[] }[]>();
 /** The argument types a call will really use, or an error in DataFusion's wording. */
 export function coerceArguments(f: Callable, types: readonly DataType[]): DataType[] {
+  if (f.coerceTypes !== undefined) return coerce(f, types);
+  let known = answers.get(f);
+  if (known === undefined) answers.set(f, (known = []));
+  const hit = known.find((x) => same(x.from, types));
+  if (hit !== undefined) return [...hit.to];
+  const to = coerce(f, types);
+  if (known.unshift({ from: [...types], to }) > 8) known.pop();
+  return [...to];
+}
+function coerce(f: Callable, types: readonly DataType[]): DataType[] {
   const s = f.signature.types;
   if (types.length === 0 && s.kind !== 'userDefined') {
     if (zeroArgs(s)) return [];

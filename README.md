@@ -155,7 +155,7 @@ aggregates that need more than the limit move data to temporary files. Every err
 
 `SessionContext` has a `close()` method that stops its queries, and works with `await using`.
 
-`new SessionContext({ dialect: 'spark' })` adds functions that behave as in Apache Spark.
+`new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark.
 
 ## Command line
 
@@ -174,6 +174,8 @@ It has the options and commands of `datafusion-cli`. The installed command is ca
 - `datafusion-typescript/engine` has plans, operators and catalogs for those who extend the engine.
 - [How close it is to the original](docs/COMPATIBILITY.md), [how fast it is](docs/BENCHMARKS.md), and
   [how it is put together](docs/ARCHITECTURE.md).
+- To compare random queries with the Python package `datafusion` 56 (and `pyarrow`), in a checkout of the repository:
+  `DATAFUSION_PYTHON=/path/to/python SEEDS=1-1000 node --test test/fuzz/queries.test.ts`.
 
 ## License
 

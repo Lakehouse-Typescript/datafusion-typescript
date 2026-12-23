@@ -2,7 +2,7 @@ import { DataType as D, type DataType, type DecimalType, isDecimal, isFloat, isI
 import { Vector, Scalar, type Datum, type BigData, type WideData, type NumData, allocBig, allocNum, andValidity, storageOf, isBig, type Raw } from './vector.ts';
 import { compile, cls } from '../util/specialize.ts';
 import { MAX_SAFE, I64_MAX, I64_MIN, f16round, norm, pow10, pow10n } from '../util/num.ts';
-import { arrowErr, internalErr } from '../util/errors.ts';
+import { arrowErr, internalErr, planErr } from '../util/errors.ts';
 import { IntervalValue, MAX_DAY, MIN_DAY, addMonthsToDays, getZone, localToOffset, floorDivBig, NS_PER_SEC, NS_PER_DAY } from '../util/time.ts';
 import { arithmeticType, type Operator } from './coercion.ts';
 
@@ -385,8 +385,10 @@ export function negate(v: Datum): Datum {
   return new Vector(t, n, out, v.validity);
 }
 
+const KERNELS = { '&': 'bitwise_and', '|': 'bitwise_or', '^': 'bitwise_xor', '>>': 'bitwise_shift_right', '<<': 'bitwise_shift_left' };
 /** Bitwise operators on integers of one type. */
 export function bitwise(op: '&' | '|' | '^' | '>>' | '<<', l: Datum, r: Datum, n: number): Datum {
+  if (l.type.kind === 'Dictionary') throw planErr(`Data type ${typeToString(l.type)} not supported for binary operation '${KERNELS[op]}${l instanceof Vector && r instanceof Scalar ? '_scalar' : ''}' on dyn arrays`);
   if ((l instanceof Scalar && l.isNull) || (r instanceof Scalar && r.isNull)) return Scalar.null(l.type.kind === 'Null' ? r.type : l.type);
   if (l instanceof Scalar && r instanceof Scalar) return Scalar.fromVector(bitwise(op, l.toVector(1), r, 1) as Vector, 0);
   if (l instanceof Vector) l = l.plain();

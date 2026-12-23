@@ -203,7 +203,10 @@ test('array_any_value, array_min and array_max', () => {
   is(run('array_min', f), [1, -0, -0]);
   is(run('array_max', col('List(Utf8)', [['b', 'é', 'a']])), ['é']);
   is(run('array_min', col('List(List(Int64))', [[[1, 2], [0, 5], null]])), [[0, 5]]);
-  is(run('array_max', col('List(Struct("a": Int64))', [[{ a: 1 }, { a: null }]])), [{ a: null }]);
+  // A null field makes structs neither greater nor less, so that the first one stays.
+  const s = col('List(Struct("a": Int64))', [[{ a: 1 }, { a: null }], [{ a: null }, { a: 1 }], [{ a: 1 }, { a: null }, { a: 2 }]]);
+  is(run('array_max', s), [{ a: 1 }, { a: null }, { a: 2 }]);
+  is(run('array_min', s), [{ a: 1 }, { a: null }, { a: 1 }]);
   fails('array_max does not support type Null', 'array_max', NULL);
 });
 

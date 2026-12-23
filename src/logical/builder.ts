@@ -6,7 +6,7 @@ import { DataFusionError, planErr, schemaErr } from '../util/errors.ts';
 import { determinedBy } from './deps.ts';
 import {
   AliasExpr, type AggregateExpr, BetweenExpr, BinaryExpr, ColumnExpr, type Expr, InListExpr, InSubqueryExpr, LikeExpr, PlaceholderExpr, ScalarFnExpr, SetComparisonExpr, type SortKey, type SubqueryPlan, SortKey as Key,
-  type WildcardExpr, type WindowExpr, type WildcardOptions, columnsOf, conjuncts, exprEquals, exprKey, mapDown, mapUp, walk,
+  type WildcardExpr, type WindowExpr, type WildcardOptions, columnsOf, conjuncts, exprEquals, exprKey, mapDown, mapUp, some, walk,
 } from './expr.ts';
 import {
   Aggregate, type AsOfMatch, AsOfJoin, Distinct, DistinctOn, Filter, Join, type JoinPair, type JoinType, type LogicalPlan, Projection, RecursiveQuery, Sort, SubqueryAlias, TableScan, Union, Window, passthrough, subqueriesOf,
@@ -56,14 +56,13 @@ export class Normalizer {
   private readonly plan: LogicalPlan;
   private levels: readonly (readonly DFSchema[])[] | null = null;
   constructor(plan: LogicalPlan) { this.plan = plan; }
-  column(c: ColumnExpr): ColumnExpr {
-    if (c.relation !== null) return c;
-    if (this.levels === null) {
-      const p = this.plan, inner = p.kind === 'window' || p.kind === 'projection' || p.kind === 'aggregate' || p.kind === 'unnest' || p.kind === 'join' || p.kind === 'asofJoin';
-      this.levels = [[p.schema], inner ? p.inputs().map((i) => i.schema) : []];
-    }
-    return normalizeColumn(c, this.levels, usingColumns(this.plan));
+  private seen(): readonly (readonly DFSchema[])[] {
+    const p = this.plan, inner = p.kind === 'window' || p.kind === 'projection' || p.kind === 'aggregate' || p.kind === 'unnest' || p.kind === 'join' || p.kind === 'asofJoin';
+    return (this.levels ??= [[p.schema], inner ? p.inputs().map((i) => i.schema) : []]);
   }
+  /** Whether all columns of an expression can be found. */
+  finds(e: Expr): boolean { return !some(e, (c) => c.kind === 'column' && c.relation === null && !this.seen().some((l) => l.some((s) => s.matching(null, c.name).length > 0))); }
+  column(c: ColumnExpr): ColumnExpr { return c.relation !== null ? c : normalizeColumn(c, this.seen(), usingColumns(this.plan)); }
   expr(e: Expr): Expr { return mapColumns(e, (c) => this.column(c)); }
   sort(k: SortKey): SortKey { return k.withExpr(this.expr(k.expr)); }
 }
@@ -200,6 +199,7 @@ function sortsByOutput(keys: readonly SortKey[], p: LogicalPlan): SortKey[] {
   return keys.map((k) => k.withExpr(mapUp(k.expr, (e) => {
     const hit = byKey.get(exprKey(e));
     if (hit !== undefined) return outputColumn(hit);
+    if (!n.finds(e)) return e;
     let m: Expr;
     try { m = n.expr(e); } catch { return e; }
     const found = byKey.get(exprKey(new ColumnExpr(null, m.schemaName())));

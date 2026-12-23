@@ -44,6 +44,17 @@ export abstract class PlanBase {
   fingerprint(): string {
     return (this.print ??= `${this.kind}(${this.identity()}|${this.expressions().map(exprKey).join(',')}|${this.inputs().map((p) => p.fingerprint()).join(',')})`);
   }
+  private nested: readonly SubqueryPlan[] | null = null;
+  private below: boolean | null = null;
+  subqueries(): readonly SubqueryPlan[] {
+    if (this.nested === null) {
+      const out: SubqueryPlan[] = [];
+      for (const e of this.expressions()) walk(e, (x) => { if ('subquery' in x) out.push(x.subquery); });
+      this.nested = out.length === 0 ? NO_QUERIES : out;
+    }
+    return this.nested;
+  }
+  anySubqueries(): boolean { return (this.below ??= this.subqueries().length > 0 || this.inputs().some((p) => p.anySubqueries())); }
   /** The plan as indented text, one node a line. */
   displayIndent(withSchema = false): string {
     const out: string[] = [];
@@ -58,12 +69,11 @@ export abstract class PlanBase {
   toString(): string { return this.displayIndent(); }
 }
 export const schemaText = (s: DFSchema): string => s.fields.map(({ field: f }) => `${f.name}:${typeToString(f.type)}${f.nullable ? ';N' : ''}`).join(', ');
+const NO_QUERIES: readonly SubqueryPlan[] = [];
 /** Queries nested in the expressions of one node. */
-export function subqueriesOf(p: LogicalPlan): SubqueryPlan[] {
-  const out: SubqueryPlan[] = [];
-  for (const e of p.expressions()) walk(e, (x) => { if ('subquery' in x) out.push(x.subquery); });
-  return out;
-}
+export const subqueriesOf = (p: LogicalPlan): readonly SubqueryPlan[] => p.subqueries();
+/** Whether a plan has queries nested in expressions anywhere. */
+export const hasSubqueries = (p: LogicalPlan): boolean => p.anySubqueries();
 
 const fieldsOf = (es: readonly Expr[], s: DFSchema): QualifiedField[] => es.map((e) => qualifiedFieldOf(e, s));
 /** Position of the input column an expression passes through unchanged. */

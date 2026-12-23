@@ -30,6 +30,7 @@ const ranking = (name: string, type: typeof D.UInt64 | typeof D.Float64, descrip
   create: () => ({ evaluate(rows, from, to) { const out = new Float64Array(to - from); fill(rows, from, to, out); return new Vector(type, to - from, out); } }),
   ...(type === D.UInt64 ? { streams: true, lookahead: () => 0 } : {}),
   rises: name !== 'cume_dist',
+  usesPeers: name !== 'row_number',
   doc: { section: 'Ranking Functions', description, syntax: `${name}()` },
 });
 
@@ -50,6 +51,7 @@ const clampIndex = (n: bigint): number => Number(n > 4294967296n ? 4294967296n :
 
 const ntile: WindowFunction = {
   name: 'ntile',
+  usesPeers: false,
   signature: signature(sig.uniform(1, D.UInt64, D.UInt32, D.UInt16, D.UInt8, D.Int64, D.Int32, D.Int16, D.Int8)),
   returnField: (_, as) => new Field(as, D.UInt64, false),
   create(args) {
@@ -119,6 +121,7 @@ function shifted(args: WindowArgs, ahead: number, fallback: Scalar | null): Wind
 const shift = (name: 'lag' | 'lead', where: string): WindowFunction => {
   const f: WindowFunction = {
     name,
+    usesPeers: false,
     signature: signature(sig.oneOf(sig.any(1), sig.any(2), sig.any(3)), 'immutable', ['expr', 'offset', 'default']),
     returnField: (a, as) => (isNull(a[0]!.type) ? (a[2] ?? a[0]!) : a[0]!).withNullable(true).withName(as),
     create(args) {

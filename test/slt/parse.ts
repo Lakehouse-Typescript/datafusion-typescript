@@ -17,6 +17,8 @@ export interface SltRecord {
   readonly errorText: string | null;
   readonly count: number | null;
   readonly results: readonly string[];
+  /** Whether `results` has one value per line, not one row. */
+  readonly valuewise: boolean;
   readonly connection: string;
   /** For `control`: the words of the line. */
   readonly words: readonly string[];
@@ -24,8 +26,8 @@ export interface SltRecord {
 
 export function parseSlt(file: string, text: string = readFileSync(file, 'utf8')): SltRecord[] {
   const lines = text.split('\n'), out: SltRecord[] = [];
-  let i = 0, skip = false, connection = 'default';
-  const base = { types: '', sort: 'nosort' as const, label: '', error: null, errorText: null, count: null, results: [], words: [] };
+  let i = 0, skip = false, connection = 'default', valuewise = false;
+  const base = { types: '', sort: 'nosort' as const, label: '', error: null, errorText: null, count: null, results: [], valuewise: false, words: [] };
   const sqlLines = (): string => { const s: string[] = i < lines.length ? [lines[i++]!] : []; while (i < lines.length && lines[i]!.trim() !== '' && lines[i] !== '----') s.push(lines[i++]!); return s.join('\n'); };
   /** Message lines after `----`, up to two blank lines. */
   const errorBlock = (): string | null => {
@@ -39,7 +41,7 @@ export function parseSlt(file: string, text: string = readFileSync(file, 'utf8')
     const line = i + 1, raw = lines[i++]!, t = raw.trim();
     if (t === '' || t.startsWith('#')) { const m = /^# configMatrix:\s*(.*)$/.exec(t); if (m) out.push({ ...base, file, line, kind: 'control', sql: '', connection, words: ['configMatrix', m[1]!] }); continue; }
     const words = t.split(/\s+/), w = words[0]!;
-    const add = (r: Partial<SltRecord> & { kind: SltRecord['kind']; sql: string }): void => { if (!skip) out.push({ ...base, file, line, connection, ...r }); skip = false; connection = 'default'; };
+    const add = (r: Partial<SltRecord> & { kind: SltRecord['kind']; sql: string }): void => { if (!skip) out.push({ ...base, valuewise, file, line, connection, ...r }); skip = false; connection = 'default'; };
     if (w === 'halt') break;
     else if (w === 'skipif') { if (words[1] === 'Datafusion' || words[1] === 'datafusion') skip = true; }
     else if (w === 'onlyif') { if (words[1]?.toLowerCase() !== 'datafusion') skip = true; }
@@ -58,7 +60,10 @@ export function parseSlt(file: string, text: string = readFileSync(file, 'utf8')
       const sort = words.slice(2).find((x) => x === 'rowsort' || x === 'valuesort') as 'rowsort' | undefined;
       add({ kind: 'query', sql, types: words[1] ?? '', sort: sort ?? 'nosort', label: words.slice(2).filter((x) => !/sort$/.test(x)).join(' '), results });
     } else if (w === 'system') { const sql = sqlLines(); add({ kind: 'system', sql }); }
-    else if (['control', 'hash-threshold', 'subtest', 'let', 'sleep', 'retry'].includes(w)) out.push({ ...base, file, line, kind: 'control', sql: '', connection, words });
+    else if (['control', 'hash-threshold', 'subtest', 'let', 'sleep', 'retry'].includes(w)) {
+      if (words[1] === 'resultmode') valuewise = words[2] === 'valuewise';
+      out.push({ ...base, file, line, kind: 'control', sql: '', connection, words });
+    }
     else throw new Error(`${file}:${line}: unknown record ${t}`);
   }
   return out;

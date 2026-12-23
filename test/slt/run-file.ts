@@ -1,7 +1,7 @@
 /* Runs one sqllogictest file, record by record. */
 import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import type { RecordBatch } from '../../src/arrow/batch.ts';
 import { DataFusionError } from '../../src/util/errors.ts';
 import type { Engine } from '../../src/session/engine.ts';
@@ -53,7 +53,7 @@ async function runRecord(engine: Engine, r: SltRecord, spark: boolean, root: str
   if (types !== r.types) return fail(`column types: ours ${types}, theirs ${r.types}`);
   if (r.sort === 'rowsort') rows.sort((a, b) => { for (let i = 0; i < a.length; i++) { const x = Buffer.compare(Buffer.from(a[i]!), Buffer.from(b[i] ?? '')); if (x !== 0) return x; } return a.length - b.length; });
   else if (r.sort === 'valuesort') rows = rows.flat().sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map((v) => [v]);
-  const expected = r.results.map((l) => l.trimEnd()), actual = /^\d+ values hashing to /.test(expected[0] ?? '') ? [hashed(rows)] : rows.map((x) => x.join(' ').trimEnd());
+  const expected = r.results.map((l) => l.trimEnd()), actual = /^\d+ values hashing to /.test(expected[0] ?? '') ? [hashed(rows)] : r.valuewise ? rows.flat() : rows.map((x) => x.join(' ').trimEnd());
   if (matches(actual, expected)) return { reason: null, crash: false };
   const some = (l: readonly string[]): string => l.slice(0, 60).join('\n') + (l.length > 60 ? `\n… ${l.length - 60} more` : '');
   return fail(`first difference: ${first(actual, expected)}\n-- ours:\n${some(actual)}\n-- theirs:\n${some(expected)}`);
@@ -65,7 +65,7 @@ function hashed(rows: readonly (readonly string[])[]): string {
 }
 const kindOf = (r: SltRecord): Kind => (r.error !== null ? (r.kind === 'query' ? 'queryError' : 'statementError') : r.kind === 'statement' ? 'statement' : /^\s*(--.*\n\s*)*explain/i.test(r.sql) ? 'explain' : 'result');
 
-/** `base` is DataFusion's `datafusion/sqllogictest` folder, which must be the working directory; `file` is relative to its `test_files`. */
+/** `base` is DataFusion's `datafusion/sqllogictest` folder, which must be the working directory; `file` is relative to its `test_files`, or the whole path of another file. */
 export async function runFile(base: string, file: string, options: { readonly limitMs?: number; readonly lines?: ReadonlySet<number> } = {}): Promise<Outcome[]> {
   const records = parseSlt(resolve(base, 'test_files', file)), spark = file.startsWith('spark/'), root = dirname(dirname(resolve(base))).replace(/^\//, '');
   let configs: [string, string][][] = [[]];
@@ -75,9 +75,11 @@ export async function runFile(base: string, file: string, options: { readonly li
   }
   const worst = new Map<SltRecord, Outcome>();
   for (const config of configs) {
-    const scratch = resolve(base, 'test_files/scratch', basename(file, '.slt'));
-    rmSync(scratch, { recursive: true, force: true });
-    mkdirSync(scratch, { recursive: true });
+    if (!isAbsolute(file)) {
+      const scratch = resolve(base, 'test_files/scratch', basename(file, '.slt'));
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+    }
     const context = await testContext(file);
     try {
       const engines = new Map<string, Engine>([['default', context.engine]]);
@@ -87,7 +89,7 @@ export async function runFile(base: string, file: string, options: { readonly li
         let engine = engines.get(r.connection);
         if (engine === undefined) engines.set(r.connection, (engine = (await testContext(file)).engine));
         const { reason, crash } = await runRecord(engine, r, spark, root, AbortSignal.timeout(options.limitMs ?? 20_000));
-        const at = `${r.file.slice(r.file.indexOf('test_files/') + 11)}:${r.line}`, had = worst.get(r);
+        const at = `${r.file.replace(/^.*?\/(test_files|data\/sqlite)\//, '')}:${r.line}`, had = worst.get(r);
         if (had === undefined || (had.reason === null && reason !== null)) worst.set(r, { at, kind: kindOf(r), sql: r.sql, crash, reason: reason !== null && config.length > 0 ? `[${config.map((c) => c.join('=')).join(', ')}]\n${reason}` : reason });
       }
     } finally { context.close(); }
