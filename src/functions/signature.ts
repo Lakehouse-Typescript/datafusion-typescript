@@ -168,7 +168,21 @@ export function signatureText(s: TypeSignature): string {
   }
 }
 
-export interface Callable { readonly name: string; readonly signature: Signature; coerceTypes?(types: readonly DataType[]): DataType[] }
+export interface Callable {
+  readonly name: string;
+  readonly signature: Signature;
+  /** Functions of the program name one type for each argument, but take what can be turned into it without a loss, or else with an error. */
+  readonly lenient?: boolean;
+  coerceTypes?(types: readonly DataType[]): DataType[];
+}
+/** The type an argument of a function of the program turns into, or null if it does not fit. */
+function fittedFrom(into: DataType, from: DataType): DataType | null {
+  // The function gets a point in time, whatever the zone.
+  if (into.kind === 'Timestamp' && from.kind === 'Timestamp') return D.Timestamp(into.unit, from.tz);
+  if (isInteger(from) ? isNumeric(into) : (isFloat(into) && isNumeric(from)) || (isDecimal(into) && isDecimal(from))) return into;
+  if (isString(from) && ['Timestamp', 'Date32', 'Date64', 'Time32', 'Time64'].includes(into.kind)) return into;
+  return coercedFrom(into, from);
+}
 
 const zeroArgs = (s: TypeSignature): boolean => (s.kind === 'exact' ? s.types.length === 0 : s.kind === 'nullary' ? true : s.kind === 'oneOf' ? s.options.some(zeroArgs) : false);
 const wellSupported = (s: TypeSignature): boolean => (s.kind === 'oneOf' ? s.options.every(wellSupported) : ['userDefined', 'numeric', 'string', 'coercible', 'any', 'nullary', 'comparable'].includes(s.kind));
@@ -202,7 +216,7 @@ function coerce(f: Callable, types: readonly DataType[]): DataType[] {
     for (const v of valid) {
       if (v.length !== types.length) continue;
       const out: DataType[] = [];
-      for (let i = 0; i < v.length; i++) { const c = typeEquals(v[i]!, types[i]!) ? types[i]! : coercedFrom(v[i]!, types[i]!); if (c === null) break; out.push(c); }
+      for (let i = 0; i < v.length; i++) { const c = typeEquals(v[i]!, types[i]!) ? types[i]! : (f.lenient === true ? fittedFrom : coercedFrom)(v[i]!, types[i]!); if (c === null) break; out.push(c); }
       if (out.length === v.length) return out;
     }
   }

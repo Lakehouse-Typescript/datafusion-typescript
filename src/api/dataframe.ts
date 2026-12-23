@@ -1,7 +1,7 @@
 /* Queries, built step by step. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { castVector } from '../arrow/cast.ts';
-import { DataType, Field, Schema, type Typed, isBinary, isList, isNumeric } from '../arrow/datatype.ts';
+import { DataType, Field, Schema, type Typed, isBinary, isList, isNumeric, isString, valueType } from '../arrow/datatype.ts';
 import { formatValue } from '../arrow/display.ts';
 import type { Raw } from '../arrow/vector.ts';
 import { Vector, concat } from '../arrow/vector.ts';
@@ -310,7 +310,14 @@ export class DataFrame<T extends object = Row> {
     const type = oneOf('how', how, JOINS), both = !/(semi|anti)$/i.test(how), names = typeof on === 'function' ? [] : typeof on === 'string' ? [on] : (on as readonly string[]), shared = new Set(names);
     if (typeof on !== 'function' && names.length === 0) throw planErr('A join needs a column in on, or a condition. For every row with every other, use crossJoin()');
     let l = this.plan, r = planOf(right);
-    if (typeof on !== 'function') { this.named(names); right.named(names); }
+    if (typeof on !== 'function') {
+      this.named(names); right.named(names);
+      const kind = (t: DataType): string | null => { const v = valueType(t); return isString(v) ? 'text' : isNumeric(v) ? 'a number' : null; };
+      for (const n of names) {
+        const a = kind(this.schema.field(n)!.type), b = kind(right.schema.field(n)!.type);
+        if (a !== null && b !== null && a !== b) throw planErr(`Column ${JSON.stringify(n)} is ${a} on the left of the join and ${b} on the right. Cast one of them first, as in withColumns((c) => ({ ${n}: c.${n}.cast(DataType.${a === 'text' ? 'Utf8' : 'Int64'}) })) on the right`);
+      }
+    }
     if (both && suffix !== '') {
       const taken = new Set(this.schema.names()), clash = r.schema.fields.filter(({ field: { name } }) => taken.has(name) && !shared.has(name));
       if (clash.length > 0) r = plans.project(r, plans.columnsIn(r.schema).map((c) => (taken.has(c.name) && !shared.has(c.name) ? new AliasExpr(c, c.name + suffix) : c)));
@@ -441,8 +448,14 @@ export class DataFrame<T extends object = Row> {
   private head(limit: number): DataFrame<T> { return this.plan.kind === 'explain' || this.plan.kind === 'analyze' ? this : this.limit(limit); }
   /** Runs the query and gives the first rows as a table of text. */
   async toText(limit = 20, options: RunOptions = {}): Promise<string> { const some = this.head(limit); return formatTable(await some.collect(options), some.schema, this.host.engine.state.config); }
-  /** Runs the query and prints the first rows. */
-  async show(limit = 20, options: RunOptions = {}): Promise<void> { console.log(await this.toText(limit, options)); }
+  /** Runs the query and prints the first rows, and says so if there are more. */
+  async show(limit = 20, options: RunOptions = {}): Promise<void> {
+    const some = this.head(limit + 1), batches = await some.collect(options), more = batches.reduce((n, b) => n + b.numRows, 0) > limit;
+    if (!more) { console.log(formatTable(batches, some.schema, this.host.engine.state.config)); return; }
+    let left = limit;
+    const shown = batches.map((b) => { const part = b.slice(0, Math.min(left, b.numRows)); left -= part.numRows; return part; });
+    console.log(`${formatTable(shown, some.schema, this.host.engine.state.config)}\nThere are more rows than the ${limit} shown.`);
+  }
   /** Runs the query and keeps the rows in memory for queries that build on the result. */
   async cache(options: RunOptions = {}): Promise<DataFrame<T>> {
     const parts = await this.host.engine.partitions(await this.physical(this.plan), { signal: this.signal(options) }), names = this.plan.schema.fields.map((_, i) => `c${i}`);

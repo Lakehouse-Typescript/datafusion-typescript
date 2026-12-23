@@ -42,6 +42,8 @@ export interface ScalarFunction {
   readonly name: string;
   readonly aliases?: readonly string[];
   readonly signature: Signature;
+  /** For functions of the program: arguments may have any type that turns into the wanted one, such as whole numbers of any size. */
+  readonly lenient?: boolean;
   /** For signatures declared `userDefined`: the types the arguments must be cast to. */
   coerceTypes?(types: readonly DataType[]): DataType[];
   /** Type of the result, given the coerced arguments. */

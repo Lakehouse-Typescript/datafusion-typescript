@@ -174,7 +174,7 @@ export const inferType = (values: ArrayLike<unknown> & Iterable<unknown>, name: 
   return typeFor(g, () => bigRange(values));
 };
 
-const wrong = (v: unknown, t: DataType, path: string): Error => schemaErr(`${path} should hold ${typeToString(t)} but has ${v === null ? 'null' : typeof v === 'object' ? `a ${v.constructor?.name ?? 'object'}` : `the ${typeof v} ${typeof v === 'string' ? quoted(v) : String(v)}`}`);
+const wrong = (v: unknown, t: DataType, path: string): Error => schemaErr(`${path} should hold ${typeToString(t)} but has ${v === null ? 'null' : v instanceof Date && Number.isNaN(v.getTime()) ? 'an invalid Date' : typeof v === 'object' ? `a ${v.constructor?.name ?? 'object'}` : `the ${typeof v} ${typeof v === 'string' ? quoted(v) : String(v)}`}`);
 /** Text that the engine reads as a value of the type. */
 function asText(v: unknown, t: DataType, path: string): string {
   if (typeof v === 'string') return v;

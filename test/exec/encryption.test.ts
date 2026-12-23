@@ -39,7 +39,7 @@ test('tables with keys encrypt what is inserted', async () => {
   const d = scratch(), s = await sessionWith([`CREATE EXTERNAL TABLE t (i BIGINT, x DOUBLE, s VARCHAR) STORED AS PARQUET PARTITIONED BY (s) LOCATION '${d}/t/' OPTIONS (${list('encryption', { ...footer, 'column_key_as_hex::x': X })}, ${list('decryption', { ...footer, 'column_key_as_hex::x': X })})`, `INSERT INTO t SELECT * FROM ${ROWS}`]);
   assert.deepEqual(await lines(s, "SELECT count(*), sum(x) FROM t WHERE s = 's1' AND i > 50"), ['10 367.5']);
   for (const f of filesIn(`${d}/t`)) assert.match(f, /^s=s\d/);
-  assert.equal(await failure(s, table(`${d}/t/`, {}, 'u')), 'Parquet error: Parquet error: Parquet file has an encrypted footer but decryption properties were not provided');
+  assert.match(await failure(s, table(`${d}/t/`, {}, 'u')), /^Error when processing Parquet file .*\.parquet\ncaused by\nParquet error: Parquet error: Parquet file has an encrypted footer but decryption properties were not provided$/);
 });
 
 test('option names and values', async () => {

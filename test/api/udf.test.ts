@@ -105,3 +105,29 @@ test('functions replace built-in ones of their name in SQL', async () => {
   assert.deepEqual(await new SessionContext().sql("SELECT upper('a') AS u").first(), { u: 'A' });
   void col;
 });
+test('arguments turn into the declared types', async () => {
+  const ctx = new SessionContext(), df = ctx.fromRows([{ big: 5n, i: 7, x: 1.5, s: '2024-02-03', d: '12.5' }]);
+  const show = <const A extends D>(name: string, type: A) => { const u = udf({ name, args: [type], returns: D.Utf8, run: (v: unknown) => `${typeof v} ${v instanceof Date ? v.toISOString() : String(v)}` }); ctx.register(u); return u; };
+  const int = show('int', D.Int32), float = show('float', D.Float32), money = show('money', D.Decimal128(10, 2)), day = show('day', D.Date32), at = show('at', D.Timestamp('Millisecond', null));
+  // Plain values.
+  const one = async (e: Expr<string | null>): Promise<string | null> => (await df.select(() => ({ v: e })).toRows())[0]!.v;
+  assert.equal(await one(int(3)), 'number 3');
+  assert.equal(await one(float(1.5)), 'number 1.5');
+  assert.equal(await one(money(1.5)), 'string 1.50');
+  assert.equal(await one(money('1.5')), 'string 1.50');
+  assert.equal(await one(money(1)), 'string 1.00');
+  assert.equal(await one(day('2024-02-03')), 'object 2024-02-03T00:00:00.000Z');
+  assert.equal(await one(day(new Date('2024-02-03T10:00:00Z'))), 'object 2024-02-03T00:00:00.000Z');
+  assert.equal(await one(at(new Date('2024-02-03T10:00:00Z'))), 'object 2024-02-03T10:00:00.000Z');
+  assert.equal(await one(int(null)), null);
+  assert.throws(() => int(1.5), /Argument 1 of int should hold Int32 but has the number 1\.5/);
+  assert.throws(() => int(undefined as never), /undefined is not a value/);
+  assert.throws(() => day(new Date('x')), /Argument 1 of day should hold Date32 but has an invalid Date/);
+  // Columns, and SQL.
+  assert.deepEqual(await df.select((r) => ({ a: int(r.big), b: int(r.i), c: float(r.x), e: money(r.i) })).toRows(), [{ a: 'number 5', b: 'number 7', c: 'number 1.5', e: 'string 7.00' }]);
+  assert.deepEqual(await ctx.sql("SELECT int(5) AS a, money(3) AS b, day('2024-02-03') AS c, float(1) AS d").toRows(), [{ a: 'number 5', b: 'string 3.00', c: 'object 2024-02-03T00:00:00.000Z', d: 'number 1' }]);
+  await rejects(ctx.sql('SELECT int(5000000000)').toRows(), /Can't cast value 5000000000 to type Int32/, 'ARROW');
+  await rejects(ctx.sql('SELECT int(1.5)'), /coercion from Float64 to the signature Exact\(Int32\) failed/, 'PLAN');
+  const total = udaf({ name: 'total', args: [D.Int32], returns: D.Int64, init: () => 0, update: (n, x) => n + x, result: (n) => n });
+  assert.deepEqual(await ctx.fromRows([{ n: 1n }, { n: 2n }]).aggregate([], (r) => ({ t: total(r.n), five: total(5) })).toRows(), [{ t: 3, five: 10 }]);
+});

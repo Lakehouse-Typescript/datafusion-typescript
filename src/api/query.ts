@@ -2,7 +2,7 @@
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Typed } from '../arrow/datatype.ts';
 import type { Added, AsOfOptions, Chosen, Columns, CrossOptions, DataFrame, Either, ExplainOptions, Grouped, Joined, JoinedByName, JoinedOn, JoinKind, JoinOn, JoinOptions, JoinResult, ListName, Name, NeedsSuffix, Other, Renamed, RowIn, RunOptions, Selected, Selection, SortKeys, Unnested, WithoutNulls } from './dataframe.ts';
-import type { Expr, SortExpr } from './expr.ts';
+import { type Expr, type SortExpr, inspect } from './expr.ts';
 import type { ArrowWriteOptions, CsvWriteOptions, JsonWriteOptions, ParquetWriteOptions } from './files.ts';
 import type { Flat, Input, Members, Only, Row, RowOptions, RowsAs } from './types.ts';
 
@@ -25,6 +25,8 @@ export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> 
   then<A = DataFrame<T>, B = never>(done?: ((df: DataFrame<T>) => A | PromiseLike<A>) | null, failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> { return this.get().then(done, failed); }
   catch<B = never>(failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<DataFrame<T> | B> { return this.get().catch(failed); }
   finally(f?: (() => void) | null): Promise<DataFrame<T>> { return this.get().finally(f); }
+
+  [inspect](): string { return 'Query (await it for its DataFrame, or read its rows with toRows())'; }
 
   /** A method of the frame, once there is one. Queries among the arguments are awaited too. */
   private step(method: keyof DataFrame & string, ...args: readonly unknown[]): Query<any> {

@@ -106,7 +106,7 @@ test('row numbers and file names', async () => {
 
 test('files that are not Parquet files', async () => {
   const s = await sessionWith([`COPY (SELECT 1 AS a) TO '${dir}/x.csv'`]);
-  assert.match(await failure(s, `CREATE EXTERNAL TABLE bad STORED AS PARQUET LOCATION '${dir}/x.csv'`), /^Parquet error: |No files found/);
+  assert.match(await failure(s, `CREATE EXTERNAL TABLE bad STORED AS PARQUET LOCATION '${dir}/x.csv'`), /^Error when processing Parquet file .*x\.csv\ncaused by\nParquet error: .*Size is smaller than footer/);
 });
 
 test('a scan that is given up closes its file', async () => {

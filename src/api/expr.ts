@@ -296,7 +296,8 @@ export class Expr<out T = any> {
 /** The key for something to sort by. */
 export function sortKeyOf(k: Expr | SortExpr): SortKey { return k instanceof SortExpr ? k.key : new SortKey(k.node); }
 const isObject = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !(v instanceof Date) && !(v instanceof Uint8Array) && !(v instanceof Map);
-const hasExpr = (v: unknown): boolean => v instanceof Expr || (Array.isArray(v) ? v.some(hasExpr) : isObject(v) && Object.values(v).some(hasExpr));
+/** Whether a value is an expression or has some inside. */
+export const hasExpr = (v: unknown): boolean => v instanceof Expr || v instanceof SortExpr || v instanceof CaseBuilder || (Array.isArray(v) ? v.some(hasExpr) : isObject(v) && Object.values(v).some(hasExpr));
 /** Any value as a node of a logical plan. Plain values become literals. */
 export function toNode(v: unknown): Node {
   if (v instanceof Expr) return v.node;
@@ -305,9 +306,9 @@ export function toNode(v: unknown): Node {
   if (hasExpr(v)) return Array.isArray(v) ? new ScalarFnExpr(makeArray, v.map(toNode)) : new ScalarFnExpr(core('named_struct'), Object.entries(v as object).flatMap(([k, x]) => [literal(k), toNode(x)]));
   return literalNode(v);
 }
-export function literalNode(v: unknown, type?: DataType): LiteralExpr {
-  if (type !== undefined) return new LiteralExpr(Scalar.fromVector(encode(type, [v], 'A literal'), 0));
+export function literalNode(v: unknown, type?: DataType, what = 'A literal'): LiteralExpr {
   if (v === undefined) throw planErr('undefined is not a value for a query. Use null for a missing value');
+  if (type !== undefined) return new LiteralExpr(Scalar.fromVector(encode(type, [v], what), 0));
   if (v === null || typeof v !== 'object' || v instanceof Date || v instanceof Uint8Array) {
     if (typeof v === 'function' || typeof v === 'symbol') throw planErr(`A ${typeof v} is not a value for a query`);
     if (v instanceof Date && Number.isNaN(v.getTime())) throw planErr('An invalid Date is not a value for a query');

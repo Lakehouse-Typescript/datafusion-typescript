@@ -2,13 +2,13 @@
 import { DataType, Field, type ValueOf } from '../arrow/datatype.ts';
 import { type Datum, Scalar, Vector, toVector } from '../arrow/vector.ts';
 import type { TableProvider } from '../catalog/provider.ts';
-import { type Volatility, coerceArguments, sig, signature } from '../functions/signature.ts';
+import { type Volatility, sig, signature } from '../functions/signature.ts';
 import type { TableFunction } from '../functions/registry.ts';
 import type { Accumulator, AggregateFunction, FunctionDoc, FunctionSession, ScalarFunction, WindowFunction, WindowPartition } from '../functions/types.ts';
 import { perPartition } from '../functions/window.ts';
-import { AggregateExpr, ScalarFnExpr, WindowExpr } from '../logical/expr.ts';
+import { AggregateExpr, type Expr as Node, ScalarFnExpr, WindowExpr } from '../logical/expr.ts';
 import { DataFusionError, planErr } from '../util/errors.ts';
-import { Expr, type Operand, toNode } from './expr.ts';
+import { Expr, type Operand, hasExpr, literalNode, toNode } from './expr.ts';
 import { encode, vectorValues } from './rows.ts';
 import type { RowOptions, RowsAs } from './types.ts';
 
@@ -21,14 +21,14 @@ type Result<R extends DataType> = (unknown extends ValueOf<R> ? any : ValueOf<R>
 /** Row options, one by one: only so does the compiler see them before it looks at the function. */
 type Shown<I extends RowOptions['integers'], D extends RowOptions['decimals'], X extends RowOptions['dates']> = { readonly integers: I; readonly decimals: D; readonly dates: X };
 type Shows<I extends RowOptions['integers'], D extends RowOptions['decimals'], X extends RowOptions['dates']> = { readonly integers?: I; readonly decimals?: D; readonly dates?: X };
-type Operands<A extends Types> = { readonly [I in keyof A]: Operand<ValueOf<A[I]>> };
+type Operands<A extends Types> = { readonly [I in keyof A]: Operand<ValueOf<A[I]>> | null };
 
 /** What all kinds of functions have. */
 export interface FunctionInfo<A extends Types, R extends DataType> {
   /** Name in SQL. It should be in lower case, since SQL reads names without quotes that way. */
   readonly name: string;
   readonly aliases?: readonly string[] | undefined;
-  /** Types of the arguments. Others are converted if SQL allows it. */
+  /** Types of the arguments. Others are converted if that loses nothing: whole numbers of any size, text for a date. A number too large for its type is an error. */
   readonly args: A;
   /** Names of the arguments, for calls such as `f(width => 3)`. */
   readonly argNames?: readonly string[] | undefined;
@@ -45,25 +45,20 @@ export interface UserFunction<A extends Types, R extends DataType, F> {
 function documented(i: FunctionInfo<Types, DataType>): { readonly doc?: FunctionDoc } {
   return i.description === undefined ? {} : { doc: { description: i.description, syntax: `${i.name}(${(i.argNames ?? i.args.map((_, k) => `arg${k + 1}`)).join(', ')})` } };
 }
-/** Points in time are given to the function as a Date, so a timestamp can have any time zone. */
-function anyZone({ name, args }: FunctionInfo<Types, DataType>): (types: Types) => DataType[] {
-  const inZoneOf = (t: DataType, given: DataType | undefined): DataType => (t.kind === 'Timestamp' && given?.kind === 'Timestamp' ? DataType.Timestamp(t.unit, given.tz) : t);
-  return (types) => coerceArguments({ name, signature: signature(sig.exact(...args.map((t, i) => inZoneOf(t, types[i])))) }, types);
-}
-function common(i: FunctionInfo<Types, DataType>, volatility: Volatility): Pick<ScalarFunction, 'name' | 'aliases' | 'signature' | 'coerceTypes' | 'doc'> {
+function common(i: FunctionInfo<Types, DataType>, volatility: Volatility): Pick<ScalarFunction, 'name' | 'aliases' | 'signature' | 'lenient' | 'doc'> {
   if (i.name === '') throw planErr('A function needs a name');
   if (i.argNames !== undefined && i.argNames.length !== i.args.length) throw planErr(`${i.name} has ${i.args.length} arguments but ${i.argNames.length} names for them`);
-  const timed = i.args.some((t) => t.kind === 'Timestamp') ? anyZone(i) : null;
-  return { name: i.name, aliases: i.aliases ?? [], signature: signature(timed !== null ? sig.userDefined : i.args.length === 0 ? sig.nullary : sig.exact(...i.args), volatility, i.argNames), ...(timed !== null && { coerceTypes: timed }), ...documented(i) };
+  return { name: i.name, aliases: i.aliases ?? [], signature: signature(i.args.length === 0 ? sig.nullary : sig.exact(...i.args), volatility, i.argNames), lenient: true, ...documented(i) };
 }
 /** Says in which function an error happened. */
 function failed(name: string, e: unknown): unknown { return e instanceof DataFusionError ? e : new DataFusionError('EXTERNAL', `The function ${name} failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e }); }
-const callable = <A extends Types, R extends DataType, F extends { readonly name: string }>(definition: F, make: (args: readonly unknown[]) => Expr): UserFunction<A, R, F> => {
-  const f = (...args: readonly unknown[]): Expr => make(args);
+const callable = <A extends Types, R extends DataType, F extends { readonly name: string }>(definition: F, types: Types, make: (args: readonly Node[]) => Expr): UserFunction<A, R, F> => {
+  // Plain values get the type of their argument, so 1.5 can go where a Float32 or a Decimal is wanted, and text where a date is.
+  const f = (...args: readonly unknown[]): Expr => make(args.map((a, i) => (types[i] === undefined || hasExpr(a) ? toNode(a) : literalNode(a, types[i], `Argument ${i + 1} of ${definition.name}`))));
   Object.defineProperty(f, 'name', { value: definition.name, configurable: true });
   return Object.assign(f, { definition }) as unknown as UserFunction<A, R, F>;
 };
-const scalarCall = <A extends Types, R extends DataType>(d: ScalarFunction): UserFunction<A, R, ScalarFunction> => callable(d, (args) => new Expr(new ScalarFnExpr(d, args.map(toNode))));
+const scalarCall = <A extends Types, R extends DataType>(d: ScalarFunction, types: Types): UserFunction<A, R, ScalarFunction> => callable(d, types, (args) => new Expr(new ScalarFnExpr(d, args)));
 /** The rows in which every argument has a value. */
 function complete(vs: readonly Vector[], n: number): Uint8Array | null {
   let out: Uint8Array | null = null;
@@ -111,7 +106,7 @@ export function udf<const A extends Types, const R extends DataType, const N ext
       } catch (e) { throw failed(name, e); }
       return encode(returns, out, name);
     }),
-  });
+  }, options.args);
 }
 /** What a function that is awaited gets after its arguments. */
 export interface AsyncCallInfo { readonly signal: AbortSignal }
@@ -142,7 +137,7 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
       }
       return encode(returns, out, name);
     },
-  });
+  }, options.args);
 }
 /** Defines a function of whole columns, for `columnUdf`. */
 export interface ColumnUdfOptions<A extends Types, R extends DataType> extends FunctionInfo<A, R> {
@@ -161,7 +156,7 @@ export function columnUdf<const A extends Types, const R extends DataType>(optio
       if (r.length !== n) throw failed(name, new Error(`it returned ${r.length} values for ${n} rows`));
       return r instanceof Vector ? r : encode(returns, r, name);
     }),
-  });
+  }, options.args);
 }
 
 /** Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group. */
@@ -213,7 +208,7 @@ export function udaf<const A extends Types, const R extends DataType, S, const I
     };
   };
   const definition: AggregateFunction = { ...common(options, 'immutable'), returnType: () => returns, create, ...(state !== undefined && { stateTypes: () => [state] }) };
-  return callable(definition, (args) => new Expr(new AggregateExpr(definition, args.map(toNode))));
+  return callable(definition, options.args, (args) => new Expr(new AggregateExpr(definition, args)));
 }
 
 /** The rows a window function sees: one partition, in the order of the window. */
@@ -243,7 +238,7 @@ export function udwf<const A extends Types, const R extends DataType, const I ex
       return encode(returns, out, name);
     }),
   };
-  return callable(definition, (args) => new Expr(new WindowExpr({ window: definition }, args.map(toNode))));
+  return callable(definition, options.args, (args) => new Expr(new WindowExpr({ window: definition }, args)));
 }
 
 /** A function in FROM: `SELECT * FROM lines('a.txt')`. It gets the values of its arguments and returns a table, for example from `defineTable`. */
