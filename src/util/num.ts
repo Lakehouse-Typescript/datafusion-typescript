@@ -207,12 +207,5 @@ export function f16FromBits(b: number): number {
   if (e === 31) return m ? NaN : s * Infinity;
   return e === 0 ? s * m * 2 ** -24 : s * (1 + m / 1024) * 2 ** (e - 15);
 }
-/** Shortest text that reads back to the same half-precision value. */
-export function rustF16(v: number): string {
-  if (!Number.isFinite(v) || v === 0) return rustFloat(v);
-  for (let p = 1; p <= 6; p++) {
-    const s = Number(v.toPrecision(p));
-    if (f16round(s) === v) return rustFloat(s);
-  }
-  return rustFloat(v);
-}
+/** Rust prints a half-precision value as the single-precision number it equals. */
+export const rustF16 = (v: number): string => rustFloat(v, true);

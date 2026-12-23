@@ -1,16 +1,16 @@
 import { DataType as D, type DataType, type DecimalType, type StructType, type ListType, type MapType, type TimestampType, type TimeUnit, DECIMAL_MAX, isBinary, isDecimal, isFloat, isInteger, isList, isNumeric, isString, intWidth, typeEquals, typeToString } from './datatype.ts';
 import { Vector, Scalar, type Datum, type Raw, type NumData, allocNum, andValidity, elementField, encodeAs, storageOf, isBig, EMPTY_BYTES, NO_DATA } from './vector.ts';
 import { formatter, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
-import { castErr, arrowErr, planErr, DataFusionError } from '../util/errors.ts';
+import { castErr, execErr, arrowErr, planErr, DataFusionError } from '../util/errors.ts';
 import { MAX_SAFE, I64_MAX, I64_MIN, U64_MAX, decimalToFloat, divRoundHalfUp, f16round, floatToDecimal, formatDecimal, norm, parseDecimal, parseFloatStrict, parseInteger, pow10, pow10n, rustFloatDebug } from '../util/num.ts';
-import { IntervalValue, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, localToOffset, parseDate, parseInterval, parseTime, parseTimestamp, toNanos } from '../util/time.ts';
-import { TICK_NS, mapWide, overDict } from './arith.ts';
+import { IntervalValue, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, parseDate, parseInterval, parseTime, parseTimestamp, resolveLocal, toNanos } from '../util/time.ts';
+import { TICK_NS, decimalLimit, mapWide, overDict } from './arith.ts';
 import { canCast } from './coercion.ts';
 
 export interface CastOptions { /** Turn values that cannot be converted into nulls instead of failing. */ safe: boolean; format?: FormatOptions }
 const STRICT: CastOptions = { safe: false };
 
-const unsupported = (f: DataType, t: DataType): Error => castErr(`Casting from ${typeToString(f)} to ${typeToString(t)} not supported`);
+const unsupported = (f: DataType, t: DataType): Error => arrowErr(`Invalid argument error: ${isList(f) && !isList(t) ? `Cannot cast LIST to non-list data type ${typeToString(t)}` : `Casting from ${typeToString(f)} to ${typeToString(t)} not supported`}`);
 
 /** Converts every row through `f`; `undefined` marks a value that does not convert. */
 function each(v: Vector, t: DataType, opts: CastOptions, f: (x: Raw, i: number) => Raw | undefined, err: (x: Raw) => Error): Vector {
@@ -85,6 +85,9 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
     const w = intWidth(f) / 8;
     return each(v, t, opts, (x) => { const b = new Uint8Array(w); let y = BigInt.asUintN(w * 8, BigInt(x as number)); for (let i = 0; i < w; i++) { b[i] = Number(y & 255n); y >>= 8n; } return b; }, () => unsupported(f, t));
   }
+  // Numbers become timestamps and durations, and back, by way of Int64.
+  if (isNumeric(f) && f.kind !== 'Int64' && (t.kind === 'Timestamp' || t.kind === 'Duration')) return castVector(castVector(v, D.Int64, opts), t, opts);
+  if (isNumeric(t) && (f.kind === 'Timestamp' || f.kind === 'Duration')) return castVector(v.withType(D.Int64), t, opts);
   if (!canCast(f, t)) throw unsupported(f, t);
   if (f.kind === 'Boolean') { const out = allocNum(to, v.length); const s = v.data as Uint8Array; for (let i = 0; i < out.length; i++) out[i] = s[i]!; return new Vector(t, v.length, out, v.validity); }
   if (t.kind === 'Boolean') {
@@ -101,7 +104,7 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
 function numeric(v: Vector, t: DataType, opts: CastOptions): Vector {
   const f = v.type, n = v.length, src = v.data as NumData;
   if (isFloat(t)) {
-    if (isBig(v.data) && storageOf(f) === 'wide') { const o = allocNum(storageOf(t), n); const b = v.data as bigint[]; for (let i = 0; i < n; i++) o[i] = Number(b[i]!); return new Vector(t, n, o, v.validity); }
+    if (isBig(v.data) && storageOf(f) === 'wide') { const o = allocNum(storageOf(t), n); const b = v.data as bigint[]; for (let i = 0; i < n; i++) o[i] = t.kind === 'Float16' ? f16round(Number(b[i]!)) : Number(b[i]!); return new Vector(t, n, o, v.validity); }
     const o = allocNum(storageOf(t), n);
     if (t.kind === 'Float16') for (let i = 0; i < n; i++) o[i] = f16round(src[i]!);
     else if (isFloat(f)) o.set(src);
@@ -127,7 +130,7 @@ function numeric(v: Vector, t: DataType, opts: CastOptions): Vector {
   return new Vector(t, n, out, andValidity(valid, nulls));
 }
 
-function precisionError(t: DecimalType, v: bigint | number): Error {
+export function precisionError(t: DecimalType, v: bigint | number): Error {
   const m = pow10(t.precision) - 1n;
   return arrowErr(BigInt(v) > 0n
     ? `Invalid argument error: ${formatDecimal(v, t.scale)} is too large to store in a ${t.kind} of precision ${t.precision}. Max is ${formatDecimal(m, t.scale)}`
@@ -153,21 +156,26 @@ function toDecimal(v: Vector, t: DecimalType, opts: CastOptions): Vector {
       return undefined;
     }, (x) => castErr(`Cannot cast to ${t.kind}(${t.precision}, ${t.scale}). Overflowing on ${rustFloatDebug(x as number, f.kind !== 'Float64')}`));
   }
-  const from = isDecimal(f) ? f.scale : 0;
+  const from = isDecimal(f) ? f.scale : 0, whole = !isDecimal(f); // integers lose digits by truncation, decimals by rounding
   const up = t.scale - from;
   const lim = t.precision < 16 ? pow10n(t.precision) - 1 : MAX_SAFE;
   if (!isBig(v.data) || storageOf(f) !== 'wide') {
     const s = v.data as NumData, out = new Float64Array(n);
     let ok = Math.abs(up) <= 15;
     if (ok && up >= 0) { const m = pow10n(up); for (let i = 0; i < n; i++) { const x = s[i]! * m; if (x > lim || x < -lim) { ok = false; break; } out[i] = x; } }
-    else if (ok) { const m = pow10n(-up), h = m / 2; for (let i = 0; i < n; i++) { const a = s[i]!, q = Math.trunc(a / m), r = a - q * m; const x = r >= h ? q + 1 : r <= -h ? q - 1 : q; if (x > lim || x < -lim) { ok = false; break; } out[i] = x + 0; } }
+    else if (ok) { const m = pow10n(-up), h = m / 2; for (let i = 0; i < n; i++) { const a = s[i]!, q = Math.trunc(a / m), r = a - q * m; const x = whole ? q : r >= h ? q + 1 : r <= -h ? q - 1 : q; if (x > lim || x < -lim) { ok = false; break; } out[i] = x + 0; } }
     if (ok) return new Vector(t, n, out, v.validity);
   }
   const max = pow10(t.precision);
   return each(v, t, opts, (x) => {
     const b = BigInt(x as number);
-    const y = up >= 0 ? b * pow10(up) : divRoundHalfUp(b, pow10(-up));
-    if (y >= max || y <= -max) { if (opts.safe) return undefined; throw precisionError(t, y); }
+    const y = up >= 0 ? b * pow10(up) : whole ? b / pow10(-up) : divRoundHalfUp(b, pow10(-up));
+    if (y >= max || y <= -max) {
+      if (opts.safe) return undefined;
+      const lim = decimalLimit(t), over = (z: bigint): boolean => z > lim || z < -lim - 1n;
+      if (!over(y)) throw precisionError(t, y);
+      throw whole && up > 0 && !over(b) ? arrowErr(`Arithmetic overflow: Overflow happened on: ${b} * ${pow10(up)}`) : castErr(`Cannot cast to ${t.kind}(${t.precision}, ${t.scale}). Overflowing on ${b}`);
+    }
     return norm(y);
   }, () => unsupported(f, t));
 }
@@ -272,9 +280,17 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
       if (p !== null) return typeof p === 'string' ? undefined : p.sec * 1000 + Math.floor(p.nanos / 1e6);
       const y = parseDate(s); return y === null ? undefined : y * 86400000;
     }, fail);
-    case 'Time32': case 'Time64': { const ns = TICK_NS[t.unit]; return each(v, t, opts, (x) => { const r = parseTime(x as string); if (r !== null) return norm(r / ns); const i = parseInteger(x as string); return i === null ? undefined : i; }, fail); }
+    case 'Time32': case 'Time64': { const ns = TICK_NS[t.unit]; return each(v, t, opts, (x) => { const r = parseTime(x as string); if (r !== null) return norm(r / ns); const i = parseInteger(x as string); return i === null || !fitsInt(t.kind === 'Time32' ? D.Int32 : D.Int64, i) ? undefined : i; }, fail); }
     case 'Timestamp': return each(v, t, opts, (x) => norm(textToTicks(x as string, t.unit, t.tz)), fail);
-    case 'Duration': return each(v, t, opts, (x) => { const r = parseInteger(x as string); return r === null ? undefined : I64S(BigInt(r)); }, fail);
+    case 'Duration': return each(v, t, opts, (x) => {
+      const r = parseInteger(x as string);
+      if (r !== null) return fitsInt(D.Int64, r) ? r : undefined;
+      let iv: IntervalValue;
+      try { iv = parseInterval(x as string, t.unit); } catch { return undefined; }
+      if (iv.months !== 0) { if (opts.safe) return undefined; throw arrowErr('Compute error: Cannot convert interval containing non-zero months to duration'); }
+      const ns = BigInt(iv.days) * NS_PER_DAY + iv.nanos;
+      return ns > I64_MAX || ns < I64_MIN ? undefined : norm(ns / TICK_NS[t.unit]);
+    }, fail);
     case 'Interval': return each(v, t, opts, (x) => {
       const iv = parseInterval(x as string, t.unit === 'YearMonth' ? 'Year' : t.unit === 'DayTime' ? 'Day' : 'Month');
       if (t.unit === 'MonthDayNano') return iv;
@@ -294,7 +310,13 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
 function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
   const f = v.type, n = v.length, valid = v.validity;
   const val = (i: number): number | bigint => v.get(i) as number | bigint;
-  const over = (x: Raw, m: bigint): Error => arrowErr(`Arithmetic overflow: Overflow happened on: ${String(x)} * ${m}`);
+  const over = (x: Raw, m: bigint): Error => {
+    if (t.kind !== 'Timestamp' || (f.kind !== 'Date32' && f.kind !== 'Date64' && f.kind !== 'Timestamp')) return arrowErr(`Arithmetic overflow: Overflow happened on: ${String(x)} * ${m}`);
+    // DataFusion checks the smallest value of the column first, then the largest.
+    let lo = x as number | bigint, hi = lo;
+    for (let i = 0; i < n; i++) if (v.isValid(i)) { const y = val(i); if (y < lo) lo = y; if (y > hi) hi = y; }
+    return execErr(`Cannot cast ${typeToString(f)} value ${BigInt(lo) * m < I64_MIN || BigInt(lo) * m > I64_MAX ? lo : hi} to Timestamp(${{ Second: 's', Millisecond: 'ms', Microsecond: 'us', Nanosecond: 'ns' }[t.unit]}): converted value exceeds the representable i64 range`);
+  };
   /** Multiplies ticks up or divides them down (toward zero). */
   const rescale = (x: number | bigint, from: bigint, to: bigint): number | bigint | undefined => {
     if (from === to) return x;
@@ -311,33 +333,32 @@ function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
     case 'Timestamp': {
       if (t.kind === 'Timestamp') return tsToTs(v, f, t, opts, rescale);
       if (t.kind === 'Date32' || t.kind === 'Date64') {
-        const zone = f.tz === null ? null : getZone(f.tz), sec = NS_PER_SEC / TICK_NS[f.unit], day = DAY_IN(f.unit);
+        const zone = f.tz === null ? null : getZone(f.tz), sec = NS_PER_SEC / TICK_NS[f.unit], day = DAY_IN(f.unit), per = t.kind === 'Date32' ? 1 : 86400000;
         return map((x) => {
           if (typeof x === 'number') {
             let y = x;
             if (zone) y += zone.offsetAtUtc(Math.floor(x / Number(sec))) * Number(sec);
-            return t.kind === 'Date32' ? Math.floor(y / Number(day)) : Number(floorDivBig(BigInt(y) * TICK_NS[f.unit], 1_000_000n));
+            return Math.floor(y / Number(day)) * per;
           }
           let y = x;
           if (zone) y += BigInt(zone.offsetAtUtc(Number(floorDivBig(x, sec)))) * sec;
-          return t.kind === 'Date32' ? Number(floorDivBig(y, day)) : Number(floorDivBig(y * TICK_NS[f.unit], 1_000_000n));
+          return Number(floorDivBig(y, day)) * per;
         });
       }
       if (t.kind === 'Time32' || t.kind === 'Time64') {
         const zone = f.tz === null ? null : getZone(f.tz), sec = NS_PER_SEC / TICK_NS[f.unit], day = DAY_IN(f.unit), out = TICK_NS[t.unit];
         return map((x0) => { let x = BigInt(x0); if (zone) x += BigInt(zone.offsetAtUtc(Number(floorDivBig(x, sec)))) * sec; const r = x - floorDivBig(x, day) * day; return (r * TICK_NS[f.unit]) / out; });
       }
-      if (isNumeric(t)) return castVector(v.withType(D.Int64), t, opts);
       break;
     }
     case 'Date32':
       if (t.kind === 'Date64') return map((x) => (x as number) * 86400000);
-      if (t.kind === 'Timestamp') { const m = DAY_IN(t.unit); const r = new Vector(D.Timestamp(t.unit), n, v.data, valid); void r; const base = castDays(v, D.Timestamp(t.unit), m, opts, over); return castVector(base, t, opts); }
+      if (t.kind === 'Timestamp') { return castVector(castDays(v, D.Timestamp(t.unit), DAY_IN(t.unit), opts, over), t, opts); }
       if (isInteger(t)) return castVector(v.withType(D.Int32), t, opts);
       break;
     case 'Date64':
-      if (t.kind === 'Date32') return map((x) => Number(BigInt(x) / 86400000n));
-      if (t.kind === 'Timestamp') { const b = v.withType(D.Timestamp('Millisecond')); return castVector(b, t, opts); }
+      if (t.kind === 'Date32') return each(v, t, opts, (x) => { const d = Number(BigInt(x as number) / 86400000n); return fitsInt(D.Int32, d) ? d : undefined; }, (x) => castErr(`Cannot cast Date64 value ${String(x)} to Date32 without overflow`));
+      if (t.kind === 'Timestamp') return tsToTs(v, D.Timestamp('Millisecond'), t, opts, rescale);
       if (isInteger(t)) return castVector(v.withType(D.Int64), t, opts);
       break;
     case 'Time32': case 'Time64':
@@ -346,8 +367,7 @@ function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
       break;
     case 'Duration':
       if (t.kind === 'Duration') { const a = TICK_NS[f.unit], b = TICK_NS[t.unit]; return map((x) => rescale(x, a, b)); }
-      if (t.kind === 'Interval') return each(v, t, opts, (x) => new IntervalValue(0, 0, BigInt(x as number) * TICK_NS[f.unit]), () => unsupported(f, t));
-      if (isNumeric(t)) return castVector(v.withType(D.Int64), t, opts);
+      if (t.kind === 'Interval') return each(v, t, opts, (x) => { const ns = BigInt(x as number) * TICK_NS[f.unit]; return ns > I64_MAX || ns < I64_MIN ? undefined : new IntervalValue(0, 0, ns); }, (x) => arrowErr(`Compute error: Cannot cast to Interval(MonthDayNano). Overflowing on ${String(x)}`));
       break;
     case 'Interval':
       if (t.kind === 'Interval') return v.withType(t);
@@ -357,6 +377,7 @@ function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
       if (isNumeric(f)) {
         const i32 = t.kind === 'Date32' || t.kind === 'Time32' || t.kind === 'Interval';
         if (t.kind === 'Interval') return each(v, t, opts, (x) => new IntervalValue(x as number, 0, 0n), () => unsupported(f, t));
+        if (t.kind === 'Date64' && f.kind === 'Int32') return castVector(v.withType(D.Date32), t, opts);
         const w = castVector(v, i32 ? D.Int32 : D.Int64, opts);
         return w.withType(t);
       }
@@ -377,9 +398,7 @@ function tsToTs(v: Vector, f: TimestampType, t: TimestampType, opts: CastOptions
     const src = out;
     const g = (i: number): number | bigint | undefined => {
       const x = BigInt(src.get(i) as number);
-      const o = localToOffset(zone, Number(floorDivBig(x, per)), 'none');
-      if (o === null) { if (opts.safe) return undefined; throw castErr('Cannot cast timezone to different timezone'); }
-      return x - BigInt(o) * per;
+      return x - BigInt(resolveLocal(zone, Number(floorDivBig(x, per)))) * per;
     };
     out = opts.safe ? each(src, t, opts, (_, i) => { const r = g(i); return typeof r === 'bigint' ? norm(r) : r; }, () => unsupported(f, t)) : mapWide(t, n, src.validity, (i) => g(i)!);
   }
