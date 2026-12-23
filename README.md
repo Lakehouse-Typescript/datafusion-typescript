@@ -55,6 +55,8 @@ await ctx.registerCsv('first', 'data/first.csv');
 console.log(await ctx.sql('SELECT count(DISTINCT name) AS names FROM first').first()); // { names: 3 }
 ```
 
+With `new SessionContext({ filesAsTables: true })`, queries can name files directly: `SELECT * FROM 'data/events.parquet'`.
+
 `readParquet`, `readCsv`, `readJson`, `readArrow` and `readAvro` take a file, a folder, a pattern such as `logs/*.csv`, or a
 list of these; compressed files and Hive folders (`year=2026/month=1/…`) work as well. In SQL, `CREATE EXTERNAL TABLE`,
 `COPY … TO` and `INSERT INTO` do the same. Files that are not on the disk, such as objects in S3, can be read through a store

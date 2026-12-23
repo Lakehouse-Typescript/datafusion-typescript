@@ -179,16 +179,18 @@ export function typeEquals(a: DataType, b: DataType): boolean {
   }
 }
 
-/** Same type, ignoring nested field names, nullability and metadata. */
+/** Whether two types differ at most in the names and the metadata of their fields. */
 export function typeEquivalent(a: DataType, b: DataType): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind) return false;
+  const same = (x: Field, y: Field): boolean => x.nullable === y.nullable && typeEquivalent(x.type, y.type);
   switch (a.kind) {
-    case 'List': case 'LargeList': case 'ListView': case 'LargeListView': return typeEquivalent(a.item.type, (b as ListType).item.type);
-    case 'FixedSizeList': return a.size === (b as FixedSizeListType).size && typeEquivalent(a.item.type, (b as FixedSizeListType).item.type);
-    case 'Struct': { const o = b as StructType; return a.fields.length === o.fields.length && a.fields.every((f, i) => f.name === o.fields[i]!.name && typeEquivalent(f.type, o.fields[i]!.type)); }
-    case 'Map': return typeEquivalent(mapKeyType(a), mapKeyType(b as MapType)) && typeEquivalent(mapValueType(a), mapValueType(b as MapType));
+    case 'List': case 'LargeList': case 'ListView': case 'LargeListView': return same(a.item, (b as ListType).item);
+    case 'FixedSizeList': return a.size === (b as FixedSizeListType).size && same(a.item, (b as FixedSizeListType).item);
+    case 'Struct': { const o = b as StructType; return a.fields.length === o.fields.length && a.fields.every((f, i) => same(f, o.fields[i]!)); }
+    case 'Map': return a.sorted === (b as MapType).sorted && same(a.entries, (b as MapType).entries);
     case 'Dictionary': return typeEquivalent(a.key, (b as DictionaryType).key) && typeEquivalent(a.value, (b as DictionaryType).value);
+    case 'RunEndEncoded': return same(a.runEnds, (b as RunEndEncodedType).runEnds) && same(a.values, (b as RunEndEncodedType).values);
     default: return typeEquals(a, b);
   }
 }

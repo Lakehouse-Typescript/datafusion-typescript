@@ -160,7 +160,7 @@ class SessionSource implements PlanSource {
   constructor(state: SessionState, tables: ReadonlyMap<string, TableProvider>, parameters: Bindings | null) { this.state = state; this.tables = tables; this.parameters = parameters; }
   table(name: TableRef): TableProvider {
     const r = this.state.resolve(name), t = this.tables.get(r.toString());
-    if (t === undefined) throw planErr(`table '${r}' not found`);
+    if (t === undefined) throw planErr(`table '${r}' not found${!this.state.urlTables && /[/.](parquet|csv|tsv|json|ndjson|arrow|avro)(\.\w+)?$/i.test(name.table) ? '. To query files by name, use new SessionContext({ filesAsTables: true })' : ''}`);
     return t;
   }
   tableFunction(name: string, args: readonly Expr[]): TableProvider {

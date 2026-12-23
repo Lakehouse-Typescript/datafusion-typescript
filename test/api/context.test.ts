@@ -106,7 +106,8 @@ test('files', async () => {
   await rejects(ctx.readCsv(join(dir, 'plain.csv'), { schema: { b: DataType.Int64, a: DataType.Int64 } }).select('a').toRows(), /Column 2 of the file is called "b"/, 'PLAN');
   assert.deepEqual(await ctx.readCsv(join(dir, 'plain.csv'), { schema: { x: DataType.Int64, b: DataType.Int64 } }).toRows(), [{ x: 1, b: 2 }]);
   await rejects(ctx.readCsv(csv, { options: { nope: 1 } }), /nope/, 'CONFIGURATION');
-  await rejects(new SessionContext().sql(`SELECT * FROM '${csv}'`), /not found/, 'PLAN');
+  await rejects(new SessionContext().sql(`SELECT * FROM '${csv}'`), /not found\. To query files by name, use new SessionContext\(\{ filesAsTables: true \}\)$/, 'PLAN');
+  await rejects(new SessionContext().sql('SELECT * FROM nothing'), /table 'datafusion\.public\.nothing' not found$/, 'PLAN');
 });
 test('columns and batches', async () => {
   const ctx = new SessionContext(), df = ctx.fromColumns({ x: new Float64Array([1, 2.5]), i: new Int32Array([1, 2]), s: ['a', null] });

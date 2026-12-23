@@ -50,6 +50,9 @@ a batch without rows too, for example above a join that finds nothing, and then 
 **`min` and `max` of lists of maps** order the maps by their entries. DataFusion does not compare maps: it fails with an internal
 error, or keeps the first value of a moving window.
 
+**Dictionaries with small keys.** `Dictionary(Int8, …)` can hold any number of different values while a query runs. DataFusion fails once
+there are more than its keys can count, 128 for `Int8`. Here, only writing them as Arrow data does.
+
 **Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits on one partition; with several, the last digits depend on
 which rows meet first, in both engines. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
 negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's

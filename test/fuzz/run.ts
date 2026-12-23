@@ -68,7 +68,7 @@ function checkWide(v: Vector, where: string): void {
 }
 export interface Finding { kind: string; detail: string; cfg: number }
 /** Where the real engine fails for lack of support for a combination of types, and ours gives the right rows. */
-const UPSTREAM = /Internal error|likely caused by a bug|Empty iterator passed to ScalarValue::iter_to_array|Invalid string\/binary operation: \w+ I?LIKE|run_ends array should be strictly positive|CASE expression 'then' values had multiple data types|panicked with message/;
+const UPSTREAM = /Internal error|Dictionary key bigger than the key type|likely caused by a bug|Empty iterator passed to ScalarValue::iter_to_array|Invalid string\/binary operation: \w+ I?LIKE|run_ends array should be strictly positive|CASE expression 'then' values had multiple data types|panicked with message/;
 /** How an answer of ours differs from the real one, if at all. */
 export function differ(ours: Answer, theirs: Answer, ordered: boolean, cfg: number): Finding | null {
   const f = (kind: string, detail: string): Finding => ({ kind, detail, cfg });
