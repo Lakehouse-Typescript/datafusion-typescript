@@ -4,6 +4,7 @@ import type { RecordBatch } from '../arrow/batch.ts';
 import { type Field, Schema, metaEquals } from '../arrow/datatype.ts';
 import type { Config } from '../session/config.ts';
 import { internalErr } from '../util/errors.ts';
+import type { EquivalenceProperties } from '../physical/equivalence.ts';
 import { Column, type PhysicalExpr, type PhysicalSortKey, columnsOf, isVolatile, mapUp, placementOf, walk } from '../physical/expr.ts';
 import { projectPartitioning } from '../physical/partitioning.ts';
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterPhase, type LimitBehavior, PlanProperties, type SortPushdown, type TaskContext, remapFilter } from '../physical/plan.ts';
@@ -15,9 +16,12 @@ export class ProjectionExec extends ExecutionPlan {
   readonly exprs: readonly ProjectionExpr[];
   readonly input: ExecutionPlan;
   private readonly out: Schema;
+  /** What held below and above this projection before its input was replaced. */
+  private readonly before: { readonly input: EquivalenceProperties; readonly output: EquivalenceProperties } | null;
   /** `like` gives the metadata of the output where it differs from what the expressions produce. */
-  constructor(exprs: readonly ProjectionExpr[], input: ExecutionPlan, like: Schema | null = null) {
+  constructor(exprs: readonly ProjectionExpr[], input: ExecutionPlan, like: Schema | null = null, replaces: ProjectionExec | null = null) {
     super();
+    this.before = replaces === null ? null : { input: replaces.input.equivalence, output: replaces.equivalence };
     this.exprs = exprs;
     this.input = input;
     const s = projectSchema(exprs, input.schema);
@@ -25,10 +29,10 @@ export class ProjectionExec extends ExecutionPlan {
     this.out = like === null ? s : new Schema(s.fields.map((f, i) => (metaEquals(f.metadata, like.fields[i]!.metadata) ? f : f.withMetadata(like.fields[i]!.metadata))), like.metadata);
   }
   get children(): readonly ExecutionPlan[] { return [this.input]; }
-  withChildren(c: readonly ExecutionPlan[]): ExecutionPlan { return new ProjectionExec(this.exprs, c[0]!, this.out); }
+  withChildren(c: readonly ExecutionPlan[]): ExecutionPlan { return new ProjectionExec(this.exprs, c[0]!, this.out, this); }
   protected computeProperties(): PlanProperties {
     const { properties: p, equivalence, partitioning, schema } = this.input, m = ProjectionMapping.of(this.exprs, schema);
-    return new PlanProperties(equivalence.project(m, this.out), projectPartitioning(partitioning, m, equivalence), { emission: p.emission, boundedness: p.boundedness });
+    return new PlanProperties(equivalence.project(m, this.out, this.before), projectPartitioning(partitioning, m, equivalence), { emission: p.emission, boundedness: p.boundedness });
   }
   /** Whether the output has other metadata than its expressions give it. */
   get changesMetadata(): boolean {

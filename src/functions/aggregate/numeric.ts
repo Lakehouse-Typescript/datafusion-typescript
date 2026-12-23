@@ -372,7 +372,7 @@ export const avg: AggregateFunction = {
   },
   create(a) {
     const t = a.argTypes[0]!, r = a.returnField.type;
-    if (t.kind === 'Null') throw execErr(`AvgAccumulator for (${typeToString(t)} --> ${typeToString(r)})`);
+    if (t.kind === 'Null') { const types = `(${typeToString(t)} --> ${typeToString(r)})`; throw a.grouped === true && !a.distinct ? notImpl(`AvgGroupsAccumulator for ${types}`) : execErr(`AvgAccumulator for ${types}`); }
     if (a.distinct && t.kind === 'Duration') throw execErr(`AVG(DISTINCT) for (${typeToString(t)} --> ${typeToString(r)}) not supported`);
     return r.kind === 'Float64' ? new AvgFloat(a.grouped === true) : new AvgWide(t, r);
   },

@@ -56,7 +56,7 @@ export function decodeValues(leaf: LeafColumn, type: DT, enc: Encoding, src: Uin
       return enc === 'BYTE_STREAM_SPLIT' ? new Float64Array(unsplitBytes(src, p, n, 8).buffer) : enc === 'ALP' ? got(alpFloats(src, p, max, true)) : ENC_ERR(enc, leaf);
     case 'BYTE_ARRAY': case 'FIXED_LEN_BYTE_ARRAY': {
       const s = byteSlices(leaf, enc, src, p, n, max);
-      return fromSlices(s, type, shared && s.buf === src);
+      return fromSlices(s, type, shared && s.buf === src, isText(leaf));
     }
   }
 }
@@ -135,9 +135,12 @@ function fromInt96(w: Int32Array, n: number, unit: TimeUnit): Data {
   return out;
 }
 
-export function fromSlices(s: Slices, type: DT, shared: boolean): Data {
+/** Whether a column says that its bytes are text, which is only checked then. */
+export const isText = (leaf: LeafColumn): boolean => leaf.node.converted === 'UTF8';
+/** Values of a type from their bytes. Without `checked`, bytes that are not UTF-8 are replaced in texts. */
+export function fromSlices(s: Slices, type: DT, shared: boolean, checked: boolean): Data {
   switch (storageOf(type)) {
-    case 'str': return strings(s);
+    case 'str': return strings(s, checked);
     case 'bin': return binaries(s, shared);
     case 'wide': return decimals(s, type.kind === 'Decimal32' || type.kind === 'Decimal64');
     case 'f16': { const out = new Float32Array(s.n); for (let i = 0; i < s.n; i++) { const p = s.starts[i]!; out[i] = f16FromBits(s.buf[p]! | (s.buf[p + 1]! << 8)); } return out; }
@@ -158,7 +161,7 @@ const WINDOW = 1024;
 /** Methods every Buffer has but its type declarations leave out. */
 interface Slicer { latin1Slice(start?: number, end?: number): string; utf8Slice(start?: number, end?: number): string }
 /** Reads UTF-8 strings. */
-export function strings(s: Slices): string[] {
+export function strings(s: Slices, checked = true): string[] {
   const { starts, ends, n } = s, out = new Array<string>(n);
   if (n === 0) return out;
   const from = starts[0]!, to = ends[n - 1]!, b = s.buf, buf = Buffer.from(b.buffer, b.byteOffset, b.byteLength) as unknown as Slicer, ascii = isAscii(b.subarray(from, to));
@@ -176,7 +179,7 @@ export function strings(s: Slices): string[] {
   }
   for (let i = 0; i < n; i++) out[i] = buf.utf8Slice(starts[i], ends[i]);
   // Invalid bytes were replaced by U+FFFD, but a file may also hold that character.
-  if (!ascii) for (let i = 0; i < n; i++) if (out[i]!.includes('\ufffd') && !isUtf8(b.subarray(starts[i], ends[i]))) throw parquetErr('encountered non UTF-8 data');
+  if (!ascii && checked) for (let i = 0; i < n; i++) if (out[i]!.includes('\ufffd') && !isUtf8(b.subarray(starts[i], ends[i]))) throw parquetErr('encountered non UTF-8 data');
   return out;
 }
 function binaries(s: Slices, shared: boolean): Uint8Array[] {

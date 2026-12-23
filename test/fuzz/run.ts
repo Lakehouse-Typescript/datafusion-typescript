@@ -17,18 +17,24 @@ export const CONFIGS: readonly Settings[] = [
   { 'execution.target_partitions': 2, 'execution.batch_size': 3, 'optimizer.enable_round_robin_repartition': false, 'optimizer.repartition_joins': false, 'optimizer.enable_dynamic_filter_pushdown': false, 'optimizer.enable_physical_uncorrelated_scalar_subquery': false, 'optimizer.enable_piecewise_merge_join': true, 'optimizer.enable_topk_aggregation': false, 'execution.coalesce_batches': false, 'optimizer.enable_unions_to_filter': true },
 ];
 export class Ours {
-  private readonly engine: Engine;
-  constructor(tables: readonly TableData[], cfg: Settings) {
+  readonly engine: Engine;
+  private ready: Promise<void> | null = null;
+  private readonly setup: readonly string[];
+  /** The statements in `setup` run before the first query. */
+  constructor(tables: readonly TableData[], cfg: Settings, setup: readonly string[] = []) {
+    this.setup = setup;
     const config = new Config();
     for (const [k, v] of Object.entries(cfg)) config.set(`datafusion.${k}`, String(v));
     this.engine = new Engine(new SessionState(config));
     for (const t of tables) this.engine.state.schema(new TableRef(t.name)).register!(t.name, new MemTable(t.schema, t.partitions));
   }
+  private async prepare(): Promise<void> { for (const s of this.setup) await this.engine.collect(await this.engine.sql(s)); }
   async query(sql: string, before: readonly string[] = [], after: readonly string[] = [], limit = 6_000): Promise<Answer> {
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(), limit), { engine: e } = this;
     const late = new Promise<Answer>((r) => { setTimeout(() => r({ error: '!!timeout' }), limit + 2000).unref(); });
     const run = async (): Promise<Answer> => {
       try {
+        await (this.ready ??= this.prepare());
         for (const s of before) await e.collect(await e.sql(s));
         const p = await e.sql(sql), schema = new Schema(p.schema.fields.map((f) => f.field)), x = await e.physical(p), batches: RecordBatch[] = [];
         for await (const b of e.stream(x, { signal: abort.signal })) { check(b); if (b.numRows > 0) batches.push(b); }

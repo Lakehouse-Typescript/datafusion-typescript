@@ -589,7 +589,8 @@ export function nodeKey(e: Expr, key: (e: Expr) => string): string {
     case 'lambdaVar': return `lv${lit(e.name)}`;
     case 'groupingSet': return `gs${e.type}${e.sets.map(list).join('')}`;
     case 'wildcard': return `*${refKey(e.qualifier)}`;
-    case 'placeholder': return `$${lit(e.id)}`;
+    // The type is not known everywhere: array literals do not see the types of PREPARE.
+    case 'placeholder': return `$${lit(e.id)}${e.field === null ? '' : `${lit(e.field.name)}${typeToString(e.field.type)}${e.field.nullable ? '' : '!'}${metaKey(e.field.metadata)}`}`;
     case 'outerRef': return `o${exprKey(e.column)}`;
     case 'unnest': return `un${e.outer ? 'o' : ''}(${key(e.expr)})`;
     case 'variable': return `v${e.names.map(lit).join('')}`;

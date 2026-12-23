@@ -1,6 +1,6 @@
 // Ported from Apache DataFusion's datasource-parquet/metadata.rs (Apache-2.0).
 /* Parquet files of tables: their metadata, which a session keeps, and what it tells about the rows. */
-import type { Schema } from '../../arrow/datatype.ts';
+import type { DataType, Schema } from '../../arrow/datatype.ts';
 import { typeEquals, valueType } from '../../arrow/datatype.ts';
 import { cmpScalar } from '../../arrow/scalar.ts';
 import { Scalar } from '../../arrow/vector.ts';
@@ -73,7 +73,12 @@ function bound(f: ParquetFile, leaf: number, max: boolean): Precision<Scalar> {
     const c = best === null ? 1 : (cmpScalar(v, best) ?? 0) * (max ? 1 : -1);
     if (c > 0) { best = v; exactBest = sure; } else if (c === 0) exactBest ||= sure;
   }
-  return best === null ? roughly(Scalar.null(f.leafType(leaf))) : { value: best, exact: exact === f.rowGroups.length || exactBest };
+  return best === null ? noBound(f.leafType(leaf), false) : { value: best, exact: exact === f.rowGroups.length || exactBest };
+}
+/** The bound of a column without values: a null, for types that DataFusion keeps bounds of. */
+function noBound(t: DataType, exact: boolean): Precision<Scalar> {
+  const type = valueType(t);
+  return type.kind === 'Null' || type.kind === 'Float16' ? null : { value: Scalar.null(type), exact };
 }
 /** Row groups that must know a column's distinct values for the largest number to count. */
 const ENOUGH = 0.75;
@@ -91,9 +96,11 @@ export function parquetStatistics(f: ParquetFile, table: Schema): Statistics {
   const rows = exactly(f.numRows), some = f.metadata.rowGroups.some((g) => g.columns.some((c) => c.statistics !== null));
   const columns = table.fields.map((want): ColumnStatistics => {
     const i = f.schema.indexOf(want.name), leaf = i < 0 ? -1 : f.leafOf(i), width = primitiveWidth(want.type);
-    if (some && i < 0) return { ...UNKNOWN_COLUMN, nulls: rows };
+    if (some && i < 0) { const none = noBound(want.type, true); return { ...UNKNOWN_COLUMN, nulls: rows, min: none, max: none }; }
     const bytes = width !== null ? exactly(width * f.numRows) : leaf < 0 ? null : roughly(f.rowGroups.reduce((n, g) => n + g.uncompressedSize([leaf]), 0));
-    if (!some || leaf < 0) return { ...UNKNOWN_COLUMN, bytes };
+    if (!some) return { ...UNKNOWN_COLUMN, bytes };
+    // Nothing is known of nested columns, which the original writes as nulls too. It calls them exact if it cannot compare the type.
+    if (leaf < 0) { const none = noBound(want.type, want.type.kind === 'Map'); return { ...UNKNOWN_COLUMN, bytes, min: none, max: none }; }
     if (!typeEquals(valueType(f.leafType(leaf)), valueType(want.type))) return UNKNOWN_COLUMN;
     return { ...UNKNOWN_COLUMN, nulls: nulls(f, leaf), min: bound(f, leaf, false), max: bound(f, leaf, true), distinct: distinct(f, leaf), bytes };
   });

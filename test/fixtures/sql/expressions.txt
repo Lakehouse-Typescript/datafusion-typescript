@@ -234,3 +234,27 @@ SELECT arrow_cast(column1, 'FixedSizeBinary(2)') FROM b
 error: Failed to cast field 'column1' from Binary to FixedSizeBinary(2)
 caused by
 Arrow error: Invalid argument error: Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths
+
+SELECT 5 # 3
+----
+error: SQL error: ParserError("No infix parser for token Sharp at Line: 1, Column: 10")
+
+SELECT 5#3
+----
+5
+
+SELECT 'abc' ^@ 'a'
+----
+error: This feature is not implemented: Unsupported binary operator: PGStartsWith
+
+SELECT 5 !
+----
+error: SQL error: ParserError("No infix parser for token ExclamationMark at Line: 1, Column: 10")
+
+SELECT 5 DIV 2
+----
+error: SQL error: ParserError("No infix parser for token Word(Word { value: \"DIV\", quote_style: None, keyword: DIV }) at Line: 1, Column: 10")
+
+SELECT @1
+----
+error: Error during planning: variable ["@1"] has no type information

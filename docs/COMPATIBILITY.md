@@ -47,7 +47,9 @@ negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaS
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.
 
 **Files.** A folder is listed anew for every query and its files are read in the order of their paths. A `COPY` or `INSERT`
-that fails leaves no files behind. `bytes_scanned` of `EXPLAIN ANALYZE` does not count page indexes.
+that fails leaves no files behind. `bytes_scanned` of `EXPLAIN ANALYZE` does not count page indexes. Parquet files name
+`RLE` among the encodings of every column, as arrow 60.1 does, on which the suite's file sizes rest. Arrow 60.2 of the released 56.0.0
+leaves it out for columns that cannot be null, so such files are a byte per column smaller there.
 
 **Text that is not UTF-8.** Parquet's `binary_as_string` reads bytes without a check in both engines. Strings in JavaScript cannot
 hold bytes that are not UTF-8: they become `\ufffd` here, so two different values can look the same.

@@ -35,7 +35,8 @@ export class PlaceholderRowExec extends Leaf {
   display(format: DisplayFormat): string { return format === 'tree' ? '' : 'PlaceholderRowExec'; }
   override statistics(partition: number | null): Statistics {
     const rows = exactly(partition === null ? this.count : 1);
-    return { rows, bytes: exactly(0), columns: this.out.fields.map(() => ({ ...UNKNOWN_COLUMN, nulls: rows })) };
+    // The original makes a column of nulls for each field, of 8 bytes.
+    return { rows, bytes: exactly(8 * rows.value * this.out.fields.length), columns: this.out.fields.map(() => ({ ...UNKNOWN_COLUMN, nulls: rows })) };
   }
   protected async *run(): AsyncGenerator<RecordBatch, void, undefined> {
     const s = new Schema(this.out.fields.map((_, i) => new Field(`placeholder_${i}`, D.Null)));

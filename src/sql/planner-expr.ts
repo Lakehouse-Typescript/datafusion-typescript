@@ -209,7 +209,7 @@ export abstract class ExprPlanner {
       case 'lambda': throw notImpl('Unsupported ast node in sqltorel: Lambda');
       case 'named': throw notImpl('Unsupported ast node in sqltorel: Named');
       case 'inUnnest': throw notImpl('Unsupported ast node in sqltorel: InUnnest');
-      case 'postfix': throw notImpl(`Unsupported SQL unary operator ${e.op}`);
+      case 'postfix': throw notImpl(`Unsupported SQL unary operator ${e.op === '!' ? 'PGPostfixFactorial' : e.op}`);
       case 'unsupported': throw notImpl(`Unsupported ast node in sqltorel: ${e.what}`);
     }
   }

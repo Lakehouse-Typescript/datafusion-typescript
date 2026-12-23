@@ -21,8 +21,8 @@ export interface Token {
 const tokenizerError = (m: string, line: number, col: number): DataFusionError =>
   new DataFusionError('SQL_PARSE', `TokenizerError("${m} at Line: ${line}, Column: ${col}")`);
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9';
-const OPS3 = ['->>', '!~*', '!~~', '~~*', '<=>', '#>>'], OPS4 = ['!~~*'];
-const OPS2 = ['->', '||', '|>', '=>', '==', '!=', '!~', '<=', '<>', '<<', '<@', '>=', '>>', '::', ':=', '&&', '^@', '~*', '~~', '#>', '#-', '@>', '@?', '@@', '?|', '?&'];
+const OPS3 = ['||/', '->>', '!~*', '!~~', '~~*', '<=>', '#>>'], OPS4 = ['!~~*'];
+const OPS2 = ['->', '||', '|>', '=>', '==', '!=', '!~', '<=', '<>', '<<', '<@', '>=', '>>', '::', ':=', '&&', '^@', '~*', '~~', '#>', '#-', '@>', '@?', '@@', '?|', '?&', '|/', '!!'];
 
 /** Splits SQL text into tokens. Whitespace and comments are dropped. */
 export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
@@ -39,6 +39,12 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
   const charAt = (p: number): string => { const c = sql.codePointAt(p); return c === undefined ? '' : c > 0xffff ? String.fromCodePoint(c) : sql[p]!; };
   const words = (p: number): number => { while (p < n) { const c = charAt(p); if (!isPart.test(c)) break; p += c.length; } return p; };
 
+  /** How many characters of a name `#` or `@` starts, 0 if it is an operator. */
+  const sigil = (ch: string, next: string, third: string): number => {
+    const geometric = flags.has('geometric');
+    if (ch === '@' && next === '@' && !geometric) return third === '' || third === ' ' ? 0 : 2 + third.length;
+    return next === '' || (ch === '#' ? ' ->' : ' >?\'"`').includes(next) || (geometric && (next === ch || next === '-')) ? 0 : 1 + next.length;
+  };
   /** Reads a quoted string starting at the quote; gives its text and the position after it. */
   const quoted = (p: number, q: string, mode: 'plain' | 'backslash' | 'raw' | 'keepBackslash', what: string): [string, number] => {
     const l = line, c = colOf(p);
@@ -147,10 +153,12 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
       push('placeholder', sql.slice(i, p), p); continue;
     }
     if (ch === '?' && (!flags.has('geometric') || (next !== '|' && next !== '&'))) { let p = i + 1; while (isDigit(sql[p])) p++; push('placeholder', sql.slice(i, p), p); continue; }
-    if (isStart.test(ch) && !((ch === '@' || ch === '#') && !(isStart.test(charAt(i + 1)) && next !== '@' && next !== '#') && !(ch === '@' && next === '@' && isStart.test(charAt(i + 2))))) {
-      const e = words(i + ch.length); push('word', sql.slice(i, e), e); continue;
+    if (isStart.test(ch)) {
+      const own = ch === '#' || ch === '@' ? sigil(ch, next ?? '', charAt(i + 2)) : ch.length;
+      if (own > 0) { const e = words(i + own); push('word', sql.slice(i, e), e); continue; }
     }
     if (ch === '#' && ['mysql', 'bigquery', 'snowflake', 'hive'].includes(dialect.name)) { const e = sql.indexOf('\n', i); i = e < 0 ? n : e; continue; }
+    if (ch === '/' && next === '/' && dialect.name === 'snowflake') { const e = sql.indexOf('\n', i); i = e < 0 ? n : e; continue; }
     if (ch === '/' && next === '/' && flags.has('intDiv')) { push('op', '//', i + 2); continue; }
     const four = sql.slice(i, i + 4), three = four.slice(0, 3), two = four.slice(0, 2);
     if (OPS4.includes(four)) { push('op', four, i + 4); continue; }

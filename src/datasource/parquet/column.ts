@@ -7,12 +7,13 @@ import { DataFusionError } from '../../util/errors.ts';
 import { align, kernels, SPARE } from '../../util/kernels.ts';
 import { snappyInHeap } from '../../util/snappy.ts';
 import { ThriftReader } from '../../util/thrift.ts';
+import { isDue, pause } from '../../util/turns.ts';
 import { decompress, decompressAsync, plausible, threaded } from './codec.ts';
 import type { ColumnCipher } from './crypto.ts';
 import { decodeHybrid, readLevels, type Levels, type Slices } from './decode.ts';
 import { eofErr, parquetErr, readPageHeader, type Codec, type ColumnChunkMeta, type Encoding, type LeafColumn, type PageHeader, type PageLocation } from './format.ts';
 import type { TextPool } from './pool.ts';
-import { badCode, byteSlices, checkCodes, copyFrom, decodeValues, fromSlices, gather, gatherFrom, spread } from './values.ts';
+import { badCode, byteSlices, checkCodes, copyFrom, decodeValues, fromSlices, gather, gatherFrom, isText, spread } from './values.ts';
 
 /** Values of a leaf for some rows: one slot per element of the innermost list around it, plus the levels that place them. */
 export interface LeafData {
@@ -211,6 +212,7 @@ export class LeafReader {
 
   /** Decodes the next page. False at the end of the chunk, or at a page that was not loaded. */
   private async step(): Promise<boolean> {
+    if (isDue()) await pause();
     const p = await this.pages.peek();
     this.cur = null;
     if (p === null || typeof p === 'number') return false;
@@ -244,7 +246,7 @@ export class LeafReader {
     if (pool != null && leaf.physical === 'BYTE_ARRAY' && k > 0) {
       const texts = byteSlices(leaf, 'PLAIN', src, 0, k, k);
       this.pooled = pool.adopt(texts, this.numValues);
-      this.dict = this.pooled !== null ? pool.dictionary(type) : new Vector(type, k, fromSlices(texts, type, shared));
+      this.dict = this.pooled !== null ? pool.dictionary(type) : new Vector(type, k, fromSlices(texts, type, shared, isText(leaf)));
     } else this.dict = new Vector(type, k, decodeValues(leaf, type, 'PLAIN', src, 0, k, k, shared));
     const coded = s === 'str' || s === 'bin' || ArrayBuffer.isView(this.dict.data);
     this.keep = this.spec.type.kind === 'Dictionary' || (this.spec.keepDictionary && coded && (k * 2 <= this.numValues || this.pooled !== null));
@@ -361,7 +363,7 @@ export class LeafReader {
       const codes = s === null ? pool.plain(src, p, n) : pool.codes(s);
       if (codes !== null) return Vector.encoded(type, valid === null ? codes : (spread(codes, valid, type) as Int32Array), pool.dictionary(vt), valid);
       s ??= some();
-      d = fromSlices(s, vt, shared && s.buf === src);
+      d = fromSlices(s, vt, shared && s.buf === src, isText(leaf));
     } else d = decodeValues(leaf, vt, h.encoding, src, p, n, h.numValues, shared);
     if (d.length > n) d = Array.isArray(d) ? (d.slice(0, n) as Data) : (d as Int32Array).subarray(0, n);
     return new Vector(vt, slots, valid === null ? d : spread(d, valid, vt), valid);

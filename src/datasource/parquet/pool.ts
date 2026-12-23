@@ -2,9 +2,9 @@
 import { DataType as D, type DataType } from '../../arrow/datatype.ts';
 import { Vector } from '../../arrow/vector.ts';
 import { SPARE, align, start, type Kernels } from '../../util/kernels.ts';
-import { eofErr } from './format.ts';
+import { type LeafColumn, eofErr } from './format.ts';
 import type { Slices } from './decode.ts';
-import { fromSlices } from './values.ts';
+import { fromSlices, isText } from './values.ts';
 
 /** Most texts of a pool and most bytes in them, and the fewest rows of a file for which one is worth its while. */
 const MOST = 1 << 20, MOST_BYTES = 1 << 28, WORTH = 50000;
@@ -28,6 +28,8 @@ function estimate(n: number, fresh: number, known: number): number {
 class TextPool {
   /** Rows that will be read. */
   private readonly rows: number;
+  /** Whether texts have to be UTF-8. */
+  private readonly checked: boolean;
   private readonly values: string[] = [];
   private read = 0;
   /** Rows of the sample, and how many texts were known before it and are new in it. */
@@ -39,8 +41,9 @@ class TextPool {
   private kernels: Kernels | null;
   /** Bytes for a page and for the texts, and places in the table. */
   private size = { page: 0, store: 1 << 16, places: 4096 };
-  constructor(rows: number) {
+  constructor(rows: number, checked: boolean) {
     this.rows = rows;
+    this.checked = checked;
     this.kernels = rows >= WORTH ? start() : null;
     if (this.kernels !== null && !this.arrange(1 << 20, 1 << 16, 4096)) this.kernels = null;
   }
@@ -138,7 +141,7 @@ class TextPool {
   private keep(buf: Uint8Array, at: Int32Array, from: number, n: number, codes: Int32Array, size: number): void {
     const { values } = this, first = values.length, starts = new Int32Array(size - first), ends = new Int32Array(size - first);
     for (let i = 0, next = first; next < size; i++) if (codes[i] === next) { starts[next - first] = at[from + i]!; ends[next - first] = at[from + n + i]!; next++; }
-    for (const s of fromSlices({ buf, starts, ends, n: size - first }, D.Utf8, true) as string[]) values.push(s);
+    for (const s of fromSlices({ buf, starts, ends, n: size - first }, D.Utf8, true, this.checked) as string[]) values.push(s);
   }
   private stop(): null {
     this.kernels = null;
@@ -153,9 +156,9 @@ export class TextPools {
   private readonly pools = new Map<number, TextPool>();
   /** `rows` is the number of rows that will be read. */
   constructor(rows: number) { this.rows = rows; }
-  of(leaf: number): TextPool {
-    let p = this.pools.get(leaf);
-    if (p === undefined) this.pools.set(leaf, (p = new TextPool(this.rows)));
+  of(leaf: LeafColumn): TextPool {
+    let p = this.pools.get(leaf.index);
+    if (p === undefined) this.pools.set(leaf.index, (p = new TextPool(this.rows, isText(leaf))));
     return p;
   }
 }

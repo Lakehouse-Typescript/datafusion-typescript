@@ -1,0 +1,55 @@
+CREATE TABLE t(a BIGINT, b VARCHAR)
+
+CREATE VIEW d0 AS select a x, b as y, cast(a as int), a::text, a::decimal(10,2), try_cast(b as double precision) from t t2 where a<>1 and true and (a>1) is true
+----
+error: Error during planning: Projections require unique expression names but the expression "CAST(t2.a AS Int32)" at position 2 and "CAST(t2.a AS Utf8View)" at position 3 have the same name. Consider aliasing ("AS") one of them.
+
+SHOW CREATE TABLE d0
+----
+error: Error during planning: table 'datafusion.public.d0' not found
+
+CREATE VIEW d1 AS select -a, a - 7, -(-1), [-1, 2], [1,2][1], {'a': 1}, struct(1,2), interval '1' month from t
+
+SHOW CREATE TABLE d1
+----
+datafusion | public | d1 | CREATE VIEW d1 AS SELECT -a, a - 7, -(-1), [-1, 2], [1, 2][1], {'a': 1}, STRUCT(1, 2), INTERVAL '1' MONTH FROM t
+
+CREATE VIEW d2 AS select substring(b from 1 for 2), extract(year from now()), position('a' in b), trim(both 'x' from b), left(b, 1), replace(b, 'a', 'c'), ceil(1.5) from t
+
+SHOW CREATE TABLE d2
+----
+datafusion | public | d2 | CREATE VIEW d2 AS SELECT SUBSTRING(b FROM 1 FOR 2), EXTRACT(YEAR FROM now()), POSITION('a' IN b), TRIM(BOTH 'x' FROM b), left(b, 1), replace(b, 'a', 'c'), CEIL(1.5) FROM t
+
+CREATE VIEW d3 AS select first, last, location from (select 1 first, 2 last, 3 location) as r(first, last, location)
+
+SHOW CREATE TABLE d3
+----
+datafusion | public | d3 | CREATE VIEW d3 AS SELECT first, last, location FROM (SELECT 1 AS first, 2 AS last, 3 AS location) AS r (first, last, location)
+
+CREATE VIEW d4 AS select * exclude(a) from t left outer join t t9 using (b) union all (select b from t)
+----
+error: Schema error: Ambiguous reference to unqualified field a
+
+SHOW CREATE TABLE d4
+----
+error: Error during planning: table 'datafusion.public.d4' not found
+
+CREATE VIEW d5 AS select first_value(a ignore nulls) over (order by a), a = any([1,2]), a > all(select 1) from t group by grouping sets ((a), ())
+
+SHOW CREATE TABLE d5
+----
+datafusion | public | d5 | CREATE VIEW d5 AS SELECT first_value(a IGNORE NULLS) OVER (ORDER BY a), a = ANY([1, 2]), a > ALL(SELECT 1) FROM t GROUP BY GROUPING SETS ((a), ())
+
+CREATE VIEW d6 AS select x from unnest([1,2]) as u(x) where x > [4][1] and false is false
+
+SHOW CREATE TABLE d6
+----
+datafusion | public | d6 | CREATE VIEW d6 AS SELECT x FROM UNNEST([1, 2]) AS u (x) WHERE x > [4][1] AND false IS FALSE
+
+CREATE EXTERNAL TABLE packed(x INT) STORED AS PARQUET LOCATION '$DIR/packed/' OPTIONS ('format.compression' 'snappy')
+----
+error: This feature is not implemented: Unsupported file compression type SNAPPY
+
+CREATE EXTERNAL TABLE packed(x INT) STORED AS CSV LOCATION '$DIR/packed/' OPTIONS ('format.compression' 'zstd(3)')
+----
+error: This feature is not implemented: Unsupported file compression type ZSTD(3)

@@ -28,6 +28,7 @@ export class Oracle {
   private have = 0;
   private wake: (() => void) | null = null;
   private dead: string | null = null;
+  private statements: readonly string[] = [];
   constructor(python: string, tables: readonly TableData[], timeout = 8_000) { this.python = python; this.tables = [...tables]; this.timeout = timeout; }
 
   private start(): ChildProcess {
@@ -70,6 +71,21 @@ export class Oracle {
       const parts = t.partitions.map((p) => ipcBytes(t.schema, p)), r = await this.ask({ op: 'table', name: t.name, sizes: parts.map((p) => p.length) }, ...parts);
       if (r.head.error !== undefined) throw new Error(`table ${t.name}: ${r.head.error}`);
     }
+    if (this.statements.length > 0) await this.ask({ op: 'setup', sql: this.statements });
+  }
+  /** Statements that every session runs first, such as those that make external tables. */
+  async setup(statements: readonly string[]): Promise<void> { this.statements = statements; if (this.child !== null && this.dead === null) await this.ask({ op: 'setup', sql: statements }); }
+  /** Writes a table to a file with pyarrow. */
+  async write(name: string, columns: readonly string[], path: string, format: 'parquet' | 'arrow' | 'stream', options: object): Promise<void> {
+    await this.ready();
+    const { head } = await this.ask({ op: 'write', name, columns, path, format, options });
+    if (head.error !== undefined) throw new Error(head.error);
+  }
+  /** The schema and the statistics of a Parquet file as pyarrow reads them. */
+  async describe(path: string): Promise<unknown> {
+    await this.ready();
+    const { head, bodies } = await this.ask({ op: 'describe', path });
+    return head.error ?? JSON.parse(bodies[0]!.toString('utf8'));
   }
   /** Runs a query. Statements in `before` run first. The error of a process that died starts with `!!`. */
   async query(sql: string, cfg: Settings, before: readonly string[] = []): Promise<Answer> {

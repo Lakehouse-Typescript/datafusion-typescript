@@ -1,0 +1,215 @@
+COPY (SELECT * FROM (VALUES ('nan'::double, 1), ('nan', 2), (1.5, 3), (2.5, 4), (NULL, 5), (NULL, 6), ('nan', 7), (-1.0, 8)) v(fx, id) ORDER BY id) TO '$DIR/nan.parquet' OPTIONS ('max_row_group_size' '2')
+----
+8
+
+CREATE EXTERNAL TABLE nan STORED AS PARQUET LOCATION '$DIR/nan.parquet'
+
+COPY (SELECT 'nan'::double AS fx, x FROM generate_series(1, 3) t(x)) TO '$DIR/only.parquet'
+----
+3
+
+CREATE EXTERNAL TABLE only_nan STORED AS PARQUET LOCATION '$DIR/only.parquet'
+
+COPY (SELECT arrow_cast(x, 'Float16') AS f16, x AS f64, arrow_cast(x::bigint, 'Duration(ms)') AS du, NULL AS n, arrow_cast(x::bigint, 'Timestamp(s)') AS ts FROM (VALUES (1.5::double), (2.5), (3.5)) v(x)) TO '$DIR/kinds.parquet'
+----
+3
+
+CREATE EXTERNAL TABLE kinds STORED AS PARQUET LOCATION '$DIR/kinds.parquet'
+
+SELECT min(fx), max(fx) FROM only_nan
+----
+NaN | NaN
+
+EXPLAIN SELECT min(fx), max(fx) FROM only_nan
+----
+logical_plan | Aggregate: groupBy=[[]], aggr=[[min(only_nan.fx), max(only_nan.fx)]]
+    TableScan: only_nan projection=[fx]
+physical_plan | ProjectionExec: expr=[NaN as min(only_nan.fx), NaN as max(only_nan.fx)]
+    PlaceholderRowExec
+
+SELECT min(fx), max(fx) FROM nan
+----
+-1.0 | NaN
+
+SELECT id FROM nan WHERE fx = 1.5
+----
+3
+
+SELECT id FROM nan WHERE fx = 'nan'::double
+----
+1
+2
+
+SELECT id FROM nan WHERE fx <> 'nan'::double
+----
+3
+4
+8
+
+SELECT id FROM nan WHERE fx > 2
+----
+1
+2
+4
+
+SELECT id FROM nan WHERE fx IS DISTINCT FROM 'nan'::double
+----
+3
+4
+5
+6
+8
+
+SET datafusion.explain.show_statistics = true
+
+EXPLAIN SELECT fx FROM only_nan
+----
+logical_plan | TableScan: only_nan projection=[fx]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/only.parquet]]}, projection=[fx], file_type=parquet, statistics=[Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Exact(Float64(NaN)) Max=Exact(Float64(NaN)) Null=Exact(0) ScanBytes=Exact(24))]]
+
+EXPLAIN SELECT fx FROM nan
+----
+logical_plan | TableScan: nan projection=[fx]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/nan.parquet]]}, projection=[fx], file_type=parquet, statistics=[Rows=Exact(8), Bytes=Exact(64), [(Col[0]: Min=Exact(Float64(-1)) Max=Exact(Float64(NaN)) Null=Exact(2) ScanBytes=Exact(64))]]
+
+EXPLAIN SELECT f16, f64 FROM kinds
+----
+logical_plan | TableScan: kinds projection=[f16, f64]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/kinds.parquet]]}, projection=[f16, f64], file_type=parquet, statistics=[Rows=Exact(3), Bytes=Exact(30), [(Col[0]: Null=Exact(0) ScanBytes=Exact(6)),(Col[1]: Min=Exact(Float64(1.5)) Max=Exact(Float64(3.5)) Null=Exact(0) ScanBytes=Exact(24))]]
+
+EXPLAIN SELECT du, n, ts FROM kinds
+----
+logical_plan | TableScan: kinds projection=[du, n, ts]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/kinds.parquet]]}, projection=[du, n, ts], file_type=parquet, statistics=[Rows=Exact(3), Bytes=Absent, [(Col[0]: Null=Exact(0) ScanBytes=Exact(24)),(Col[1]: Null=Exact(3) ScanBytes=Inexact(38)),(Col[2]: Min=Exact(TimestampSecond(1, None)) Max=Exact(TimestampSecond(3, None)) Null=Exact(0) ScanBytes=Exact(24))]]
+
+EXPLAIN SELECT 1, 'a'
+----
+logical_plan | Projection: Int64(1), Utf8("a")
+    EmptyRelation: rows=1
+physical_plan | ProjectionExec: expr=[1 as Int64(1), a as Utf8("a")], statistics=[Rows=Exact(1), Bytes=Inexact(0), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(1)) Sum=Exact(Int64(1)) Null=Exact(0) Distinct=Exact(1) ScanBytes=Exact(8)),(Col[1]: Min=Exact(Utf8("a")) Max=Exact(Utf8("a")) Null=Exact(0) Distinct=Exact(1))]]
+    PlaceholderRowExec, statistics=[Rows=Exact(1), Bytes=Exact(0), []]
+
+SET datafusion.explain.show_statistics = false
+
+COPY (SELECT * FROM (VALUES (1, named_struct('a', 5)), (2, named_struct('a', 7)), (3, named_struct('a', 9))) v(id, st) ORDER BY st['a']) TO '$DIR/st/a.parquet'
+----
+3
+
+COPY (SELECT * FROM (VALUES (11, named_struct('a', 1)), (12, named_struct('a', 2)), (13, named_struct('a', 8))) v(id, st) ORDER BY st['a']) TO '$DIR/st/b.parquet'
+----
+3
+
+CREATE EXTERNAL TABLE st STORED AS PARQUET WITH ORDER (st['a']) LOCATION '$DIR/st/'
+
+SELECT st['a'], id, row_number() OVER (ORDER BY st['a']) FROM st
+----
+1 | 11 | 1
+2 | 12 | 2
+5 | 1 | 3
+7 | 2 | 4
+8 | 13 | 5
+9 | 3 | 6
+
+COPY (SELECT x AS id, x % 3 AS k FROM generate_series(1, 8) t(x)) TO '$DIR/few.parquet'
+----
+8
+
+COPY (SELECT x AS id, x % 3 AS k FROM generate_series(1, 20) t(x)) TO '$DIR/many.parquet'
+----
+20
+
+CREATE EXTERNAL TABLE few STORED AS PARQUET WITH ORDER (id) LOCATION '$DIR/few.parquet'
+
+CREATE EXTERNAL TABLE many STORED AS PARQUET WITH ORDER (id) LOCATION '$DIR/many.parquet'
+
+SET datafusion.execution.target_partitions = 1
+
+EXPLAIN SELECT a.id, b.id, a.k FROM few a JOIN many b ON a.k = b.k AND a.id = b.id ORDER BY a.k, a.id
+----
+logical_plan | Sort: a.k ASC NULLS LAST, a.id ASC NULLS LAST
+    Projection: a.id, b.id, a.k
+      Inner Join: a.k = b.k, a.id = b.id
+        SubqueryAlias: a
+          TableScan: few projection=[id, k]
+        SubqueryAlias: b
+          TableScan: many projection=[id, k]
+physical_plan | SortExec: expr=[k@2 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@1, k@1), (id@0, id@0)], projection=[id@0, id@2, k@1]
+      DataSourceExec: file_groups={1 group: [[$DIR/few.parquet]]}, projection=[id, k], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+      DataSourceExec: file_groups={1 group: [[$DIR/many.parquet]]}, projection=[id, k], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+EXPLAIN SELECT a.id, b.id, a.k FROM many a JOIN few b ON a.k = b.k AND a.id = b.id ORDER BY a.k, a.id
+----
+logical_plan | Sort: a.k ASC NULLS LAST, a.id ASC NULLS LAST
+    Projection: a.id, b.id, a.k
+      Inner Join: a.k = b.k, a.id = b.id
+        SubqueryAlias: a
+          TableScan: many projection=[id, k]
+        SubqueryAlias: b
+          TableScan: few projection=[id, k]
+physical_plan | HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@1, k@1), (id@0, id@0)], projection=[id@2, id@0, k@3]
+    DataSourceExec: file_groups={1 group: [[$DIR/few.parquet]]}, projection=[id, k], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
+    SortExec: expr=[k@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+      FilterExec: DynamicFilter [ empty ]
+        DataSourceExec: file_groups={1 group: [[$DIR/many.parquet]]}, projection=[id, k], file_type=parquet, predicate=DynamicFilter [ empty ], sort_order_for_reorder=[k@1 ASC NULLS LAST, id@0 ASC NULLS LAST], dynamic_rg_pruning=eligible
+
+SET datafusion.explain.show_statistics = true
+
+COPY (SELECT x AS i FROM generate_series(1, 3) t(x)) TO '$DIR/m/a.parquet'
+----
+3
+
+COPY (SELECT x AS i, x + 5 AS e, 'v' || x AS s, NULL::bigint AS allnull, [x] AS l, map(['a'], [x]) AS m FROM generate_series(1, 3) t(x)) TO '$DIR/m/b.parquet'
+----
+3
+
+COPY (SELECT x AS i, x + 9 AS e, 'w' || x AS s, 7::bigint AS allnull, [x] AS l, map(['a'], [x]) AS m FROM generate_series(1, 3) t(x)) TO '$DIR/m/c.parquet'
+----
+3
+
+CREATE EXTERNAL TABLE merged(i BIGINT, e BIGINT, s VARCHAR, allnull BIGINT, l BIGINT[], nowhere DOUBLE) STORED AS PARQUET LOCATION '$DIR/m/'
+
+CREATE EXTERNAL TABLE one STORED AS PARQUET LOCATION '$DIR/m/b.parquet'
+
+EXPLAIN SELECT * FROM merged
+----
+logical_plan | TableScan: merged projection=[i, e, s, allnull, l, nowhere]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/m/a.parquet, $DIR/m/b.parquet, $DIR/m/c.parquet]]}, projection=[i, e, s, allnull, l, nowhere], file_type=parquet, statistics=[Rows=Exact(9), Bytes=Absent, [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(3)) Null=Exact(0) ScanBytes=Exact(72)),(Col[1]: Min=Exact(Int64(NULL)) Max=Exact(Int64(12)) Null=Exact(3)),(Col[2]: Min=Exact(Utf8View(NULL)) Max=Exact(Utf8View("w3")) Null=Exact(3)),(Col[3]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(7)) Null=Exact(6)),(Col[4]: Min=Inexact(List()) Max=Inexact(List())),(Col[5]: Min=Exact(Float64(NULL)) Max=Exact(Float64(NULL)) Null=Exact(9))]]
+
+EXPLAIN SELECT allnull, l, m FROM one
+----
+logical_plan | TableScan: one projection=[allnull, l, m]
+physical_plan | DataSourceExec: file_groups={1 group: [[$DIR/m/b.parquet]]}, projection=[allnull, l, m], file_type=parquet, statistics=[Rows=Exact(3), Bytes=Absent, [(Col[0]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(NULL)) Null=Exact(3) ScanBytes=Exact(24)),(Col[1]: Min=Inexact(List()) Max=Inexact(List())),(Col[2]: Min=Exact(Map([NULL])) Max=Exact(Map([NULL])))]]
+
+EXPLAIN SELECT min(e), max(e) FROM merged
+----
+logical_plan | Aggregate: groupBy=[[]], aggr=[[min(merged.e), max(merged.e)]]
+    TableScan: merged projection=[e]
+physical_plan | AggregateExec: mode=Single, gby=[], aggr=[min(merged.e), max(merged.e)], statistics=[Rows=Exact(1), Bytes=Inexact(8), [(Col[0]:),(Col[1]:)]]
+    DataSourceExec: file_groups={1 group: [[$DIR/m/a.parquet, $DIR/m/b.parquet, $DIR/m/c.parquet]]}, projection=[e], file_type=parquet, statistics=[Rows=Exact(9), Bytes=Exact(72), [(Col[0]: Min=Exact(Int64(NULL)) Max=Exact(Int64(12)) Null=Exact(3))]]
+
+SELECT min(e), max(e), min(s), max(s), min(allnull), max(allnull), max(nowhere) FROM merged
+----
+6 | 12 | v1 | w3 | 7 | 7 | NULL
+
+EXPLAIN SELECT i, e FROM merged WHERE e > 7
+----
+logical_plan | Filter: merged.e > Int64(7)
+    TableScan: merged projection=[i, e], partial_filters=[merged.e > Int64(7)]
+physical_plan | FilterExec: e@1 > 7, statistics=[Rows=Inexact(9), Bytes=Inexact(144), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(72)),(Col[1]: Min=Inexact(Int64(8)) Max=Inexact(Int64(12)) Null=Exact(0))]]
+    DataSourceExec: file_groups={1 group: [[$DIR/m/a.parquet, $DIR/m/b.parquet, $DIR/m/c.parquet]]}, projection=[i, e], file_type=parquet, predicate=e@1 > 7, pruning_predicate=e_null_count@1 != row_count@2 AND e_max@0 > 7, required_guarantees=[], statistics=[Rows=Inexact(9), Bytes=Inexact(144), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Inexact(0) ScanBytes=Inexact(72)),(Col[1]: Min=Inexact(Int64(NULL)) Max=Inexact(Int64(12)) Null=Inexact(3))]]
+
+SELECT i, e FROM merged WHERE e > 7
+----
+1 | 10
+2 | 11
+3 | 12
+3 | 8
+
+SELECT i, e FROM merged WHERE e IS NULL
+----
+1 | NULL
+2 | NULL
+3 | NULL
+
+SET datafusion.explain.show_statistics = false

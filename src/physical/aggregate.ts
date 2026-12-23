@@ -2,11 +2,11 @@
 /* A call of an aggregate function within a physical plan. */
 import { type DataType, Field, type Metadata, type Schema, isUnsigned, typeEquals } from '../arrow/datatype.ts';
 import { cast } from '../arrow/cast.ts';
-import { Scalar } from '../arrow/vector.ts';
+import { Scalar, Vector } from '../arrow/vector.ts';
 import { aggregateFunctions } from '../functions/aggregate/index.ts';
 import { type CallShape, accumulatorFor, stateTypesFor } from '../functions/aggregate/wrap.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction, FunctionSession } from '../functions/types.ts';
-import { internalErr } from '../util/errors.ts';
+import { DataFusionError, internalErr } from '../util/errors.ts';
 import { ordering } from './equivalence.ts';
 import { Column, type PhysicalExpr, PhysicalSortKey } from './expr.ts';
 import { type ColumnStatistics, type Statistics, toSumType } from './statistics.ts';
@@ -233,8 +233,28 @@ export class AggregateFunctionExpr {
    * Runs the call. `update` takes the arguments and, as its last parameter, the ORDER BY keys. `partial` asks for one
    * whose `state` will be used.
    */
-  createAccumulator(session: FunctionSession, partial = false, grouped = false): Accumulator { return accumulatorFor(this.func, this.accumulatorArgs(session, grouped), this.shape(partial)); }
+  createAccumulator(session: FunctionSession, partial = false, grouped = false): Accumulator {
+    const args = this.accumulatorArgs(session, grouped), shape = this.shape(partial);
+    try { return accumulatorFor(this.func, args, shape); } catch (e) {
+      if (!grouped || !(e instanceof DataFusionError) || (EAGER.has(this.func.name) && !shape.distinct && (this.func.name !== 'string_agg' || this.orderBy.length === 0))) throw e;
+      return new Refusal(e, args.returnField.type, () => stateTypesFor(this.func, args, shape));
+    }
+  }
   toString(): string { return this.text; }
+}
+/** Functions with their own accumulator for groups. For others the original makes one per group, and may complain only then. */
+const EAGER: ReadonlySet<string> = new Set(['percentile_cont', 'avg', 'string_agg']);
+/** Stands for an accumulator that cannot be made, which is an error only if there are groups. */
+class Refusal implements Accumulator {
+  private readonly error: DataFusionError;
+  private readonly type: DataType;
+  private readonly stateTypes: () => readonly DataType[];
+  constructor(error: DataFusionError, type: DataType, stateTypes: () => readonly DataType[]) { this.error = error; this.type = type; this.stateTypes = stateTypes; }
+  private check(numGroups: number): void { if (numGroups > 0) throw this.error; }
+  update(_args: readonly Vector[], _groups: Int32Array, numGroups: number): void { this.check(numGroups); }
+  merge(_state: readonly Vector[], _groups: Int32Array, numGroups: number): void { this.check(numGroups); }
+  evaluate(numGroups: number): Vector { this.check(numGroups); return Vector.empty(this.type); }
+  state(numGroups: number): Vector[] { this.check(numGroups); return this.stateTypes().map((t) => Vector.empty(t)); }
 }
 const NO_SESSION: FunctionSession = { now: 0n, timeZone: null, get: () => null };
 

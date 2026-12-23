@@ -27,16 +27,18 @@ export interface PageStatistics {
 }
 const WIDTH: Record<string, number> = { BOOLEAN: 1, INT32: 4, INT64: 8, INT96: 12, FLOAT: 4, DOUBLE: 8 };
 
-/** Decodes one min or max. Null when it is malformed. */
-export function decodeStat(leaf: LeafColumn, type: DT, b: Uint8Array): Raw {
+/** Types for which DataFusion does not look at min and max. */
+const UNREAD: ReadonlySet<string> = new Set(['Null', 'Float16', 'Duration']);
+/** Decodes one min or max. Null when it is malformed, or not used for the type. NaN counts if the writer says that it has a place in the order: then all values are NaN. */
+export function decodeStat(leaf: LeafColumn, type: DT, b: Uint8Array, order: ColumnOrder | undefined): Raw {
   const p = leaf.physical, width = p === 'FIXED_LEN_BYTE_ARRAY' ? leaf.node.typeLength : WIDTH[p];
-  if (type.kind === 'Null' || (width !== undefined && b.length !== width)) return null;
+  if (UNREAD.has(type.kind) || (width !== undefined && b.length !== width)) return null;
   try {
     if (p === 'BOOLEAN') return b[0] !== 0;
     let src = b;
     if (p === 'BYTE_ARRAY') { src = new Uint8Array(b.length + 4); new DataView(src.buffer).setUint32(0, b.length, true); src.set(b, 4); }
     const v = new Vector(type, 1, decodeValues(leaf, type, 'PLAIN', src, 0, 1, 1, true)).get(0);
-    return typeof v === 'number' && Number.isNaN(v) ? null : v;
+    return typeof v === 'number' && Number.isNaN(v) && order !== 'IEEE_754_TOTAL_ORDER' ? null : v;
   } catch { return null; }
 }
 /** Whether the engine's order of values is the one the writer used for min and max. */
@@ -57,7 +59,7 @@ export function columnStatistics(leaf: LeafColumn, arrow: DT, s: RawStatistics |
   const type = valueType(arrow), ok = trusted(leaf, order, s.deprecated), bytes = leaf.physical === 'BYTE_ARRAY' || leaf.physical === 'FIXED_LEN_BYTE_ARRAY';
   const float = type.kind === 'Float16' || type.kind === 'Float32' || type.kind === 'Float64';
   const one = (b: Uint8Array | null, flag: boolean, min: boolean): [Scalar | null, boolean] => {
-    let v = ok && b !== null ? decodeStat(leaf, type, b) : null, exact = !bytes || type.kind === 'Float16' || flag;
+    let v = ok && b !== null ? decodeStat(leaf, type, b, order) : null, exact = !bytes || flag;
     if (float) { const [w, same] = widen(v, order, min); v = w; exact &&= same; }
     return v === null ? [null, false] : [new Scalar(type, v), exact];
   };
@@ -67,7 +69,7 @@ export function columnStatistics(leaf: LeafColumn, arrow: DT, s: RawStatistics |
 export function pageStatistics(leaf: LeafColumn, arrow: DT, ci: ColumnIndex, oi: OffsetIndex, numRows: number, order: ColumnOrder | undefined): PageStatistics | null {
   const n = oi.pages.length, type = valueType(arrow), ok = trusted(leaf, order, false);
   if (ci.nullPages.length !== n) return null;
-  const col = (vals: readonly Uint8Array[], min: boolean): Vector => Vector.from(type, vals.map((b, i) => (ok && !ci.nullPages[i] ? widenFloat(decodeStat(leaf, type, b), type, order, min) : null)));
+  const col = (vals: readonly Uint8Array[], min: boolean): Vector => Vector.from(type, vals.map((b, i) => (ok && !ci.nullPages[i] ? widenFloat(decodeStat(leaf, type, b, order), type, order, min) : null)));
   return { firstRows: [...oi.pages.map((p) => p.firstRow), numRows], min: col(ci.min, true), max: col(ci.max, false), nullCounts: ci.nullPages.map((_, i) => count(ci.nullCounts?.[i])) };
 }
 const widenFloat = (v: Raw, t: DT, order: ColumnOrder | undefined, min: boolean): Raw => (t.kind === 'Float16' || t.kind === 'Float32' || t.kind === 'Float64' ? widen(v, order, min)[0] : v);

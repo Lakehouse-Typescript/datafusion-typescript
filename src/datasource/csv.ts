@@ -503,6 +503,8 @@ export class CsvWriter {
   private readonly quote: string;
   private readonly inner: string;
   private readonly escape: string;
+  /** Characters that only occur within quotes. */
+  private readonly special: string;
   private readonly style: CsvQuoteStyle;
   private readonly needs: RegExp;
   private readonly trim: ((s: string) => string) | null;
@@ -520,7 +522,9 @@ export class CsvWriter {
     this.inner = (options.doubleQuote ?? true) ? this.quote + this.quote : this.escape + this.quote;
     this.style = options.quoteStyle ?? 'Necessary';
     const set = (s: string): string => s.replace(/[\\\]^-]/g, '\\$&');
-    this.needs = new RegExp(`[${set(this.delimiter)}${set(this.quote)}\r\n]`);
+    // An escape character that is in use would change what comes after it.
+    this.special = this.delimiter + this.quote + (options.doubleQuote ?? true ? '' : this.escape);
+    this.needs = new RegExp(`[${set(this.special)}\r\n]`);
     const lead = options.ignoreLeadingWhitespace ?? false, tail = options.ignoreTrailingWhitespace ?? false;
     // Rust trims Unicode White_Space, which has U+0085 but not U+FEFF.
     this.trim = !lead && !tail ? null : (s) => { if (lead) s = s.replace(/^[\p{White_Space}]+/u, ''); return tail ? s.replace(/[\p{White_Space}]+$/u, '') : s; };
@@ -565,10 +569,10 @@ export class CsvWriter {
   }
   /** Whether values of a type never need quotes. */
   private bare(t: DataType): boolean {
-    const { delimiter, quote, format: f } = this;
+    const { special, format: f } = this;
     switch (valueType(t).kind) {
       case 'Utf8': case 'LargeUtf8': case 'Utf8View': case 'Interval': case 'Duration': return false;
-      default: return !/[\w.:+-]/.test(delimiter + quote) && f.dateFormat === null && f.datetimeFormat === null && f.timestampFormat === null && f.timestampTzFormat === null && f.timeFormat === null;
+      default: return !/[\w.:+-]/.test(special) && f.dateFormat === null && f.datetimeFormat === null && f.timestampFormat === null && f.timestampTzFormat === null && f.timeFormat === null;
     }
   }
   /** The header, when nothing was written before. */

@@ -367,10 +367,10 @@ export class EquivalenceProperties {
     return r.length <= g.length && r.every((k, i) => g[i]!.expr.equals(k.expr) && (k.options === null || (g[i]!.options !== null && sameOptions(g[i]!.options!, k.options))));
   }
   projectExprs(es: readonly PhysicalExpr[], m: ProjectionMapping): (PhysicalExpr | null)[] { return es.map(this.group.project(m)); }
-  /** The properties after a projection. */
-  project(m: ProjectionMapping, out: Schema): EquivalenceProperties {
+  /** The properties after a projection. With the same classes as `before` they keep the group that gave, and with it the member that stands for each class, which may be another one than a new projection would put first. */
+  project(m: ProjectionMapping, out: Schema, before: { readonly input: EquivalenceProperties; readonly output: EquivalenceProperties } | null = null): EquivalenceProperties {
     const p = new EquivalenceProperties(out, [], this.projectConstraints(m));
-    p.group = this.group.projected(m);
+    p.group = before !== null && this.group.equals(before.input.group) ? before.output.group.clone() : this.group.projected(m);
     const orderings = this.projectOrderings(m);
     p.orderings = tidyOrderings(orderings);
     p.normal = tidyOrderings(toOrderings(orderings.map((o) => p.group.normalizeKeys(o))));

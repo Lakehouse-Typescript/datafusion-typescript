@@ -147,7 +147,7 @@ export class ParquetFile {
     // A column that is read twice is decoded once.
     const specs = new Map<number, ConstructorParameters<typeof LeafReader>[0]>();
     const walk = (n: ArrowNode, listDef: number): void => {
-      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true, pool: storageOf(n.field.type) === 'str' ? pools.of(n.leaf.index) : null, cipher: this.cipher(rg.index, n.leaf.index) });
+      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true, pool: storageOf(n.field.type) === 'str' ? pools.of(n.leaf) : null, cipher: this.cipher(rg.index, n.leaf.index) });
       const inner = n.leaf === null && n.field.type.kind !== 'Struct' ? n.def : listDef;
       for (const c of n.children) walk(c, inner);
     };

@@ -1,5 +1,5 @@
 /* Joining IN lists over the same value, and writing short ones as comparisons. */
-import { type DataType, isFloat } from '../../arrow/datatype.ts';
+import { type DataType, hasFloat } from '../../arrow/datatype.ts';
 import type { SimplifyInfo } from '../../functions/types.ts';
 import { type BinaryExpr, type Expr, InListExpr, exprEquals, exprKey, isVolatile } from '../../logical/expr.ts';
 import type { DFSchema } from '../../logical/schema.ts';
@@ -53,17 +53,6 @@ export function joinLists(e: BinaryExpr, info: SimplifyInfo): Expr | null {
 }
 /** Whether equal values are spelled equally: not so for floats, where 0.0 equals -0.0. */
 const isPlainConstant = (e: Expr): boolean => isLit(e) && !e.value.isNull && !hasFloat(e.value.type);
-function hasFloat(t: DataType): boolean {
-  switch (t.kind) {
-    case 'List': case 'LargeList': case 'FixedSizeList': case 'ListView': case 'LargeListView': return hasFloat(t.item.type);
-    case 'Struct': return t.fields.some((f) => hasFloat(f.type));
-    case 'Union': return t.fields.some(([, f]) => hasFloat(f.type));
-    case 'Map': return hasFloat(t.entries.type);
-    case 'Dictionary': return hasFloat(t.value);
-    case 'RunEndEncoded': return hasFloat(t.values.type);
-    default: return isFloat(t);
-  }
-}
 
 /** Writes lists of one item, and short lists that have no fast lookup, as `=` or `!=`. */
 export function shortenList(e: Expr, s: DFSchema): Expr {

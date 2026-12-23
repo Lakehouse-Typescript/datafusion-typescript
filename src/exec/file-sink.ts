@@ -134,7 +134,8 @@ function directories(name: string, v: Vector, type: DataType, missing: string): 
     if (missing !== '' && s === missing) throw execErr(`Cannot write value '${missing}' for partition column '${name}': it is the null partition name and would be read back as NULL`);
     return escaped(`${name}=${s}`);
   };
-  const of = (x: Raw): string => { let s = known.get(x); if (s === undefined) known.set(x, (s = directory(x))); return s; };
+  // A map does not tell -0 from 0.
+  const of = (x: Raw): string => { if (Object.is(x, -0)) return directory(x); let s = known.get(x); if (s === undefined) known.set(x, (s = directory(x))); return s; };
   if (codes === null || dict === null) return (row) => of(v.get(row));
   const byCode = new Array<string | undefined>(dict.length);
   return (row) => { const c = codes[row]!; return (byCode[c] ??= of(dict.get(c))); };

@@ -202,3 +202,50 @@ SELECT * FROM e
 DESCRIBE e
 ----
 a | Int64 | NO
+
+SET datafusion.execution.batch_size = 8192
+
+COPY (SELECT * FROM (VALUES ('a\b', 1), ('a"b\c', 2), ('\', 3), ('c', 4)) v(s, id) ORDER BY id) TO '$DIR/escaped.csv' OPTIONS ('format.double_quote' 'false')
+----
+4
+
+CREATE EXTERNAL TABLE lines(line VARCHAR) STORED AS CSV LOCATION '$DIR/escaped.csv' OPTIONS ('format.has_header' 'true', 'format.delimiter' '|', 'format.quote' '#')
+
+SELECT line FROM lines
+----
+"\",3
+"a\"b\c",2
+"a\b",1
+c,4
+
+COPY (SELECT unnest([0.0, -0.0, 1.5, 0.0]) AS f, 1 AS x) TO '$DIR/zeros/' STORED AS CSV PARTITIONED BY (f)
+----
+4
+
+CREATE EXTERNAL TABLE zeros STORED AS CSV PARTITIONED BY (f) LOCATION '$DIR/zeros/' OPTIONS ('format.has_header' 'true')
+
+SELECT f, count(*) FROM zeros GROUP BY f ORDER BY f
+----
+-0 | 1
+0 | 2
+1.5 | 1
+
+COPY (SELECT * FROM (VALUES (X'6162', 1), (X'c328', 2), (X'ff', 3), (NULL, 4)) v(x, id)) TO '$DIR/bytes.parquet' OPTIONS ('skip_arrow_metadata' 'true')
+----
+4
+
+CREATE EXTERNAL TABLE texts STORED AS PARQUET LOCATION '$DIR/bytes.parquet' OPTIONS ('format.binary_as_string' 'true')
+
+SELECT count(*), count(x) FROM texts
+----
+4 | 3
+
+SELECT id, x FROM texts WHERE x = 'ab' OR x IS NULL
+----
+1 | ab
+4 | NULL
+
+SELECT id FROM texts WHERE x <> 'ab'
+----
+2
+3

@@ -1,7 +1,7 @@
 // Ported from Apache DataFusion's datasource/{mod,file_groups,statistics,display}.rs (Apache-2.0).
 /* The files of a scan: which partition reads which bytes of which file, and in what order they come. */
 import { cmpStr } from '../arrow/compare.ts';
-import type { Schema } from '../arrow/datatype.ts';
+import { type Schema, typeEquals } from '../arrow/datatype.ts';
 import { cmpScalar } from '../arrow/scalar.ts';
 import { Scalar } from '../arrow/vector.ts';
 import { type Ordering } from '../physical/equivalence.ts';
@@ -183,6 +183,8 @@ class KeyBounds {
         const low = k.descending ? col.max : col.min, high = k.descending ? col.min : col.max;
         const f = allNull || (nulls && k.nullsFirst) ? none : low?.value, l = allNull || (nulls && !k.nullsFirst) ? none : high?.value;
         if (f === undefined || l === undefined || (f !== none && f.isNull) || (l !== none && l.isNull)) return null;
+        // With expressions in the projection, these can be the statistics of another column.
+        if ([f, l].some((x) => (x === none ? !field.nullable : !typeEquals(x.type, field.type)))) return null;
         first[i]!.push(f); last[i]!.push(l);
       }
     }

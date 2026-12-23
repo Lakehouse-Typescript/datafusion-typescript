@@ -263,7 +263,7 @@ export class StatementPlanner extends QueryPlanner {
   private externalTable(s: Of<'createExternalTable'>): DdlOp {
     const opts = options(s.options, optionKey, false), codec = opts['format.compression'];
     if (codec !== undefined) {
-      if (!['GZIP', 'GZ', 'BZIP2', 'BZ2', 'XZ', 'ZST', 'ZSTD', '', 'UNCOMPRESSED'].includes(codec.toUpperCase())) throw sqlErr(`Unsupported file compression type ${codec.toUpperCase()}`);
+      if (!['GZIP', 'GZ', 'BZIP2', 'BZ2', 'XZ', 'ZST', 'ZSTD', '', 'UNCOMPRESSED'].includes(codec.toUpperCase())) throw notImpl(`Unsupported file compression type ${codec.toUpperCase()}`);
       if (['PARQUET', 'AVRO', 'ARROW'].includes(s.fileType) && !['', 'UNCOMPRESSED'].includes(codec.toUpperCase())) throw planErr('File compression type cannot be set for PARQUET, AVRO, or ARROW files.');
     }
     const scope = new Scope(), defaults = this.defaults(s.columns, scope), schema = DFSchema.fromSchema(this.columns(s.columns));

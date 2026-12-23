@@ -27,8 +27,10 @@ const OP_PREC: Record<string, number> = {
   '=': PREC.eq, '==': PREC.eq, '<': PREC.eq, '<=': PREC.eq, '!=': PREC.eq, '<>': PREC.eq, '>': PREC.eq, '>=': PREC.eq, ':=': PREC.eq, '~': PREC.eq, '~*': PREC.eq, '!~': PREC.eq, '!~*': PREC.eq,
   '~~': PREC.eq, '~~*': PREC.eq, '!~~': PREC.eq, '!~~*': PREC.eq, '<=>': PREC.eq, '|': PREC.pipe, '&&': PREC.pipe, '?|': PREC.pipe, '^': PREC.caret, '#': PREC.caret, '>>': PREC.caret, '<<': PREC.caret,
   '&': PREC.amp, '+': PREC.plus, '-': PREC.plus, '*': PREC.mul, '/': PREC.mul, '//': PREC.mul, '%': PREC.mul, '||': PREC.mul, '::': PREC.colons, '^@': PREC.colons, '!': PREC.colons, '[': PREC.colons,
-  '->': PREC.other, '->>': PREC.other, '#>': PREC.other, '#>>': PREC.other, '@>': PREC.other, '<@': PREC.other, '#-': PREC.other, '@?': PREC.other, '@@': PREC.other, '?': PREC.other, '?&': PREC.other,
+  '->': PREC.other, '->>': PREC.other, '#>': PREC.other, '#>>': PREC.other, '@>': PREC.other, '<@': PREC.other, '#-': PREC.other, '@?': PREC.other, '@@': PREC.other, '?': PREC.other, '?&': PREC.other, '@': PREC.other,
 };
+/** Operators of PostgreSQL that are read but not supported. */
+const UNARY: Readonly<Record<string, string>> = { '#': 'Hash', '@': 'PGAbs', '@@': 'DoubleAt', '!!': 'PGPrefixFactorial', '|/': 'PGSquareRoot', '||/': 'PGCubeRoot' };
 const KW_PREC: Record<string, number> = {
   OR: PREC.or, AND: PREC.and, XOR: PREC.xor, IS: PREC.is, IN: PREC.between, BETWEEN: PREC.between, OVERLAPS: PREC.between, LIKE: PREC.like, ILIKE: PREC.like, RLIKE: PREC.like, REGEXP: PREC.like,
   SIMILAR: PREC.like, MEMBER: PREC.like, OPERATOR: PREC.between, DIV: PREC.mul,
@@ -50,6 +52,8 @@ export class Parser {
   /** Why no expression starts at a token, and why the word there is not the start of its own syntax, such as CASE. */
   private readonly failed = new Map<number, unknown>();
   private readonly failedWords = new Map<number, unknown>();
+  /** What tokens are that they do not show, for the text of statements. */
+  private readonly marks = new Map<Token, Mark>();
   constructor(sql: string, dialect: Dialect = GENERIC, recursionLimit = 50) {
     this.sql = sql; this.dialect = dialect; this.limit = recursionLimit; this.depth = recursionLimit;
     this.tokens = tokenize(sql, dialect);
@@ -69,6 +73,8 @@ export class Parser {
   private fail(expected: string, t: Token = this.peek()): never {
     throw sqlErr(`Expected: ${expected}, found: ${tokenText(t)}${t.line === 0 ? '' : ` at Line: ${t.line}, Column: ${t.col}`}`);
   }
+  private noInfix(token: string, t: Token): never { throw sqlErr(`No infix parser for token ${token} at Line: ${t.line}, Column: ${t.col}`); }
+  private unsupportedUnary(t: Token): void { const o = UNARY[t.value]; if (o !== undefined && (this.dialect.name === 'postgresql' || (t.value === '@@' && this.has('geometric')))) throw notImpl(`Unsupported SQL unary operator ${o}`); }
   private expectOp(op: string): void { if (!this.op(op)) this.fail(op); }
   private expectOneOf(...ws: string[]): string { return this.oneOf(...ws) ?? this.fail(`one of ${ws.join(' or ')}`); }
   private expectKw(...ws: string[]): void { for (const w of ws) if (!this.kw(w)) this.fail(w); }
@@ -92,11 +98,12 @@ export class Parser {
   }
   private commaList0<T>(f: () => T, close: string): T[] { return this.isOp(close) ? [] : this.commaList(f); }
   private parens<T>(f: () => T): T { this.expectOp('('); const r = f(); this.expectOp(')'); return r; }
-  private textFrom(start: number): string { return normalizedText(this.tokens.slice(start, this.pos)); }
+  private textFrom(start: number): string { return normalizedText(this.tokens.slice(start, this.pos), this.marks); }
   private rest(start: number): Statement { while (this.peek().kind !== 'eof' && !this.isOp(';')) this.pos++; return { k: 'other', text: this.textFrom(start) }; }
 
   private ident(): Ident {
     const t = this.next();
+    this.marks.set(t, 'name');
     if (t.kind === 'word') return { value: t.value, quote: t.quote };
     if (t.kind === 'string') return { value: t.value, quote: "'" };
     if (t.kind === 'dqString') return { value: t.value, quote: '"' };
@@ -110,15 +117,18 @@ export class Parser {
   private identList(): Ident[] { return this.parens(() => this.commaList(() => this.ident())); }
   private alias(reserved: ReadonlySet<string>): Ident | null {
     const as = this.kw('AS'), t = this.peek();
+    this.marks.set(t, !as && reserved === COLUMN_ALIAS_RESERVED ? 'as' : 'name');
     if (t.kind === 'word' && (as || t.kw === '' || !reserved.has(t.kw))) { this.pos++; return { value: t.value, quote: t.quote }; }
     if (t.kind === 'string' || t.kind === 'dqString') { this.pos++; return { value: t.value, quote: t.kind === 'string' ? "'" : '"' }; }
     if (as) this.fail('an identifier after AS', t);
+    this.marks.delete(t);
     return null;
   }
   private tableAlias(): TableAlias | null {
     const name = this.alias(TABLE_ALIAS_RESERVED);
     if (name === null) return null;
     let columns: Ident[] = [];
+    this.marks.set(this.peek(), 'columns');
     if (this.op('(')) { columns = this.commaList(() => { const c = this.ident(); if (this.peek().kind === 'word') this.dataType(); return c; }); this.expectOp(')'); }
     return { name, columns };
   }
@@ -936,7 +946,7 @@ export class Parser {
         if (j === null) throw sqlErr(`expected OUTER, SEMI, ANTI or JOIN after ${w}`);
         if (j !== 'JOIN') this.expectKw('JOIN');
         kind = j === 'SEMI' ? (l ? 'leftSemi' : 'rightSemi') : j === 'ANTI' ? (l ? 'leftAnti' : 'rightAnti') : l ? 'left' : 'right';
-      } else if (w === 'ANTI' || w === 'SEMI') { this.pos++; this.expectKw('JOIN'); kind = w === 'ANTI' ? 'leftAnti' : 'leftSemi'; }
+      } else if (w === 'ANTI' || w === 'SEMI') { this.pos++; this.expectKw('JOIN'); add('unsupported', this.tableFactor(), this.joinConstraint(natural), w === 'ANTI' ? 'Anti' : 'Semi'); continue; }
       else if (w === 'FULL') { this.pos++; this.kw('OUTER'); this.expectKw('JOIN'); kind = 'full'; }
       else if (w === 'OUTER') this.fail('LEFT, RIGHT, or FULL');
       else if (natural) this.fail('a join type after NATURAL');
@@ -1084,7 +1094,6 @@ export class Parser {
     if (t.kind === 'op') {
       if (t.value === ':') { const n = this.peek(1); return n.kind === 'string' || n.kind === 'number' ? 0 : PREC.other; }
       if (t.value === '.') return 0;
-      if (t.value === '!' && !this.has('factorial')) return 0;
       return OP_PREC[t.value] ?? 0;
     }
     if (t.kw === '') return 0;
@@ -1102,17 +1111,21 @@ export class Parser {
     if (t.kind === 'op') {
       switch (t.value) {
         case '::': return { k: 'cast', kind: '::', expr: left, type: this.dataType(), format: false };
-        case '!': return { k: 'postfix', op: '!', expr: left };
+        case '!': if (!this.has('factorial')) this.noInfix('ExclamationMark', t); return { k: 'postfix', op: '!', expr: left };
         case ':': return this.jsonAccess(left);
         case '==': op = '='; break;
         case '<>': op = '!='; break;
         case '^': op = this.has('pgExp') ? 'POWER' : 'BIT_XOR'; break;
-        case '<<': case '>>': if (!this.has('shift')) this.fail('no infix parser', t); op = t.value; break;
+        case '<<': case '>>': if (!this.has('shift')) this.noInfix(t.value === '<<' ? 'ShiftLeft' : 'ShiftRight', t); op = t.value; break;
+        case '#': if (!this.has('geometric')) this.noInfix('Sharp', t); op = '#'; break;
+        case '@': if (!this.has('geometric')) this.noInfix('AtSign', t); op = 'At'; break;
+        case '^@': if (!['generic', 'postgresql'].includes(this.dialect.name)) this.noInfix('CaretAt', t); op = 'PGStartsWith'; break;
+        case '&&': if (this.dialect.name === 'mysql') { op = 'AND'; break; } if (this.dialect.name !== 'generic' && !this.has('geometric')) this.noInfix('Overlap', t); op = 'PGOverlap'; break;
         default: op = t.value;
       }
     } else switch (t.kw) {
       case 'AND': case 'OR': case 'XOR': case 'OVERLAPS': op = t.kw; break;
-      case 'DIV': op = 'DIV'; break;
+      case 'DIV': if (!['mysql', 'spark'].includes(this.dialect.name)) this.noInfix(`Word(Word { value: \\"${t.value}\\", quote_style: None, keyword: DIV })`, t); op = 'DIV'; break;
       case 'OPERATOR': {
         this.expectOp('(');
         const parts: string[] = [];
@@ -1240,7 +1253,8 @@ export class Parser {
         this.expectOp(')');
         return items.length === 1 ? { k: 'nested', expr: items[0]! } : { k: 'tuple', items };
       }
-      case ':': case '@': { const n = this.next(); if (n.kind === 'word' || n.kind === 'number') return { k: 'value', value: { k: 'placeholder', text: t.value + n.value } }; this.fail('placeholder', n); break; }
+      case '#': case '@@': case '!!': case '|/': case '||/': this.unsupportedUnary(t); break;
+      case ':': case '@': { this.unsupportedUnary(t); const n = this.next(); if (n.kind === 'word' || n.kind === 'number') return { k: 'value', value: { k: 'placeholder', text: t.value + n.value } }; this.fail('placeholder', n); break; }
       case '{': {
         if (!this.has('dictionary')) break;
         const entries = this.commaList0(() => { const key = this.ident(); this.expectOp(':'); return { key, value: this.expr() }; }, '}');
@@ -1353,6 +1367,7 @@ export class Parser {
   }
   private unreserved(t: Token): SqlExpr {
     const id: Ident = { value: t.value, quote: t.quote };
+    this.marks.set(t, 'name');
     if (this.isOp('(')) return this.functionCall([id]);
     if (this.has('lambda') && this.op('->')) return { k: 'lambda', params: [id], body: this.expr() };
     return { k: 'ident', id };
@@ -1388,7 +1403,7 @@ export class Parser {
         this.pos++;
         const n = this.peek();
         if (n.kind === 'string') { this.pos++; chain.push({ k: 'dot', expr: { k: 'ident', id: { value: n.value, quote: "'" } } }); }
-        else if (n.kind === 'word' && !this.isOp('(', 1)) { this.pos++; chain.push({ k: 'dot', expr: { k: 'ident', id: { value: n.value, quote: n.quote } } }); }
+        else if (n.kind === 'word' && !this.isOp('(', 1)) { this.pos++; this.marks.set(n, 'name'); chain.push({ k: 'dot', expr: { k: 'ident', id: { value: n.value, quote: n.quote } } }); }
         else {
           const e = this.attempt(() => { const x = this.prefix(); if (x.k !== 'function' && x.k !== 'value' && x.k !== 'ident') this.fail('an identifier or value'); return x; });
           chain.push({ k: 'dot', expr: e ?? { k: 'ident', id: this.ident() } });
@@ -1527,7 +1542,9 @@ export class Parser {
     return fields;
   }
   dataType(): SqlType {
+    const start = this.pos;
     let t = this.nest(() => this.baseType());
+    if (t.k !== 'custom') for (const x of this.tokens.slice(start, this.pos)) if (!this.marks.has(x)) this.marks.set(x, 'type');
     if (this.pendingClose === 0 && this.has('arrayBrackets')) while (this.op('[')) { const size = this.peek().kind === 'number' ? this.uint() : null; this.expectOp(']'); t = { k: 'array', item: t, size }; }
     return t;
   }
@@ -1606,17 +1623,47 @@ export const identText = (i: Ident): string => (i.quote === null ? i.value : `${
 export const nameText = (n: ObjectName): string => n.map(identText).join('.');
 
 const WORDS = set('ALL AND ANY AS ASC BETWEEN BY CASE CAST CREATE CROSS CURRENT DESC DISTINCT ELSE END EXCEPT EXISTS EXTERNAL FALSE FETCH FILTER FIRST FOLLOWING FROM FULL GROUP HAVING ILIKE IN INNER INTERSECT INTERVAL INTO IS JOIN LAST LATERAL LEFT LIKE LIMIT LOCATION NATURAL NOT NULL NULLS OFFSET ON OPTIONS OR ORDER OUTER OVER PARTITION PARTITIONED PRECEDING QUALIFY RANGE RECURSIVE REPLACE RIGHT ROW ROWS SELECT SET STORED TABLE THEN TO TRUE UNBOUNDED UNION UNNEST USING VALUES VIEW WHEN WHERE WINDOW WITH TEMPORARY IF');
-/** Source text with keywords in capitals and single spaces, close to how sqlparser prints statements. */
-function normalizedText(tokens: readonly Token[]): string {
-  let out = '', prev: Token | null = null;
-  for (const t of tokens) {
-    const text = t.kind === 'string' ? `'${t.value.replaceAll("'", "''")}'` : t.kw !== '' && WORDS.has(t.kw) ? t.kw : tokenText(t);
-    const tight = prev === null || (t.kind === 'op' && [')', ',', '.', ']', '::', '['].includes(t.value)) || (prev.kind === 'op' && ['(', '.', '[', '::'].includes(prev.value))
-      || (t.kind === 'op' && t.value === '(' && prev.kind === 'word' && !WORDS.has(prev.kw));
-    out += (tight ? '' : ' ') + text;
-    prev = t;
+/** A name, even if it reads like a keyword; a name given without AS; the parenthesis of an alias's columns; a part of a type. */
+type Mark = 'name' | 'as' | 'columns' | 'type';
+/** Syntax that looks like a function, which sqlparser prints in capitals. */
+const SPECIAL = set('SUBSTRING SUBSTR EXTRACT POSITION TRIM CEIL FLOOR OVERLAY STRUCT CAST TRY_CAST SAFE_CAST');
+/** Whether an unquoted word that is no name is a keyword. Some are only next to certain others. */
+function isKeyword(t: Token, prev: Token | undefined, next: Token | undefined, before: Token | undefined): boolean {
+  if (WORDS.has(t.kw)) return true;
+  switch (t.kw) {
+    case 'IGNORE': case 'RESPECT': return next?.kw === 'NULLS';
+    case 'AT': return next?.kw === 'TIME';
+    case 'TIME': return prev?.kw === 'AT';
+    case 'ZONE': return prev?.kw === 'TIME';
+    case 'GROUPING': return next?.kw === 'SETS';
+    case 'SETS': return prev?.kw === 'GROUPING';
+    case 'ROLLUP': case 'CUBE': return next?.value === '(';
+    case 'EXCLUDE': return prev?.value === '*';
+    case 'FOR': return prev?.kind !== 'op' || prev.value === ')';
+    case 'BOTH': case 'LEADING': case 'TRAILING': return before?.kw === 'TRIM';
+    default: return (SPECIAL.has(t.kw) && next?.value === '(') || (DATE_FIELDS.has(t.kw) && (before?.kw === 'EXTRACT' || before?.kw === 'INTERVAL'));
   }
-  return out;
+}
+/** Source text with keywords in capitals and single spaces, close to how sqlparser prints statements. */
+function normalizedText(tokens: readonly Token[], marks: ReadonlyMap<Token, Mark>): string {
+  const isOp = (t: Token | undefined, ...ops: string[]): boolean => t !== undefined && t.kind === 'op' && ops.includes(t.value);
+  const isName = (t: Token): boolean => marks.get(t) === 'name' || marks.get(t) === 'as', isType = (t: Token | undefined): boolean => t !== undefined && marks.get(t) === 'type';
+  const keyword = (i: number): boolean => { const t = tokens[i]; return t !== undefined && t.kw !== '' && !isName(t) && (isType(t) || isKeyword(t, tokens[i - 1], tokens[i + 1], tokens[i - 2])); };
+  /** Whether a sign belongs to the value after it. */
+  const unary = (i: number): boolean => isOp(tokens[i], '-', '+') && (i === 0 || keyword(i - 1) || (tokens[i - 1]!.kind === 'op' && !isOp(tokens[i - 1], ')', ']', '}')));
+  /** Whether a parenthesis follows the word before it without a space. */
+  const call = (i: number): boolean => {
+    const w = tokens[i - 1]!;
+    if (w.kind !== 'word' || marks.get(tokens[i]!) === 'columns') return false;
+    return !keyword(i - 1) || isType(w) || SPECIAL.has(w.kw) || w.kw === 'USING' || w.kw === 'UNNEST' || (['ANY', 'SOME', 'ALL'].includes(w.kw) && tokens[i - 2]?.kind === 'op');
+  };
+  return tokens.map((t, i) => {
+    const prev = tokens[i - 1], bool = (t.kw === 'TRUE' || t.kw === 'FALSE') && !(prev?.kw === 'IS' || (prev?.kw === 'NOT' && tokens[i - 2]?.kw === 'IS'));
+    const text = t.kind === 'string' ? `'${t.value.replaceAll("'", "''")}'` : bool ? t.kw.toLowerCase() : keyword(i) ? t.kw : tokenText(t);
+    const tight = prev === undefined || isOp(t, ')', ',', '.', ']', '::', '}', ':') || (isOp(t, '[') && (prev.kind !== 'op' || isOp(prev, ')', ']')) && !keyword(i - 1)) || isOp(prev, '(', '.', '[', '::', '{') || unary(i - 1) || (isOp(t, '(') && call(i))
+      || (isType(t) && isOp(t, '<', '>', '[')) || (isType(prev) && isOp(prev, '<'));
+    return `${tight ? '' : ' '}${marks.get(t) === 'as' ? 'AS ' : ''}${text}`;
+  }).join('');
 }
 
 /** Parses SQL text into statements. */

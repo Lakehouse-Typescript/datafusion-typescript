@@ -37,3 +37,37 @@ PREPARE p5(INT) AS SELECT a, to_char(d, '%Y/%m'), round(2.567, $1) FROM t WHERE 
 EXECUTE p5(1)
 ----
 1 | 2024/03 | 2.6
+
+PREPARE p6 AS SELECT TIMESTAMP '2024-03-10T12:00:00' - ($1 + INTERVAL '90 minutes'), MAP {'a': NULL, 'b': TIMESTAMP '2024-03-10T12:00:00'}['a'] - ($1 + INTERVAL '90 minutes'), $2
+
+EXECUTE p6(INTERVAL '1 day', 1)
+----
+2024-03-09T10:30:00 | NULL | 1
+
+EXECUTE p6(TIMESTAMP '2024-01-01', 1)
+----
+69 days 10 hours 30 mins 0.000000000 secs | NULL | 1
+
+PREPARE p7 AS SELECT arrow_typeof(CASE WHEN false THEN 1.5 ELSE 1 END), concat('a', NULL), CASE 'abc' WHEN 'x' THEN true WHEN 'k' THEN (TIME '12:34:56' < 'b') ELSE false END, 3 / nullif(1.5::decimal(5,1), 0), $1
+
+EXECUTE p7(1)
+----
+Float64 | a | false | 2.0000 | 1
+
+PREPARE p8(BIGINT) AS SELECT * FROM (SELECT $1 FROM t JOIN LATERAL (SELECT 1 FROM (SELECT s FROM t b WHERE b.a = t.a) c WHERE $1 IN (36)) d ON true WHERE arrow_try_cast(round(TRY_CAST(NULL AS TINYINT), 1), 'Boolean')) CROSS JOIN (VALUES (0), (1))
+
+EXECUTE p8(6)
+
+PREPARE p9(BIGINT) AS SELECT [sum(1) FILTER (WHERE $1 > 5)] AS a, sum(1) FILTER (WHERE $1 > 5) AS b
+----
+error: Schema error: Schema contains duplicate unqualified field name "sum(Int64(1)) FILTER (WHERE $1 > Int64(5))"
+
+PREPARE p10(BIGINT) AS SELECT [column1 + $1] AS a, count(*) FROM (VALUES (1), (2)) GROUP BY column1 + $1
+----
+error: Error during planning: Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column "column1" must appear in the GROUP BY clause or must be part of an aggregate function, currently only "column1 + $1, count(Int64(1))" appears in the SELECT clause satisfies this requirement
+
+PREPARE p11(BIGINT) AS SELECT sum(column1 + $1) AS a, sum(column1 + $1) + 1 AS b FROM (VALUES (1), (2)) HAVING sum(column1 + $1) > 1
+
+EXECUTE p11(2)
+----
+7 | 8
