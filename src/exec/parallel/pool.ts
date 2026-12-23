@@ -4,6 +4,7 @@ import { DataFusionError } from '../../util/errors.ts';
 import type { Message } from './link.ts';
 import type { Report } from './metrics.ts';
 import { type PackedError, unpackError } from './ship.ts';
+import { RUN } from '../spill.ts';
 
 /** What the thread of the session tells a worker, besides what all threads tell each other. */
 export type Order =
@@ -63,7 +64,7 @@ export class Pool {
   }
   private grow(to: number): void {
     while (this.workers.length < to) {
-      const me = this.workers.length, w = new Worker(SCRIPT, { workerData: { me }, ...(EVALUATED && { execArgv: [] }), resourceLimits: { maxYoungGenerationSizeMb: YOUNG_MB } });
+      const me = this.workers.length, w = new Worker(SCRIPT, { workerData: { me, datafusionRun: RUN }, ...(EVALUATED && { execArgv: [] }), resourceLimits: { maxYoungGenerationSizeMb: YOUNG_MB } });
       this.workers.push(w);
       w.on('message', (m: Envelope | Ended | Refused) => { this.receive(me, m); });
       w.on('error', (e: Error) => { this.lost(e); });

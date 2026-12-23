@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DataType as D } from '../../src/arrow/datatype.ts';
 import { type SortColumn, sortIndices } from '../../src/arrow/sort.ts';
-import { Vector } from '../../src/arrow/vector.ts';
+import { type Raw, Vector } from '../../src/arrow/vector.ts';
 import { sortInSteps } from '../../src/exec/sort-steps.ts';
 import { TaskContext } from '../../src/physical/plan.ts';
 import { SessionContext, f } from '../../src/index.ts';
@@ -11,11 +11,11 @@ let seed = 7;
 const random = (): number => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
 const pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)]!;
 const N = 200_000, WORDS = ['', 'a', 'ab', 'b', '\ud83d\ude00', '\uffee', '\ue000x', 'z\ud83d\ude00', '\u00e9'];
-const column = (type: D, make: () => unknown, nulls: boolean): Vector => Vector.from(type, Array.from({ length: N }, () => (nulls && random() < 0.1 ? null : make())));
+const column = (type: D, make: () => Raw, nulls: boolean): Vector => Vector.from(type, Array.from({ length: N }, () => (nulls && random() < 0.1 ? null : make())));
 
 test('sorting in steps gives the same order as sorting at once', async () => {
   const { state } = new SessionContext(), ctx = new TaskContext(state, state.functionSession());
-  const makers: readonly (readonly [D, () => unknown])[] = [
+  const makers: readonly (readonly [D, () => Raw])[] = [
     [D.Utf8, () => pick(WORDS) + pick(WORDS) + Math.floor(random() * 1e6).toString(36)], [D.Utf8, () => pick(WORDS)], [D.Utf8, () => 'same'],
     [D.Float64, () => pick([0, -0, NaN, Infinity, -Infinity, 1.5, random() * 100])], [D.Int32, () => Math.floor(random() * 5)], [D.Decimal128(38, 2), () => BigInt(Math.floor(random() * 1000)) * 10n ** 20n],
     [D.Int64, () => Math.floor(random() * 1e12)],

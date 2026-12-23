@@ -1,9 +1,11 @@
 // Ported from Apache DataFusion's execution/disk_manager.rs and physical-plan/spill (Apache-2.0).
 /* Rows that do not fit in memory, on disk as Arrow streams. */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isMainThread, workerData } from 'node:worker_threads';
 import { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import { sliceBytes } from '../arrow/size.ts';
@@ -20,23 +22,55 @@ export interface SpillMetrics { readonly count: Metric; readonly bytes: Metric; 
 
 /** Stops work that goes on after its query has failed or nobody wants more rows. Nobody sees this error. */
 export const queryOver = (): DataFusionError => new DataFusionError('EXECUTION', 'the query is over');
+/** Part of the names of all folders that this program makes, on any of its threads. */
+export const RUN: string = (workerData as { readonly datafusionRun?: string } | null)?.datafusionRun ?? randomUUID().slice(0, 8);
+/** Whether the threads of this engine work here. The one that started them looks after what they leave. */
+const HELPS = (workerData as { readonly datafusionRun?: string } | null)?.datafusionRun !== undefined;
+/** Removes the folders of queries that are still running when the program ends. It is told of queries that may have some. */
+class Sweeper {
+  private queries = 0;
+  private readonly roots = new Set<string>();
+  /** Ending by a signal is not an exit, so the folders would stay. */
+  private readonly onSignal = (signal: NodeJS.Signals): void => {
+    // If the program has a listener of its own, it is up to that what happens.
+    if (process.listenerCount(signal) > 1) return;
+    this.sweep();
+    this.listen(false);
+    process.kill(process.pid, signal);
+  };
+  private readonly sweep = (): void => {
+    for (const root of this.roots) try { for (const d of readdirSync(root)) if (d.startsWith(`datafusion-${RUN}-`)) rmSync(join(root, d), { recursive: true, force: true }); } catch { /* There is nobody left to tell. */ }
+  };
+  private listen(on: boolean): void {
+    if (isMainThread) for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) if (on) process.on(s, this.onSignal); else process.off(s, this.onSignal);
+    if (on) process.on('exit', this.sweep); else process.off('exit', this.sweep);
+  }
+  began(root: string): void { this.roots.add(root); if (this.queries++ === 0 && !HELPS) this.listen(true); }
+  ended(): void { if (--this.queries === 0 && !HELPS) this.listen(false); }
+}
+const SWEEPER = new Sweeper();
 /** Temporary files of one query. They are in a folder of their own, which goes away with the query. */
 export class SpillFolder {
   readonly usage: DiskUsage;
   readonly config: Config;
   private dir: string | null = null;
   private count = 0;
+  private watched = false;
   /** Set at the end of the query. What still runs then must not leave files behind. */
   over = false;
   constructor(config: Config, usage: DiskUsage) { this.config = config; this.usage = usage; }
+  private get root(): string { const chosen = this.config.get('runtime.temp_directory'); return chosen === null ? tmpdir() : resolve(chosen); }
+  /** Says that this query may write files, here or on other threads. */
+  watch(): void { if (!this.watched && !this.over) { this.watched = true; SWEEPER.began(this.root); } }
   /** A path for a new file. */
   path(what: string): string {
     if (this.over) throw queryOver();
     if (this.dir === null) {
-      const chosen = this.config.get('runtime.temp_directory'), root = chosen === null ? tmpdir() : resolve(chosen);
+      const { root } = this;
+      this.watch();
       try {
-        if (chosen !== null) mkdirSync(root, { recursive: true });
-        this.dir = mkdtempSync(join(root, 'datafusion-'));
+        if (this.config.get('runtime.temp_directory') !== null) mkdirSync(root, { recursive: true });
+        this.dir = mkdtempSync(join(root, `datafusion-${RUN}-`));
       } catch (e) { throw new DataFusionError('IO', (e as Error).message, { cause: e }); }
     }
     return join(this.dir, `${what.replace(/[^\w-]+/g, '_').slice(0, 60)}-${this.count++}.arrow`);
@@ -45,6 +79,7 @@ export class SpillFolder {
   get limit(): number { return this.config.bytes('runtime.max_temp_directory_size') ?? Infinity; }
   remove(): void {
     this.over = true;
+    if (this.watched) { this.watched = false; SWEEPER.ended(); }
     if (this.dir === null) return;
     const { dir } = this;
     // This fails if a file is just being created, or on some systems if one is still being read. Both end soon. Nothing more can be done about it here.

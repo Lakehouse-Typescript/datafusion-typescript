@@ -292,7 +292,8 @@ export function rowsToBatches(rows: readonly object[], schema: Schema | null): {
 
 /** Arrays that already are what a column holds. */
 function wrapped(v: ArrayLike<unknown>): Vector | null {
-  const make = (t: DataType): Vector => new Vector(t, v.length, v as never);
+  // Copied, since the program may go on to fill its array with other values.
+  const make = (t: DataType): Vector => new Vector(t, v.length, (v as Float64Array).slice() as never);
   if (v instanceof Float64Array) return make(D.Float64);
   if (v instanceof Float32Array) return make(D.Float32);
   if (v instanceof Int32Array) return make(D.Int32);
@@ -305,7 +306,7 @@ function wrapped(v: ArrayLike<unknown>): Vector | null {
   return v instanceof BigUint64Array ? make(D.UInt64) : null;
 }
 export type ColumnValues = ArrayLike<unknown> & Iterable<unknown>;
-/** Makes batches of columns given as arrays. Typed arrays are used as they are, without a copy. */
+/** Makes batches of columns given as arrays. */
 export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>, schema: Schema | null): { readonly schema: Schema; readonly batches: RecordBatch[] } {
   const names = schema?.names() ?? Object.keys(columns), n = columns[names[0]!]?.length ?? 0;
   const vectors = names.map((name, i) => {

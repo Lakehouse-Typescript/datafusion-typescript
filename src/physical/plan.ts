@@ -214,7 +214,7 @@ export class TaskContext {
   /** Memory for what an operator keeps. `name` is what errors call the operator. It is given back when the query ends, if not before. */
   reserve(name: string, canSpill = false): MemoryReservation {
     const r = new MemoryReservation(this.memory, name, canSpill);
-    if (r.limited) this.atEnd(() => { r.close(); });
+    if (r.limited) { this.folder.watch(); this.atEnd(() => { r.close(); }); }
     return r;
   }
   /** Whether asking for memory can fail. */
