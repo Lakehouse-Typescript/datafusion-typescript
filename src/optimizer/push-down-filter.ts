@@ -1,6 +1,6 @@
 // Ported from Apache DataFusion's push_down_filter (Apache-2.0).
 import { columnAt } from '../logical/builder.ts';
-import { BinaryExpr, type ColumnExpr, type Expr, andAll, columnsOf, conjuncts, dedupe, exprKey, isVolatile, some, unalias, walk } from '../logical/expr.ts';
+import { BinaryExpr, type ColumnExpr, type Expr, andAll, columnsOf, conjuncts, dedupe, exprEquals, exprKey, isVolatile, some, unalias, walk } from '../logical/expr.ts';
 import {
   type Aggregate, AsOfJoin, EmptyRelation, Filter, type Join, type LogicalPlan, MaterializedCte, Projection, type TableScan, type Unnest, type Window, mapInputs, withSchema,
 } from '../logical/plan.ts';
@@ -106,7 +106,7 @@ function intoScan(f: Filter, scan: TableScan): LogicalPlan {
   if (support.length > 0 && support.length !== plain.length) throw internalErr(`Assertion failed: non_volatile_filters.len() == supported_filters.len() (left: ${plain.length}, right: ${support.length}): Vec returned length: ${support.length} from supports_filters_pushdown is not the same size as the filters passed, which length is: ${plain.length}`);
   if (support.every((s) => s === 'unsupported')) return f;
   const filters = dedupe([...scan.filters, ...plain.filter((_, i) => support[i] !== 'unsupported')]);
-  if (filters.length === scan.filters.length && support.every((s) => s === 'inexact')) return f;
+  if (filters.length === scan.filters.length && filters.every((e, i) => exprEquals(e, scan.filters[i]!)) && support.every((s) => s === 'inexact')) return f;
   return withFilters([...plain.filter((_, i) => support[i] !== 'exact'), ...random, ...queries], scan.with({ filters }));
 }
 

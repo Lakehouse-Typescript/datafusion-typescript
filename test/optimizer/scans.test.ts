@@ -78,3 +78,7 @@ test('long conditions and wide tables', async () => {
   ]) assert.ok((await changes(s, sql)).length > 1);
   assert.ok(performance.now() - start < 15_000);
 });
+test('a scan gets a new filter in the same round in which another one turns out to be there twice', async () => {
+  const last = (await changes(await session(), 'SELECT count(*) FROM u, p WHERE (x = raw AND v IN (1, 2, 3) AND x > 5) OR (x = raw AND v IN (4, 5, 6) AND x > 7)')).at(-1)!.plan.toString();
+  assert.match(last, /partial_filters=\[p\.v IN \(\[Int64\(1\), .*, Int64\(6\)\]\), p\.v IN \(\[Int64\(1\), Int64\(2\), Int64\(3\)\]\) OR p\.v IN \(\[Int64\(4\), Int64\(5\), Int64\(6\)\]\)\]/);
+});

@@ -1,11 +1,14 @@
 /* Replaces the parts of an expression that read no data by their value. */
-import { type Expr, LiteralExpr, mapUp } from '../../logical/expr.ts';
+import { DataType as D, isString, typeEquals, type DataType } from '../../arrow/datatype.ts';
+import { Scalar } from '../../arrow/vector.ts';
+import { type CaseExpr, type Expr, LiteralExpr, mapUp } from '../../logical/expr.ts';
 import { DFSchema } from '../../logical/schema.ts';
 import { fieldOf, typeOf } from '../../logical/types.ts';
 import { DataFusionError } from '../../util/errors.ts';
 import type { OptimizeContext } from '../rule.ts';
 import { Coercer } from '../type-coercion.ts';
 import { isCostlyPattern, isRegexOp } from './regex.ts';
+import { isLit } from './utils.ts';
 
 const NOWHERE = DFSchema.empty();
 /** Whether a node, with constant operands, has a value that planning may compute. */
@@ -30,6 +33,38 @@ const isKept = (e: Expr): boolean =>
   (e.kind === 'scalarFn' && e.func.keepCall !== undefined && e.args.every((a) => a.kind === 'literal') && e.func.keepCall(e.args.map((a) => (a as LiteralExpr).value)))
   || (e.kind === 'binary' && isRegexOp(e.op) && isCostlyPattern(e.op, e.right));
 
+/** The value of a CASE whose parts were not cast to common types: a branch keeps its own type, ELSE gets that of the first branch. Null if it takes more than constants. */
+function valueOfCase(e: CaseExpr, ctx: OptimizeContext): Scalar | null {
+  const base = e.operand === null ? Scalar.bool(true) : valueOf(e.operand);
+  if (base === null) return null;
+  if (!base.isNull) for (const [when, then] of e.branches) {
+    const x = valueOf(when);
+    if (x === null || !typeEquals(x.type, base.type)) return null;
+    if (ctx.evaluate(e.operand === null ? when : e.operand.eq(when)).value === true) return valueOf(then);
+  }
+  const type = [...e.branches.map(([, then]) => then), ...(e.otherwise === null ? [] : [e.otherwise])].map((x) => orNull(() => typeOf(x, NOWHERE)) ?? D.Null).find((t) => t.kind !== 'Null') ?? D.Null;
+  if (e.otherwise === null) return Scalar.null(type);
+  const other = valueOf(e.otherwise);
+  return other === null || typeEquals(other.type, type) ? other : ctx.evaluate(e.otherwise.tryCast(type));
+}
+const isNullIf = (e: Expr): boolean => e.kind === 'scalarFn' && e.func.name === 'nullif';
+const valueOf = (e: Expr): Scalar | null => (isLit(e) ? e.value : null);
+/** What takes a NULL without a type next to operands of one type, and gives the value that it has after they were cast. */
+const TAKE_NULLS = new Set(['array_resize', 'btrim', 'concat', 'date_bin', 'decode', 'encode', 'factorial', 'greatest', 'inList', 'lcm', 'least', 'ltrim', 'make_array', 'nanvl', 'nullif', 'repeat', 'rtrim', 'signum', 'to_char']);
+/** What is NULL as soon as an operand is, before it looks at the types. */
+const NULL_FIRST = new Set(['atan2', 'make_date', 'round']);
+/** Whether a node whose operands were not cast has a value all the same. */
+function takesUncast(e: Expr): boolean {
+  const operands = e.children();
+  if (!operands.every(isLit)) return false;
+  const types = operands.map((x) => x.value.type), known = types.filter((t) => t.kind !== 'Null'), [a, b] = types, name = e.kind === 'scalarFn' ? e.func.name : e.kind;
+  if (e.kind === 'binary' && e.op === '-') return a!.kind === 'Timestamp' && b!.kind === 'Timestamp' && a!.unit === b!.unit;
+  if (e.kind === 'unary') return e.op === 'not' && known.length === 0;
+  if (name === 'array_resize') return types[2]?.kind === 'Null';
+  if (NULL_FIRST.has(name) && operands.some((x) => x.value.isNull)) return true;
+  return TAKE_NULLS.has(name) && known.length < types.length && (name !== 'nullif' || known.length > 0) && known.every((t) => typeEquals(t, known[0]!) && (name !== 'concat' || isString(t)));
+}
+
 /** An expression that fails stays as it is, so that the error comes only when the value is needed; a cast of a literal fails at once. */
 export function foldConstants(e: Expr, ctx: OptimizeContext): Expr {
   const failed = new Set<Expr>(); // what is around them may still have a value
@@ -38,8 +73,10 @@ export function foldConstants(e: Expr, ctx: OptimizeContext): Expr {
   return mapUp(e, (x) => {
     if (x.kind === 'literal' || x.kind === 'column' || !x.children().every((c) => c.kind === 'literal' || failed.has(c)) || !isComputable(x, ctx) || isKept(x)) return x;
     try {
-      if (types !== null && types.expr(x) !== x) { failed.add(x); return x; }
-      const v = ctx.evaluate(x), meta = orNull(() => fieldOf(x, NOWHERE).metadata);
+      const typed = types === null ? x : types.expr(x);
+      const chosen = types === null ? null : x.kind === 'case' ? valueOfCase(x, ctx) : isNullIf(x) && typed !== x && x.children().every(isLit) && !ctx.evaluate(typed).isNull ? valueOf(x.children()[0]!) : null;
+      if (chosen === null && ((typed !== x && !takesUncast(x)) || (types !== null && !x.children().every(isLit)))) { failed.add(x); return x; }
+      const v = chosen ?? ctx.evaluate(x.kind === 'binary' ? x : typed), meta = orNull(() => fieldOf(x, NOWHERE).metadata);
       return new LiteralExpr(v, meta === null || Object.keys(meta).length === 0 ? null : meta);
     } catch (error) {
       if (!(error instanceof DataFusionError) || (x.kind === 'cast' && x.expr.kind === 'literal')) throw error;

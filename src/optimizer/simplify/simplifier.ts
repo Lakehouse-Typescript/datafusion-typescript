@@ -71,6 +71,8 @@ function simplifyNode(e: Expr, info: SimplifyInfo): Expr {
   }
 }
 
+/** Constants of a prepared statement may be compared before they have the same time zone. */
+const isSameInstant = (a: Expr, b: Expr): boolean => isLit(a) && isLit(b) && a.value.type.kind === 'Timestamp' && b.value.type.kind === 'Timestamp' && a.value.type.unit === b.value.type.unit && !a.value.isNull && a.value.value === b.value.value;
 function simplifyBinary(e: BinaryExpr, info: SimplifyInfo): Expr | null {
   const { left: l, op, right: r } = e;
   if (nullOnNull(op) && (isNullLit(l) || isNullLit(r))) return new LiteralExpr(Scalar.null(info.typeOf(e)));
@@ -79,7 +81,7 @@ function simplifyBinary(e: BinaryExpr, info: SimplifyInfo): Expr | null {
     case '=': case '!=': {
       const eq = op === '=';
       for (const [b, x] of [[l, r], [r, l]] as const) if (isBoolLit(b) && info.typeOf(x).kind === 'Boolean') return b.value.isNull ? NULL_BOOL : (b.value.value === true) === eq ? x : x.not();
-      if (eq && exprEquals(l, r) && !isVolatile(l)) return info.nullable(l) ? l.isNotNull().or(NULL_BOOL) : TRUE;
+      if (eq && (exprEquals(l, r) || isSameInstant(l, r)) && !isVolatile(l)) return info.nullable(l) ? l.isNotNull().or(NULL_BOOL) : TRUE;
       if (l.kind === 'case' && l.operand === null && isLit(r) && l.branches.every(([, then]) => isLit(then)) && (l.otherwise === null || isLit(l.otherwise))) {
         const compare = (x: Expr): Expr => new BinaryExpr(x, op, r);
         return new CaseExpr(null, l.branches.map(([when, then]) => [when, compare(then)]), l.otherwise && compare(l.otherwise));
