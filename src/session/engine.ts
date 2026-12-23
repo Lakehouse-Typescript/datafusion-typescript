@@ -77,8 +77,15 @@ export class Engine implements StatementHost {
   private context({ signal = null }: RunOptions): TaskContext { return new TaskContext(this.state, this.state.functionSession(), { signal }); }
   /** Rows of a plan as they are produced. Leaving the loop stops the query. */
   async *stream(p: ExecutionPlan, options: RunOptions = {}): AsyncGenerator<RecordBatch, void, undefined> {
-    const ctx = this.context(options);
-    try { yield* mergePartitions(distribute(p, ctx), ctx); } catch (e) { throw tooDeep(e); } finally { ctx.end(); }
+    const ctx = this.context(options), { signal } = ctx, rows = mergePartitions(distribute(p, ctx), ctx);
+    // A query that is aborted closes its files at once, even if nobody asks for another batch.
+    const stop = (): void => { rows.return().catch(() => {}).finally(() => { ctx.end(); }); };
+    signal?.addEventListener('abort', stop, { once: true });
+    try {
+      yield* rows;
+      // The rows end early, which must not look like the end of the result.
+      signal?.throwIfAborted();
+    } catch (e) { throw tooDeep(e); } finally { signal?.removeEventListener('abort', stop); ctx.end(); }
   }
   /** All batches, by partition. Those without rows count too: they show when a table is made from the result. */
   async partitions(p: ExecutionPlan, options: RunOptions = {}): Promise<RecordBatch[][]> {

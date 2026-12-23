@@ -163,3 +163,18 @@ test('a DataFrame can be used in another query many times', async () => {
   assert.deepEqual(await df.toRows(), [{ g: 'a', v: 201 }, { g: 'b', v: 202 }]);
   assert.deepEqual(await df.filter(col('v').gt(201)).toRows(), [{ g: 'b', v: 202 }]);
 });
+test('a query that is stopped lets go of its sources at once, and does not look finished', async () => {
+  for (const partitions of [1, 4]) for (const how of ['close', 'signal'] as const) {
+    let open = 0;
+    const own = new SessionContext({ settings: { 'execution.target_partitions': partitions, 'execution.batch_size': 100 } }), abort = new AbortController();
+    own.register('numbers', defineTable({ schema: { n: DataType.Int32 }, async *scan() { open++; try { for (let i = 0; i < 1e6; i++) yield { n: i }; } finally { open--; } } }));
+    const rows = own.sql('SELECT n FROM numbers WHERE n >= 0 UNION ALL SELECT n FROM numbers').batches({ signal: abort.signal });
+    assert.equal((await rows.next()).done, false);
+    assert.ok(open > 0);
+    if (how === 'close') await own.close(); else abort.abort(new Error('enough'));
+    await new Promise((r) => { setTimeout(r, 20); });
+    assert.equal(open, 0, `${partitions} partitions, ${how}`);
+    await assert.rejects(async () => { while (!(await rows.next()).done); }, how === 'close' ? /The session was closed/ : /enough/);
+    await own.close();
+  }
+});
