@@ -1,5 +1,6 @@
 /* Snappy raw format (https://github.com/google/snappy/blob/main/format_description.txt). */
 import { DataFusionError } from './errors.ts';
+import { align, kernels, SPARE } from './kernels.ts';
 
 const bad = (m: string): DataFusionError => new DataFusionError('PARQUET', `External: snappy: ${m}`);
 
@@ -18,11 +19,31 @@ function header(src: Uint8Array): [size: number, start: number] {
 }
 export const snappyLength = (src: Uint8Array): number => header(src)[0];
 
+const checked = (src: Uint8Array, want: number): number => {
+  const [size, start] = header(src);
+  if (size !== want) throw bad(`corrupt input (expected ${want} bytes but the header says ${size})`);
+  return start;
+};
+/**
+ * Decompresses `src`, which must give `size` bytes, in the memory of the kernels. Returns where the result is until the next
+ * use of that memory, or -1 if it does not fit. The result starts at a multiple of 16, after `before` free bytes and before
+ * `after` of them.
+ */
+export function snappyInHeap(src: Uint8Array, size: number, before = 0, after = 0): number {
+  const start = checked(src, size), at = align(src.length + SPARE + before);
+  if (kernels === null || !kernels.room(at + size + SPARE + after)) return -1;
+  kernels.heap.u8.set(src, 0);
+  if (kernels.run.snappy(start, src.length, at, at + size) !== at + size) throw bad('corrupt input');
+  return at;
+}
 /** Decompresses `src` into `out`, which must have exactly the right size. */
 export function snappyDecompressInto(src: Uint8Array, out: Uint8Array): void {
-  const [size, start] = header(src);
-  if (size !== out.length) throw bad(`corrupt input (expected ${out.length} bytes but the header says ${size})`);
-  const end = src.length;
+  const at = snappyInHeap(src, out.length);
+  if (at >= 0) out.set(kernels!.heap.u8.subarray(at, at + out.length)); else decompressSlowly(src, out);
+}
+/** The same without WebAssembly. */
+export function decompressSlowly(src: Uint8Array, out: Uint8Array): void {
+  const start = checked(src, out.length), size = out.length, end = src.length;
   let ip = start, op = 0;
   while (ip < end) {
     const tag = src[ip++]!;

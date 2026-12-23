@@ -180,7 +180,7 @@ export async function* mergeSorted(inputs: readonly AsyncGenerator<RecordBatch, 
     };
     await Promise.all(inputs.map((_, i) => read(i)));
     const t = new Tournament(heads, keys.map((k, i) => rawOrder(k, types[i]!)), fair), out = new Gatherer(schema, batchSize, inputs.length, memory), most = maxBytes ?? Infinity;
-    const take = (): RecordBatch => { const b = out.take(); if (ctx.measures) sizeExact(b.columns); return b; };
+    const take = (): RecordBatch => { const b = out.take(); sizeExact(b.columns); return b; };
     let left = fetch ?? Infinity, bytes = 0;
     for (;;) {
       const { winner } = t, h = heads[winner]!;

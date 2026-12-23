@@ -72,7 +72,7 @@ export class ExternalSorter {
   private *sorted(): Generator<RecordBatch, void, undefined> {
     if (this.batches.length === 0) return;
     const { batchSize } = this.ctx, all = concatBatches(this.schema, this.batches.splice(0)), order = sortIndices(sortColumns(this.keys, all), all.numRows);
-    for (let i = 0; i < order.length; i += batchSize) { const b = all.take(order.subarray(i, i + batchSize)); if (this.ctx.measures) sizeExact(b.columns); yield b; }
+    for (let i = 0; i < order.length; i += batchSize) { const b = all.take(order.subarray(i, i + batchSize)); sizeExact(b.columns); yield b; }
   }
   private async spill(): Promise<void> {
     const f = await this.spiller.write(this.sorted(), 'Sorting');

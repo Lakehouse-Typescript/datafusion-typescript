@@ -18,15 +18,20 @@ import { DataFusionError, arrowErr } from '../util/errors.ts';
 export class DiskUsage { bytes = 0; files = 0; }
 export interface SpillMetrics { readonly count: Metric; readonly bytes: Metric; readonly rows: Metric }
 
+/** Stops work that goes on after its query has failed or nobody wants more rows. Nobody sees this error. */
+export const queryOver = (): DataFusionError => new DataFusionError('EXECUTION', 'the query is over');
 /** Temporary files of one query. They are in a folder of their own, which goes away with the query. */
 export class SpillFolder {
   readonly usage: DiskUsage;
   readonly config: Config;
   private dir: string | null = null;
   private count = 0;
+  /** Set at the end of the query. What still runs then must not leave files behind. */
+  over = false;
   constructor(config: Config, usage: DiskUsage) { this.config = config; this.usage = usage; }
   /** A path for a new file. */
   path(what: string): string {
+    if (this.over) throw queryOver();
     if (this.dir === null) {
       const chosen = this.config.get('runtime.temp_directory'), root = chosen === null ? tmpdir() : resolve(chosen);
       try {
@@ -39,9 +44,11 @@ export class SpillFolder {
   /** Bytes that may be on disk at once. */
   get limit(): number { return this.config.bytes('runtime.max_temp_directory_size') ?? Infinity; }
   remove(): void {
+    this.over = true;
     if (this.dir === null) return;
-    // A file that is still being read cannot be removed on every system. Nothing more can be done about it here.
-    try { rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* left to the system */ }
+    const { dir } = this;
+    // This fails if a file is just being created, or on some systems if one is still being read. Both end soon. Nothing more can be done about it here.
+    try { rmSync(dir, { recursive: true, force: true }); } catch { rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {}); }
     this.dir = null;
   }
 }

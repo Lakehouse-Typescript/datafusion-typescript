@@ -247,12 +247,18 @@ export function gather(dict: Data, codes: Int32Array): Data {
   gatherLoop(cls(dict))(dict as NumData, codes, out as NumData);
   return out;
 }
+const gatherFromLoop = perKey((dict: NumData, codes: Int32Array, from: number, out: NumData, at: number, n: number): void => { for (let i = 0; i < n; i++) out[at + i] = dict[codes[from + i]!]!; });
+/** Looks `n` codes up in a dictionary. */
+export function gatherFrom(dict: NumData, codes: Int32Array, from: number, out: NumData, at: number, n: number): void { gatherFromLoop(cls(dict))(dict, codes, from, out, at, n); }
+/** Copies `n` numbers between arrays of the same kind. */
+export function copyFrom(src: NumData, from: number, out: NumData, at: number, n: number): void { (out as Float64Array).set((src as Float64Array).subarray(from, from + n), at); }
+export const badCode = (k: number): Error => parquetErr(`Invalid dictionary index, the dictionary has ${k} values`);
 /** Fails when a code points outside a dictionary of `k` values. */
 export function checkCodes(codes: Int32Array, n: number, k: number): void {
   let bad = 0;
   const top = k - 1;
   for (let i = 0; i < n; i++) { const c = codes[i]!; bad |= c | (top - c); }
-  if (bad < 0 || (k === 0 && n > 0)) throw parquetErr(`Invalid dictionary index, the dictionary has ${k} values`);
+  if (bad < 0 || (k === 0 && n > 0)) throw badCode(k);
 }
 
 // ---- engine values to Parquet bytes ----

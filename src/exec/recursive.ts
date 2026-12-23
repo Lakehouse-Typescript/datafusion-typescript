@@ -2,12 +2,13 @@
 /* WITH RECURSIVE. */
 import type { RecordBatch } from '../arrow/batch.ts';
 import { type Schema, metaEquals, typeEquals } from '../arrow/datatype.ts';
-import { KeyTable } from '../arrow/intern.ts';
+import { batchSize } from '../arrow/size.ts';
 import { internalErr, notImpl, planErr } from '../util/errors.ts';
 import { EquivalenceProperties } from '../physical/equivalence.ts';
 import { Cast, Column } from '../physical/expr.ts';
 import { type InputDistributions, UnknownPartitioning } from '../physical/partitioning.ts';
 import { type DisplayFormat, ExecutionPlan, PlanProperties, type TaskContext, everyPlan } from '../physical/plan.ts';
+import { TableKeys } from './aggregate-keys.ts';
 import { ProjectionExec } from './project.ts';
 
 /** The rows that the previous round of a recursive query added. */
@@ -64,18 +65,23 @@ export class RecursiveQueryExec extends ExecutionPlan {
   override inputDistribution(): InputDistributions { return { each: ['single', 'single'] }; }
   override benefitsFromPartitioning(): readonly boolean[] { return [false, false]; }
   protected async *run(_partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-    const { start, step, out } = this, seen = this.distinct ? new KeyTable(out.fields.map((f) => f.type)) : null;
-    let source = start.execute(0, ctx);
+    const { start, step, out } = this, seen = this.distinct ? new TableKeys(out.fields.map((f, i) => new Column(f.name, i)), out) : null;
+    const memory = ctx.reserve('RecursiveQuery'), table = ctx.reserve('RecursiveQueryHashTable');
+    let source = start.execute(0, ctx), last = 0;
     for (;;) {
       const added: RecordBatch[] = [];
-      let rows = 0;
+      let rows = 0, bytes = 0;
       for await (const b of source) {
         const fresh = seen === null ? b : unseen(seen, b);
+        if (memory.limited) { if (seen !== null) table.mustResize(seen.byteSize()); const n = batchSize(fresh.columns); memory.mustGrow(n); bytes += n; }
         if (fresh.numRows === 0) continue;
         rows += fresh.numRows;
         added.push(fresh);
         yield fresh;
       }
+      // The rows of the round before are not needed any more.
+      memory.shrink(last);
+      last = bytes;
       if (rows === 0) return;
       await ctx.breathe();
       // What a round has learned about rows that matter is not true for the next one.
@@ -85,9 +91,9 @@ export class RecursiveQueryExec extends ExecutionPlan {
   }
 }
 /** Rows not in the table yet, which they are from now on. */
-function unseen(t: KeyTable, b: RecordBatch): RecordBatch {
+function unseen(t: TableKeys, b: RecordBatch): RecordBatch {
   let known = t.size;
-  const ids = t.intern(b.columns, b.numRows), keep = new Int32Array(b.numRows);
+  const ids = t.add(b)[0]!, keep = new Int32Array(b.numRows);
   let n = 0;
   for (let i = 0; i < ids.length; i++) if (ids[i]! >= known) { known = ids[i]! + 1; keep[n++] = i; }
   return n === b.numRows ? b : b.take(keep.subarray(0, n));

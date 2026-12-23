@@ -72,7 +72,7 @@ const byFunction = new Map<AggregateFunction, Traits>(aggregateFunctions.map((f)
 const NO_TRAITS: Traits = {};
 /** Functions made elsewhere keep their input sorted when they say that they depend on it. */
 const OTHER: Traits = { order: 'insensitive' };
-const traitsOf = (f: AggregateFunction): Traits => byFunction.get(f) ?? (f.orderSensitive === true ? NO_TRAITS : OTHER);
+export const traitsOf = (f: AggregateFunction): Traits => byFunction.get(f) ?? (f.orderSensitive === true ? NO_TRAITS : OTHER);
 const byName = new Map(aggregateFunctions.map((f) => [f.name, f]));
 const builtIn = (name: string): AggregateFunction => byName.get(name)!;
 

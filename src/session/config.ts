@@ -1,3 +1,4 @@
+import type { FunctionSession } from '../functions/types.ts';
 import { DataFusionError, configErr, planErr } from '../util/errors.ts';
 import { parseFloatStrict } from '../util/num.ts';
 import { getZone } from '../util/time.ts';
@@ -192,3 +193,11 @@ export class Config {
 }
 const TYPE_NAMES: Record<string, string> = { bool: 'bool', string: 'String', usize: 'usize', f64: 'f64', u64: 'u64', i32: 'i32', positive: 'ConfigNonZeroUsize', two: 'ConfigMinTwoUsize', percent: 'ConfigFilterSelectivity', 'string?': 'String', 'usize?': 'usize', 'zone?': 'Option<ConfigTimeZone>' };
 const FIELD_NAMES: Record<string, string> = { ConfigNonZeroUsize: 'batch_size', ConfigMinTwoUsize: 'max_buffered_batches_per_output_file', ConfigFilterSelectivity: 'default_filter_selectivity' };
+/** What functions know about the session while a query runs. A class, so that plans which refer to it can go to other threads. */
+export class QuerySession implements FunctionSession {
+  readonly now: bigint = BigInt(Date.now()) * 1_000_000n;
+  readonly timeZone: string | null;
+  private readonly config: Config;
+  constructor(config: Config) { this.config = config; this.timeZone = config.get('execution.time_zone'); }
+  get(key: string): string | null { return this.config.get(key); }
+}

@@ -36,7 +36,7 @@ export class BufferExec extends ExecutionPlan {
     const wake = (): void => { const r = reader; reader = null; r?.(); }, resume = (): void => { const w = writer; writer = null; w?.(); };
     const stop = (): void => { stopped = true; reservation.close(); resume(); };
     ctx.atEnd(stop);
-    void (async () => {
+    const reading = (async () => {
       try {
         for await (const b of input.execute(partition, ctx)) {
           if (stopped) return;
@@ -69,6 +69,6 @@ export class BufferExec extends ExecutionPlan {
         if (done) return;
         await new Promise<void>((r) => { reader = r; });
       }
-    } finally { stop(); }
+    } finally { stop(); await reading; }
   }
 }

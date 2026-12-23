@@ -61,7 +61,7 @@ export class PartitionedTopKExec extends ExecutionPlan {
     try {
       const top = new Tops(this, ctx.analyze ? ctx.metrics(this).count('row_replacements', partition, { category: 'rows' }) : null, memory, ctx.batchSize);
       for await (const b of this.input.execute(partition, ctx)) { if (b.numRows > 0) top.insert(b); const p = ctx.breathe(); if (p !== undefined) await p; }
-      for (const b of top.finish(ctx.batchSize)) { if (ctx.measures) sizeExact(b.columns); yield b; }
+      for (const b of top.finish(ctx.batchSize)) { sizeExact(b.columns); yield b; }
     } finally { memory.close(); }
   }
 }

@@ -1,0 +1,204 @@
+CREATE TABLE s AS VALUES (1, 'a', 1.5, DATE '2024-01-01'), (2, 'b, "c"', NULL, DATE '2024-02-01'), (3, NULL, -2.0, DATE '2024-01-01')
+
+COPY s TO '$DIR/o1.csv'
+----
+3
+
+COPY (SELECT column1 AS a, column2 AS b, column4 AS d FROM s) TO '$DIR/o2' STORED AS CSV PARTITIONED BY (d) OPTIONS ('format.has_header' 'true')
+----
+3
+
+CREATE EXTERNAL TABLE o2 STORED AS CSV PARTITIONED BY (d) LOCATION '$DIR/o2/' OPTIONS ('format.has_header' 'true')
+
+SELECT * FROM o2
+----
+1 | a | 2024-01-01
+2 | b, "c" | 2024-02-01
+3 | NULL | 2024-01-01
+
+COPY s TO '$DIR/o3.parquet' OPTIONS ('format.compression' 'zstd(5)')
+----
+3
+
+CREATE EXTERNAL TABLE o3 STORED AS PARQUET LOCATION '$DIR/o3.parquet'
+
+SELECT * FROM o3
+----
+1 | a | 1.5 | 2024-01-01
+2 | b, "c" | NULL | 2024-02-01
+3 | NULL | -2.0 | 2024-01-01
+
+COPY s TO '$DIR/o4/' STORED AS JSON
+----
+3
+
+CREATE EXTERNAL TABLE o4 STORED AS JSON LOCATION '$DIR/o4/'
+
+SELECT column1, column2, column3 FROM o4
+----
+1 | a | 1.5
+2 | b, "c" | NULL
+3 | NULL | -2.0
+
+COPY s TO '$DIR/o5.arrow'
+----
+3
+
+CREATE EXTERNAL TABLE o5 STORED AS ARROW LOCATION '$DIR/o5.arrow'
+
+SELECT column4, column1 FROM o5
+----
+2024-01-01 | 1
+2024-01-01 | 3
+2024-02-01 | 2
+
+COPY s TO '$DIR/o6'
+----
+error: Invalid or Unsupported Configuration: Format not explicitly set and unable to get file extension! Use STORED AS to define file format.
+
+COPY s TO '$DIR/o6.foo'
+----
+error: Error during planning: There is no registered file format with ext foo
+
+COPY s TO '$DIR/o6.csv' OPTIONS ('nope' '1')
+----
+error: Invalid or Unsupported Configuration: Config value "nope" not found on CsvOptions
+
+COPY s TO '$DIR/o6' STORED AS CSV PARTITIONED BY (nope)
+----
+error: Schema error: No field named s.nope.
+Valid fields are s.column1, s.column2, s.column3, s.column4.
+
+COPY (SELECT column1 AS a, column2 AS b FROM s) TO '$DIR/o7' STORED AS CSV PARTITIONED BY (b)
+----
+error: Execution error: NULL values are not supported for partition column 'b'
+
+COPY (SELECT column1 AS a, column3 AS b FROM s) TO '$DIR/o8' STORED AS CSV PARTITIONED BY (b)
+----
+error: Execution error: NULL values are not supported for partition column 'b'
+
+COPY (SELECT column1 AS a FROM s) TO '$DIR/o9' STORED AS CSV PARTITIONED BY (a)
+----
+error: Arrow error: Invalid argument error: must either specify a row count or at least one column
+
+CREATE EXTERNAL TABLE w (a INT, b VARCHAR, p INT) STORED AS PARQUET PARTITIONED BY (p) LOCATION '$DIR/w/'
+
+INSERT INTO w VALUES (1, 'x', 10), (2, 'y', 20)
+----
+2
+
+INSERT INTO w (p, a) VALUES (10, 3)
+----
+1
+
+SELECT * FROM w
+----
+1 | x | 10
+2 | y | 20
+3 | NULL | 10
+
+INSERT INTO w SELECT 1
+----
+error: Error during planning: Column count doesn't match insert query!
+
+INSERT OVERWRITE w VALUES (1, 'x', 10)
+----
+error: This feature is not implemented: Overwrites are not implemented yet for Parquet
+
+CREATE EXTERNAL TABLE f1 (a INT) STORED AS CSV LOCATION '$DIR/f1.csv'
+
+INSERT INTO f1 VALUES (1)
+----
+error: Error during planning: Inserting into a ListingTable backed by a single file is not supported, URL is possibly missing a trailing `/`. To append to an existing file use StreamTable, e.g. by using CREATE UNBOUNDED EXTERNAL TABLE
+
+CREATE EXTERNAL TABLE f2 (a INT) STORED AS CSV LOCATION '$DIR/f2/' OPTIONS ('format.has_header' 'true')
+
+INSERT INTO f2 VALUES (1), (NULL)
+----
+2
+
+INSERT INTO f2 VALUES (3)
+----
+1
+
+SELECT * FROM f2
+----
+1
+3
+NULL
+
+INSERT INTO f2 VALUES ('x')
+----
+error: Optimizer rule 'simplify_expressions' failed
+caused by
+Failed to cast field 'lit' from Utf8 to Int32
+caused by
+Arrow error: Cast error: Cannot cast string 'x' to value of Int32 type
+
+DELETE FROM f2 WHERE a = 1
+----
+error: DELETE operation on table 'f2'
+caused by
+This feature is not implemented: DELETE not supported for Base table
+
+UPDATE f2 SET a = 1
+----
+error: UPDATE operation on table 'f2'
+caused by
+This feature is not implemented: UPDATE not supported for Base table
+
+TRUNCATE TABLE f2
+----
+error: TRUNCATE operation on table 'f2'
+caused by
+This feature is not implemented: TRUNCATE not supported for Base table
+
+CREATE EXTERNAL TABLE f3 (a INT NOT NULL, b INT) STORED AS PARQUET LOCATION '$DIR/f3/'
+
+INSERT INTO f3 (b) VALUES (1)
+----
+error: Execution error: Invalid batch column at '0' has null but schema specifies non-nullable
+
+INSERT INTO f3 VALUES (NULL, 1)
+----
+error: Arrow error: Invalid argument error: Column 'column1' is declared as non-nullable but contains null values
+
+INSERT INTO f3 VALUES (5, 1)
+----
+1
+
+SELECT * FROM f3
+----
+5 | 1
+
+SET datafusion.execution.soft_max_rows_per_output_file = 10
+
+SET datafusion.execution.batch_size = 5
+
+SET datafusion.execution.minimum_parallel_output_files = 2
+
+COPY (SELECT * FROM generate_series(1, 47)) TO '$DIR/many/' STORED AS CSV
+----
+47
+
+CREATE EXTERNAL TABLE many STORED AS CSV LOCATION '$DIR/many/' OPTIONS ('format.has_header' 'true')
+
+SELECT count(*), sum(value) FROM many
+----
+47 | 1128
+
+COPY (SELECT 1 AS a WHERE false) TO '$DIR/e.csv'
+----
+0
+
+COPY (SELECT 1 AS a WHERE false) TO '$DIR/e.parquet'
+----
+0
+
+CREATE EXTERNAL TABLE e STORED AS PARQUET LOCATION '$DIR/e.parquet'
+
+SELECT * FROM e
+
+DESCRIBE e
+----
+a | Int64 | NO

@@ -3,6 +3,7 @@
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { DataType as D, type Schema } from '../arrow/datatype.ts';
 import { KeyTable } from '../arrow/intern.ts';
+import { batchSize, tableBytes } from '../arrow/size.ts';
 import { Scalar, Vector, andValidity } from '../arrow/vector.ts';
 import { Interval } from '../logical/interval.ts';
 import type { JoinType } from '../logical/plan.ts';
@@ -36,6 +37,10 @@ class Half {
   /** How many rows there are, and how many before them were dropped since the table was made. */
   count = 0;
   private dropped = 0;
+  /** The rows that a list of them has room for, if it doubles whenever it is full. */
+  private space = 0;
+  /** The same for the hashes of the longest batch. */
+  private hashes = 0;
   private table: KeyTable;
   /** Rows with the same key are chained in their order. All rows are numbered from the start of the table. */
   private first: Int32Array = new Int32Array(0);
@@ -55,13 +60,20 @@ class Half {
     if (this.recent.length > 0) { this.whole = concatBatches(this.whole.schema, this.whole.numRows === 0 ? this.recent : [this.whole, ...this.recent]); this.recent = []; }
     return this.whole;
   }
-  byteSize(): number { return this.whole.byteSize() + this.recent.reduce((n, b) => n + b.byteSize(), 0) + this.table.byteSize() + (this.first.length + this.last.length + this.next.length) * 4 + (this.visited?.length ?? 0); }
+  /** Bytes of the rows, of a hash table with their keys, and of a list of those that have found a match. */
+  byteSize(): number {
+    let seen = 0;
+    if (this.visited !== null) for (const x of this.seen(this.count)) seen += x;
+    return batchSize(this.rows.columns) + tableBytes(Math.min(this.table.size, this.count), 16) + (this.space + this.hashes) * 8 + tableBytes(seen, 8) + 16 * this.keys.length;
+  }
   /** One byte for each row whose key can match, null if all can. */
   private usable(keys: readonly Vector[]): Uint8Array | null { return this.nullsMatch ? null : keys.reduce<Uint8Array | null>((u, k) => andValidity(u, k.validBytes()), null); }
   add(b: RecordBatch): void {
     this.recent.push(b);
     this.index(b);
     this.count += b.numRows;
+    if (this.count > this.space) this.space = Math.max(this.space * 2, this.count, 4);
+    if (b.numRows > this.hashes) this.hashes = Math.max(this.hashes * 2, b.numRows, 4);
   }
   private index(b: RecordBatch): void {
     const n = b.numRows, base = this.dropped + this.count, keys = this.keys.map((k) => k.column(b)), ids = this.table.intern(keys, n), usable = this.usable(keys);
@@ -194,10 +206,24 @@ class Join {
   private together(parts: readonly RecordBatch[]): RecordBatch | null { return parts.length === 0 ? null : parts.length === 1 ? parts[0]! : concatBatches(this.plan.schema, parts); }
 }
 
+/** What the state of a join takes apart from its rows. */
+const BASE = 1018;
 export async function* runSymmetricJoin(plan: SymmetricHashJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   const join = new Join(plan), m = ctx.analyze ? ctx.metrics(plan) : null, rows = { category: 'rows' } as const;
   const counts = m === null ? null : { left: [m.count('left_input_batches', partition, rows), m.count('left_input_rows', partition, rows)] as const, right: [m.count('right_input_batches', partition, rows), m.count('right_input_rows', partition, rows)] as const };
-  const memory = m?.gauge('stream_memory_usage', partition, { category: 'bytes' });
+  const usage = m?.gauge('stream_memory_usage', partition, { category: 'bytes' }) ?? null, memory = ctx.reserve(`SymmetricHashJoinStream[${partition}]`);
+  /** Takes memory for all rows that are kept, and for a batch that is about to come out. */
+  const keep = (out: RecordBatch | null): void => {
+    if (usage === null && !memory.limited) return;
+    const bytes = BASE + join.halves.left.byteSize() + join.halves.right.byteSize() + (out === null ? 0 : batchSize(out.columns));
+    if (memory.limited) memory.mustResize(bytes);
+    if (usage !== null) usage.value = bytes;
+  };
+  const put = function* (out: RecordBatch): Generator<RecordBatch, void, undefined> {
+    keep(out);
+    let left = out.numRows;
+    for (const b of splitBatch(out, size)) { if ((left -= b.numRows) === 0) keep(null); yield b; }
+  };
   const size = ctx.config.bool('execution.enforce_batch_size_in_joins') ? ctx.batchSize : Infinity;
   const inputs = { left: plan.left.execute(partition, ctx), right: plan.right.execute(partition, ctx) }, ended = { left: false, right: false };
   try {
@@ -212,13 +238,13 @@ export async function* runSymmetricJoin(plan: SymmetricHashJoinExec, partition: 
       if (r.value.numRows === 0) continue;
       if (counts !== null) { counts[side][0].value++; counts[side][1].value += r.value.numRows; }
       const out = join.add(r.value, side);
-      if (memory !== undefined) memory.value = join.halves.left.byteSize() + join.halves.right.byteSize();
-      if (out !== null) yield* splitBatch(out, size);
+      keep(null);
+      if (out !== null) yield* put(out);
       const next: Side = side === 'left' ? 'right' : 'left';
       if (!ended[next]) side = next;
       await ctx.breathe();
     }
     const out = join.finish();
-    if (out !== null) yield* splitBatch(out, size);
-  } finally { await inputs.left.return(); await inputs.right.return(); }
+    if (out !== null) yield* put(out);
+  } finally { await inputs.left.return(); await inputs.right.return(); memory.close(); }
 }

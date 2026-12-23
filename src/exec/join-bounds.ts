@@ -31,6 +31,12 @@ export interface KeySummary {
 export function keyRange(column: Vector): KeyRange {
   const v = column.plain(), type = valueType(column.type), n = v.length, valid = v.validBytes();
   let min: Raw = null, max: Raw = null;
+  if (n > 0 && valid === null && v.data instanceof Float64Array) {
+    let low = Infinity, high = -Infinity, sum = 0;
+    for (const x of v.data) { if (x < low) low = x; if (x > high) high = x; sum += x; }
+    // Zeros have a sign, and NaN an order, that this does not see.
+    if (sum === sum && low !== 0 && high !== 0 && low <= high) return { min: new Scalar(type, low), max: new Scalar(type, high) };
+  }
   for (let i = 0; i < n; i++) {
     if (valid !== null && valid[i] === 0) continue;
     const x = v.get(i);

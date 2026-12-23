@@ -4,6 +4,7 @@ import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { DataType as D } from '../arrow/datatype.ts';
 import { batchSize } from '../arrow/size.ts';
 import { Vector } from '../arrow/vector.ts';
+import type { JoinType } from '../logical/plan.ts';
 import type { Metric } from '../physical/metrics.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { internalErr } from '../util/errors.ts';
@@ -12,7 +13,7 @@ import { type KeyOrder, keyOrder } from './join-keys.ts';
 import type { SortMergeJoinExec } from './join-merge.ts';
 import { PairFinder } from './join-pairwise.ts';
 import { rowsWhere } from './join-rows.ts';
-import { combine } from './join-utils.ts';
+import { type JoinShape, combine } from './join-utils.ts';
 import type { MemoryReservation } from './memory.ts';
 import type { SpillFile, SpillWriter, Spiller } from './spill.ts';
 
@@ -74,7 +75,7 @@ export class PartMemory {
 }
 
 /** Puts out the rows of a batch that have a partner, or those that have none, or all with a mark. */
-export function putExisting({ type, schema, columns }: SortMergeJoinExec, b: RecordBatch, matched: Uint8Array, out: Coalescer): void {
+export function putExisting(type: JoinType, { schema, columns }: JoinShape, b: RecordBatch, matched: Uint8Array, out: Coalescer): void {
   const n = b.numRows, make = (rows: Int32Array | null, count: number, mark: Vector | null): RecordBatch => combine(schema, columns, b, rows, b, rows, count, {}, mark);
   if (type.endsWith('Mark')) { out.push(make(null, n, new Vector(D.Boolean, n, matched))); return; }
   const rows = rowsWhere(matched, type.endsWith('Semi') ? 1 : 0);
@@ -142,7 +143,7 @@ class Side {
   }
 }
 /** Semi, anti and mark joins with a filter, when memory is limited: the rows to compare with are read from disk again for each batch. */
-export async function* existenceOnDisk(plan: SortMergeJoinExec, outerRows: Batches, innerRows: Batches, out: Coalescer, memory: MemoryReservation, spiller: Spiller, peak: Metric | null, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
+export async function* existenceOnDisk(plan: SortMergeJoinExec, shape: JoinShape, outerRows: Batches, innerRows: Batches, out: Coalescer, memory: MemoryReservation, spiller: Spiller, peak: Metric | null, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   const leftStreams = !plan.type.startsWith('Right'), outer = new Side(outerRows, plan, leftStreams ? 0 : 1), inner = new Side(innerRows, plan, leftStreams ? 1 : 0), group = new Group(memory, spiller, peak);
   const ready = function* (): Generator<RecordBatch, void, undefined> { for (let r = out.take(); r !== null; r = out.take()) yield r; };
   let matched = new Uint8Array(0), order: KeyOrder | null = null;
@@ -163,11 +164,11 @@ export async function* existenceOnDisk(plan: SortMergeJoinExec, outerRows: Batch
     if (outer.batch !== null) await inner.next();
     while (outer.batch !== null) {
       await ctx.breathe();
-      if (outer.row === outer.batch.numRows) { putExisting(plan, outer.batch, matched, out); yield* ready(); await outer.next(); fresh(); continue; }
+      if (outer.row === outer.batch.numRows) { putExisting(plan.type, shape, outer.batch, matched, out); yield* ready(); await outer.next(); fresh(); continue; }
       if (inner.batch !== null && inner.row === inner.batch.numRows) { await inner.next(); order = null; }
       if (inner.batch === null) {
         // Without anything left to compare with, the remaining rows are done.
-        putExisting(plan, outer.batch, matched, out);
+        putExisting(plan.type, shape, outer.batch, matched, out);
         yield* ready();
         if (plan.type.endsWith('Semi')) break;
         await outer.next();
@@ -191,7 +192,7 @@ export async function* existenceOnDisk(plan: SortMergeJoinExec, outerRows: Batch
         for (;;) {
           await compare();
           if (outer.row < outer.batch!.numRows) break;
-          putExisting(plan, outer.batch!, matched, out);
+          putExisting(plan.type, shape, outer.batch!, matched, out);
           yield* ready();
           const goesOn = await outer.goesOn();
           fresh();

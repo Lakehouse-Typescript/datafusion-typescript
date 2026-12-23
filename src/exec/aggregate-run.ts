@@ -99,7 +99,7 @@ class Groups {
   }
   /** Bytes that DataFusion takes for the same groups, and for sorting them if they may have to go to disk. */
   byteSize(sorted: boolean): number { return this.older ? this.oldSize() : this.dataSize() + (this.plan.groupBy.isGlobal ? 0 : 8 * this.longest) + (sorted ? 4 * this.size : 0); }
-  private dataSize(): number { return this.accumulators.reduce((n, a) => n + (a.byteSize?.() ?? 0), this.keys.byteSize()); }
+  private dataSize(): number { return Math.ceil(this.accumulators.reduce((n, a) => n + (a.byteSize?.() ?? 0), this.keys.byteSize())); }
   /** DataFusion's older implementation takes as much again for sorting. */
   private oldSize(): number { const n = this.dataSize(); return (this.plan.mode === 'Partial' || this.plan.clustering === 'full' ? n : 2 * n) + 8 * this.longest; }
   private addRows(b: RecordBatch): void {

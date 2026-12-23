@@ -1,6 +1,7 @@
 /* Ported from Apache Arrow parquet-rs (Apache-2.0). The file format's own structures: footer, page headers and page indexes. */
 import { DataFusionError } from '../../util/errors.ts';
 import { ThriftReader, ThriftWriter, TType } from '../../util/thrift.ts';
+import type { FileDecryptor } from './crypto.ts';
 
 export const parquetErr = (m: string): DataFusionError => new DataFusionError('PARQUET', `Parquet error: ${m}`);
 export const eofErr = (m: string): DataFusionError => new DataFusionError('PARQUET', `EOF: ${m}`);
@@ -74,6 +75,17 @@ export interface RawStatistics {
   /** Min and max come from the deprecated fields, whose sort order is unreliable for strings. */
   readonly deprecated: boolean;
 }
+export type EncryptionAlgorithm = 'AES_GCM_V1' | 'AES_GCM_CTR_V1';
+/** How a file is encrypted. Its parts are bound to a prefix, which may be stored in the file, and to a value of its own. */
+export interface FileCrypto {
+  readonly algorithm: EncryptionAlgorithm;
+  readonly aadPrefix: Uint8Array | null;
+  readonly aadUnique: Uint8Array | null;
+  /** The reader must know the prefix, because it is not stored. */
+  readonly needsPrefix: boolean | null;
+}
+/** The key a column chunk is encrypted with: that of the column with this path, or without a path that of the footer. */
+export interface ColumnKey { readonly path: readonly string[] | null; readonly metadata: Uint8Array | null }
 export interface PageEncodingStats { readonly pageType: PageType; readonly encoding: Encoding; readonly count: number }
 export interface ColumnChunkMeta {
   readonly filePath: string | null;
@@ -96,6 +108,10 @@ export interface ColumnChunkMeta {
   readonly offsetIndexLength: number | null;
   readonly columnIndexOffset: number | null;
   readonly columnIndexLength: number | null;
+  /** Null when the chunk is not encrypted. */
+  readonly crypto: ColumnKey | null;
+  /** The metadata in encrypted form, if it could not be read. The fields above say nothing then, or not all. */
+  readonly sealed: Uint8Array | null;
 }
 export interface SortingColumn { readonly column: number; readonly descending: boolean; readonly nullsFirst: boolean }
 export interface RowGroupMeta {
@@ -117,6 +133,11 @@ export interface FileMeta {
   readonly createdBy: string | null;
   /** Null when the file does not say how its statistics compare. */
   readonly columnOrders: readonly ColumnOrder[] | null;
+  /** For a readable footer of a file with encrypted columns: how they are encrypted, and the metadata of the key that signs the footer. */
+  readonly crypto: FileCrypto | null;
+  readonly signingKey: Uint8Array | null;
+  /** Opens the encrypted parts of the file. Null if there are none, or no keys were given. */
+  readonly decryptor: FileDecryptor | null;
 }
 
 function named<T>(names: readonly T[], v: number, what: string): T {
@@ -397,90 +418,110 @@ function readEncodingStats(r: ThriftReader): PageEncodingStats {
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+function readColumnFields(r: ThriftReader, c: Mutable<ColumnChunkMeta>): number {
+  let seen = 0, f = 0;
+  while ((f = r.field(f)) >= 0) {
+    if (f < 32) seen |= 1 << f;
+    switch (f) {
+      case 1: r.int(); break;
+      case 2: { const e = new Set<Encoding>(), n = r.list(); for (let i = 0; i < n; i++) e.add(readEncoding(r)); c.encodings = [...e]; break; }
+      case 4: c.codec = named(CODEC, r.int(), 'CompressionCodec'); break;
+      case 5: c.numValues = count(r, 'num_values'); break;
+      case 6: c.uncompressedSize = count(r, 'total_uncompressed_size'); break;
+      case 7: c.compressedSize = count(r, 'total_compressed_size'); break;
+      case 8: c.keyValue = r.structList(readKeyValue); break;
+      case 9: c.dataPageOffset = count(r, 'data_page_offset'); break;
+      case 11: { const o = r.int(); c.dictionaryPageOffset = o; break; }
+      case 12: c.statistics = readStatistics(r); break;
+      case 13: c.encodingStats = r.structList(readEncodingStats); break;
+      case 14: c.bloomFilterOffset = r.int(); break;
+      // Dremio used this id for something else before the format did.
+      case 15: if (r.type === TType.I32) c.bloomFilterLength = r.int(); else r.skip(); break;
+      case 16: {
+        let s = 0;
+        while ((s = r.field(s)) >= 0) { if (s === 1) c.unencodedBytes = r.int(); else if (s === 2) c.repHistogram = r.intList(); else if (s === 3) c.defHistogram = r.intList(); else r.skip(); }
+        break;
+      }
+      default: r.skip();
+    }
+  }
+  return seen;
+}
+const REQUIRED = [[2, 'encodings'], [4, 'codec'], [5, 'num_values'], [6, 'total_uncompressed_size'], [7, 'total_compressed_size'], [9, 'data_page_offset']] as const;
+function checkColumnFields(seen: number): void { for (const [bit, name] of REQUIRED) if ((seen & (1 << bit)) === 0) throw parquetErr(`Required field ${name} is missing`); }
+/** Reads the metadata of a column chunk that stands by itself. `c` has the rest of what is known about the chunk. */
+export function readColumnMeta(buf: Uint8Array, c: ColumnChunkMeta): ColumnChunkMeta { const out = { ...c }; checkColumnFields(readColumnFields(new ThriftReader(buf), out)); return out; }
+function readColumnKey(r: ThriftReader): ColumnKey {
+  let key: ColumnKey | null = null, id = 0;
+  while ((id = r.field(id)) >= 0) {
+    let path: string[] | null = null, metadata: Uint8Array | null = null, f = 0;
+    while ((f = r.field(f)) >= 0) { if (id === 2 && f === 1) { const n = r.list(); path = []; for (let i = 0; i < n; i++) path.push(r.string()); } else if (id === 2 && f === 2) metadata = r.binary(); else r.skip(); }
+    key = { path: id === 2 ? need(path, 'path_in_schema') : null, metadata };
+  }
+  return need(key, 'crypto_metadata');
+}
 function readColumnChunk(r: ThriftReader): ColumnChunkMeta {
   const c: Mutable<ColumnChunkMeta> = {
     filePath: null, codec: 'UNCOMPRESSED', encodings: [], numValues: 0, uncompressedSize: 0, compressedSize: 0, dataPageOffset: 0, dictionaryPageOffset: null, statistics: null,
     encodingStats: [], bloomFilterOffset: null, bloomFilterLength: null, unencodedBytes: null, repHistogram: null, defHistogram: null, keyValue: [], offsetIndexOffset: null,
-    offsetIndexLength: null, columnIndexOffset: null, columnIndexLength: null,
+    offsetIndexLength: null, columnIndexOffset: null, columnIndexLength: null, crypto: null, sealed: null,
   };
-  let id = 0, seen = 0, encrypted = false;
+  let id = 0, seen = 0;
   while ((id = r.field(id)) >= 0) {
     switch (id) {
       case 1: c.filePath = r.string(); break;
-      case 3: {
-        let f = 0;
-        while ((f = r.field(f)) >= 0) {
-          if (f < 32) seen |= 1 << f;
-          switch (f) {
-            case 1: r.int(); break;
-            case 2: { const e = new Set<Encoding>(), n = r.list(); for (let i = 0; i < n; i++) e.add(readEncoding(r)); c.encodings = [...e]; break; }
-            case 4: c.codec = named(CODEC, r.int(), 'CompressionCodec'); break;
-            case 5: c.numValues = count(r, 'num_values'); break;
-            case 6: c.uncompressedSize = count(r, 'total_uncompressed_size'); break;
-            case 7: c.compressedSize = count(r, 'total_compressed_size'); break;
-            case 8: c.keyValue = r.structList(readKeyValue); break;
-            case 9: c.dataPageOffset = count(r, 'data_page_offset'); break;
-            case 11: { const o = r.int(); c.dictionaryPageOffset = o; break; }
-            case 12: c.statistics = readStatistics(r); break;
-            case 13: c.encodingStats = r.structList(readEncodingStats); break;
-            case 14: c.bloomFilterOffset = r.int(); break;
-            // Dremio used this id for something else before the format did.
-            case 15: if (r.type === TType.I32) c.bloomFilterLength = r.int(); else r.skip(); break;
-            case 16: {
-              let s = 0;
-              while ((s = r.field(s)) >= 0) { if (s === 1) c.unencodedBytes = r.int(); else if (s === 2) c.repHistogram = r.intList(); else if (s === 3) c.defHistogram = r.intList(); else r.skip(); }
-              break;
-            }
-            default: r.skip();
-          }
-        }
-        break;
-      }
+      case 3: seen = readColumnFields(r, c); break;
       case 4: c.offsetIndexOffset = r.int(); break;
       case 5: c.offsetIndexLength = r.int(); break;
       case 6: c.columnIndexOffset = r.int(); break;
       case 7: c.columnIndexLength = r.int(); break;
-      case 8: encrypted = true; r.skip(); break;
+      case 8: c.crypto = readColumnKey(r); break;
+      case 9: c.sealed = r.binary(); break;
       default: r.skip();
     }
   }
-  if (encrypted) throw nyiErr('Encrypted columns are not supported');
-  for (const [bit, name] of [[2, 'encodings'], [4, 'codec'], [5, 'num_values'], [6, 'total_uncompressed_size'], [7, 'total_compressed_size'], [9, 'data_page_offset']] as const) {
-    if ((seen & (1 << bit)) === 0) throw parquetErr(`Required field ${name} is missing`);
-  }
+  if (c.sealed === null) checkColumnFields(seen);
   return c;
 }
-function writeColumnChunk(w: ThriftWriter, c: ColumnChunkMeta, leaf: LeafColumn): void {
+/** Writes the fields of a column's metadata. `stripped` leaves out what tells about the values. */
+function writeColumnFields(w: ThriftWriter, c: ColumnChunkMeta, leaf: LeafColumn, stripped: boolean): void {
+  w.i32(1, PHYSICAL.indexOf(leaf.physical));
+  const enc = c.encodings.map((e) => ENCODING.indexOf(e)).sort((a, b) => a - b);
+  w.list(2, TType.I32, enc.length);
+  for (const e of enc) w.int(e);
+  w.list(3, TType.Binary, leaf.path.length);
+  for (const p of leaf.path) w.bytes(Buffer.from(p, 'utf8'));
+  w.i32(4, CODEC.indexOf(c.codec));
+  w.i64(5, c.numValues);
+  w.i64(6, c.uncompressedSize);
+  w.i64(7, c.compressedSize);
+  if (c.keyValue.length > 0) writeKeyValues(w, 8, c.keyValue);
+  w.i64(9, c.dataPageOffset);
+  w.i64(11, c.dictionaryPageOffset);
+  if (stripped) return;
+  if (c.statistics !== null) writeStatistics(w, 12, c.statistics, sortOrderOf(leaf.node, false) === 'SIGNED');
+  if (c.encodingStats.length > 0) {
+    w.list(13, TType.Struct, c.encodingStats.length);
+    for (const s of c.encodingStats) w.element(() => { w.i32(1, PAGE_TYPE.indexOf(s.pageType)); w.i32(2, ENCODING.indexOf(s.encoding)); w.i32(3, s.count); });
+  }
+  w.i64(14, c.bloomFilterOffset);
+  w.i32(15, c.bloomFilterLength);
+  if (c.unencodedBytes !== null || c.repHistogram !== null || c.defHistogram !== null) {
+    w.struct(16, () => { w.i64(1, c.unencodedBytes); if (c.repHistogram !== null) w.i64List(2, c.repHistogram); if (c.defHistogram !== null) w.i64List(3, c.defHistogram); });
+  }
+}
+export function writeColumnMeta(c: ColumnChunkMeta, leaf: LeafColumn): Uint8Array { const w = new ThriftWriter(); w.element(() => writeColumnFields(w, c, leaf, false)); return w.finish(); }
+function writeColumnChunk(w: ThriftWriter, c: ColumnChunkMeta, leaf: LeafColumn, readable: boolean): void {
+  const { crypto, sealed } = c;
   w.i64(2, 0);
-  w.struct(3, () => {
-    w.i32(1, PHYSICAL.indexOf(leaf.physical));
-    const enc = c.encodings.map((e) => ENCODING.indexOf(e)).sort((a, b) => a - b);
-    w.list(2, TType.I32, enc.length);
-    for (const e of enc) w.int(e);
-    w.list(3, TType.Binary, leaf.path.length);
-    for (const p of leaf.path) w.bytes(Buffer.from(p, 'utf8'));
-    w.i32(4, CODEC.indexOf(c.codec));
-    w.i64(5, c.numValues);
-    w.i64(6, c.uncompressedSize);
-    w.i64(7, c.compressedSize);
-    if (c.keyValue.length > 0) writeKeyValues(w, 8, c.keyValue);
-    w.i64(9, c.dataPageOffset);
-    w.i64(11, c.dictionaryPageOffset);
-    if (c.statistics !== null) writeStatistics(w, 12, c.statistics, sortOrderOf(leaf.node, false) === 'SIGNED');
-    if (c.encodingStats.length > 0) {
-      w.list(13, TType.Struct, c.encodingStats.length);
-      for (const s of c.encodingStats) w.element(() => { w.i32(1, PAGE_TYPE.indexOf(s.pageType)); w.i32(2, ENCODING.indexOf(s.encoding)); w.i32(3, s.count); });
-    }
-    w.i64(14, c.bloomFilterOffset);
-    w.i32(15, c.bloomFilterLength);
-    if (c.unencodedBytes !== null || c.repHistogram !== null || c.defHistogram !== null) {
-      w.struct(16, () => { w.i64(1, c.unencodedBytes); if (c.repHistogram !== null) w.i64List(2, c.repHistogram); if (c.defHistogram !== null) w.i64List(3, c.defHistogram); });
-    }
-  });
+  if (sealed === null || readable) w.struct(3, () => writeColumnFields(w, c, leaf, sealed !== null));
   w.i64(4, c.offsetIndexOffset);
   w.i32(5, c.offsetIndexLength);
   w.i64(6, c.columnIndexOffset);
   w.i32(7, c.columnIndexLength);
+  if (crypto === null) return;
+  w.struct(8, () => w.struct(crypto.path === null ? 1 : 2, () => { if (crypto.path !== null) { w.list(1, TType.Binary, crypto.path.length); for (const p of crypto.path) w.bytes(Buffer.from(p, 'utf8')); w.binary(2, crypto.metadata); } }));
+  w.binary(9, sealed);
 }
 
 function readRowGroup(r: ThriftReader): RowGroupMeta {
@@ -503,10 +544,29 @@ function readRowGroup(r: ThriftReader): RowGroupMeta {
   return { columns: need(columns, 'columns'), totalByteSize, numRows: need(numRows, 'num_rows'), sortingColumns, fileOffset, ordinal };
 }
 
+function readAlgorithm(r: ThriftReader): FileCrypto {
+  let out: FileCrypto | null = null, id = 0;
+  while ((id = r.field(id)) >= 0) {
+    let aadPrefix: Uint8Array | null = null, aadUnique: Uint8Array | null = null, needsPrefix: boolean | null = null, f = 0;
+    if (id > 2) { r.skip(); continue; }
+    while ((f = r.field(f)) >= 0) { if (f === 1) aadPrefix = r.binary(); else if (f === 2) aadUnique = r.binary(); else if (f === 3) needsPrefix = r.bool(); else r.skip(); }
+    out = { algorithm: id === 1 ? 'AES_GCM_V1' : 'AES_GCM_CTR_V1', aadPrefix, aadUnique, needsPrefix };
+  }
+  return need(out, 'encryption_algorithm');
+}
+function writeAlgorithm(w: ThriftWriter, id: number, c: FileCrypto): void { w.struct(id, () => w.struct(c.algorithm === 'AES_GCM_V1' ? 1 : 2, () => { w.binary(1, c.aadPrefix); w.binary(2, c.aadUnique); if (c.needsPrefix !== null) w.bool(3, c.needsPrefix); })); }
+/** Reads what stands in front of an encrypted footer. */
+export function readFileCrypto(r: ThriftReader): FileCrypto {
+  let out: FileCrypto | null = null, id = 0;
+  try { while ((id = r.field(id)) >= 0) if (id === 1) out = readAlgorithm(r); else r.skip(); return need(out, 'encryption_algorithm'); }
+  catch (e) { throw parquetErr(`Could not parse crypto metadata: ${(e as Error).message}`); }
+}
+export function writeFileCrypto(c: FileCrypto, keyMetadata: Uint8Array | null): Uint8Array { const w = new ThriftWriter(); w.element(() => { writeAlgorithm(w, 1, c); w.binary(2, keyMetadata); }); return w.finish(); }
+
 export function readFileMeta(buf: Uint8Array): FileMeta {
   const r = new ThriftReader(buf);
   let version: number | null = null, elements: SchemaElement[] | null = null, numRows: number | null = null, rowGroups: RowGroupMeta[] | null = null, keyValue: KeyValue[] = [];
-  let createdBy: string | null = null, columnOrders: ColumnOrder[] | null = null, id = 0;
+  let createdBy: string | null = null, columnOrders: ColumnOrder[] | null = null, crypto: FileCrypto | null = null, signingKey: Uint8Array | null = null, id = 0;
   while ((id = r.field(id)) >= 0) {
     switch (id) {
       case 1: version = r.int(); break;
@@ -520,7 +580,8 @@ export function readFileMeta(buf: Uint8Array): FileMeta {
         while ((f = x.field(f)) >= 0) { o = f === 1 ? 'TYPE_DEFINED' : f === 2 ? 'IEEE_754_TOTAL_ORDER' : f === 3 ? 'INT96_TIMESTAMP' : 'UNKNOWN'; x.skip(); }
         return need(o, 'ColumnOrder');
       }); break;
-      case 8: throw nyiErr('Encrypted Parquet files are not supported');
+      case 8: crypto = readAlgorithm(r); break;
+      case 9: signingKey = r.binary(); break;
       default: r.skip();
     }
   }
@@ -529,7 +590,7 @@ export function readFileMeta(buf: Uint8Array): FileMeta {
   const groups = need(rowGroups, 'row_groups');
   for (const g of groups) if (g.columns.length !== leaves.length) throw parquetErr(`Column count mismatch. Schema has ${leaves.length} columns while Row Group has ${g.columns.length}`);
   if (columnOrders !== null && columnOrders.length !== leaves.length) throw parquetErr('Column order length mismatch');
-  return { version: need(version, 'version'), schema, leaves, numRows: need(numRows, 'num_rows'), rowGroups: groups, keyValue, createdBy, columnOrders };
+  return { version: need(version, 'version'), schema, leaves, numRows: need(numRows, 'num_rows'), rowGroups: groups, keyValue, createdBy, columnOrders, crypto, signingKey, decryptor: null };
 }
 export function writeFileMeta(m: FileMeta): Uint8Array {
   const w = new ThriftWriter();
@@ -541,7 +602,7 @@ export function writeFileMeta(m: FileMeta): Uint8Array {
     for (const g of m.rowGroups) {
       w.element(() => {
         w.list(1, TType.Struct, g.columns.length);
-        g.columns.forEach((c, i) => w.element(() => writeColumnChunk(w, c, m.leaves[i]!)));
+        g.columns.forEach((c, i) => w.element(() => writeColumnChunk(w, c, m.leaves[i]!, m.crypto !== null)));
         w.i64(2, g.totalByteSize);
         w.i64(3, g.numRows);
         if (g.sortingColumns !== null) {
@@ -559,6 +620,8 @@ export function writeFileMeta(m: FileMeta): Uint8Array {
       w.list(7, TType.Struct, m.columnOrders.length);
       for (const o of m.columnOrders) w.element(() => w.struct(o === 'IEEE_754_TOTAL_ORDER' ? 2 : o === 'INT96_TIMESTAMP' ? 3 : 1, () => {}));
     }
+    if (m.crypto !== null) writeAlgorithm(w, 8, m.crypto);
+    w.binary(9, m.signingKey);
   });
   return w.finish();
 }

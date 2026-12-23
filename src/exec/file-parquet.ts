@@ -7,6 +7,7 @@ import { Cast, Column, type PhysicalExpr, type PhysicalSortKey, conjoin, conjunc
 import type { DisplayFormat } from '../physical/plan.ts';
 import type { ProjectionExpr } from '../physical/projection.ts';
 import { PruningPredicate, hasDynamicFilter } from '../physical/pruning.ts';
+import type { CryptoSettings } from '../datasource/parquet/crypto-options.ts';
 import type { Config } from '../session/config.ts';
 import { type PartitionedFile, sortByStart } from './file-group.ts';
 import { canFilterRows } from './file-parquet-columns.ts';
@@ -21,6 +22,8 @@ export interface ParquetScanOptions {
   /** Read row groups in the order of their statistics for these keys. */
   readonly startWith?: Ordering | null;
   readonly reversed?: boolean;
+  /** Where the keys of encrypted files come from. */
+  readonly crypto?: CryptoSettings | null;
 }
 /** Name of the column that holds each row's position in its file, unless the table has one of that name. */
 const ROW_INDEX = '__datafusion_file_row_index';
@@ -33,9 +36,10 @@ export class ParquetSource extends FormatSource {
   readonly pushdown: boolean;
   readonly startWith: Ordering | null;
   readonly reversed: boolean;
-  constructor(table: TableSchema, options: Config, { projection = null, predicate = null, pushdown = options.bool('execution.parquet.pushdown_filters'), startWith = null, reversed = false }: ParquetScanOptions = {}) {
+  readonly crypto: CryptoSettings | null;
+  constructor(table: TableSchema, options: Config, { projection = null, predicate = null, pushdown = options.bool('execution.parquet.pushdown_filters'), startWith = null, reversed = false, crypto = null }: ParquetScanOptions = {}) {
     super(table, projection);
-    this.options = options; this.predicate = predicate; this.pushdown = pushdown; this.startWith = startWith; this.reversed = reversed;
+    this.options = options; this.predicate = predicate; this.pushdown = pushdown; this.startWith = startWith; this.reversed = reversed; this.crypto = crypto;
   }
   private with(o: ParquetScanOptions, table = this.table): ParquetSource { return new ParquetSource(table, this.options, { ...this, ...o }); }
   override get filter(): PhysicalExpr | null { return this.predicate; }

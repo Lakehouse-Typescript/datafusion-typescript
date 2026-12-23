@@ -7,7 +7,7 @@ import { nyiErr, parquetErr, type Codec } from './format.ts';
 const wrongSize = (want: number, got: number | string) => parquetErr(`Actual decompressed size doesn't match the expected one (${got} vs ${want})`);
 const failed = (codec: Codec, e: unknown) => parquetErr(`External: ${codec.toLowerCase()}: ${(e as Error).message}`);
 /** Fails before allocating when the format cannot compress `size` bytes this well. */
-function plausible(size: number, compressed: number, ratio: number): void {
+export function plausible(size: number, compressed: number, ratio: number): void {
   if (size > (compressed + 1) * ratio) throw parquetErr(`${compressed} compressed bytes cannot hold ${size} bytes`);
 }
 // One byte of room to spare tells the codec apart that is done from one that has more to give.

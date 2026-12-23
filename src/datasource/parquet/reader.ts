@@ -6,8 +6,9 @@ import { DataFusionError } from '../../util/errors.ts';
 import type { ByteSource } from '../source.ts';
 import { assemble } from './assemble.ts';
 import { readBloomFilter, type BloomFilter } from './bloom.ts';
+import { PART, readSealedFileMeta, type ColumnCipher, type FileDecryption } from './crypto.ts';
 import { LeafReader, pagesFor, type ChunkBytes, type LeafData, type RowRun } from './column.ts';
-import { eofErr, nyiErr, parquetErr, readColumnIndex, readFileMeta, readOffsetIndex, type ColumnChunkMeta, type FileMeta, type LeafColumn, type OffsetIndex, type RowGroupMeta } from './format.ts';
+import { eofErr, nyiErr, parquetErr, readColumnIndex, readOffsetIndex, type ColumnChunkMeta, type FileMeta, type LeafColumn, type OffsetIndex, type RowGroupMeta } from './format.ts';
 import { arrowSchemaOf, prune, type ArrowNode, type SchemaOptions } from './schema.ts';
 import { columnStatistics, pageStatistics, type ColumnStatistics, type PageStatistics } from './stats.ts';
 
@@ -16,6 +17,8 @@ export interface OpenOptions extends SchemaOptions {
   readonly metadataSizeHint?: number;
   /** Compare the checksums of pages that have one. */
   readonly verifyChecksums?: boolean;
+  /** Keys, for files with encrypted parts. */
+  readonly decryption?: FileDecryption | null;
 }
 /** Rows `[start, end)`. */
 export type RowRange = readonly [start: number, end: number];
@@ -137,7 +140,7 @@ export class ParquetFile {
     // A column that is read twice is decoded once.
     const specs = new Map<number, ConstructorParameters<typeof LeafReader>[0]>();
     const walk = (n: ArrowNode, listDef: number): void => {
-      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true });
+      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true, cipher: this.cipher(rg.index, n.leaf.index) });
       const inner = n.leaf === null && n.field.type.kind !== 'Struct' ? n.def : listDef;
       for (const c of n.children) walk(c, inner);
     };
@@ -188,12 +191,20 @@ export class ParquetFile {
     for (const f of later) f(got);
   }
 
+  /** Opens the parts of a column chunk. Null if it is not encrypted. */
+  private cipher(rowGroup: number, leaf: number): ColumnCipher | null {
+    const { crypto } = this.rowGroups[rowGroup]!.meta.columns[leaf]!, { decryptor } = this.metadata;
+    if (crypto === null) return null;
+    if (decryptor === null) throw parquetErr(`Column '${this.leaf(leaf).path.join('.')}' is encrypted but decryption properties were not provided`);
+    return decryptor.column(crypto, rowGroup, leaf);
+  }
   private offsetIndex(rowGroup: number, leaf: number): Promise<OffsetIndex | null> {
     return cached(this.offsetIndexes, `${rowGroup}/${leaf}`, async () => {
       const m = this.rowGroups[rowGroup]!.meta.columns[leaf]!;
       if (m.offsetIndexOffset === null || m.offsetIndexLength === null) return null;
       const r = this.range(m.offsetIndexOffset, m.offsetIndexLength, 'Offset index');
-      return readOffsetIndex(await this.source.read(r.start, r.end - r.start));
+      const cipher = this.cipher(rowGroup, leaf), bytes = await this.source.read(r.start, r.end - r.start);
+      return readOffsetIndex(cipher === null ? bytes : cipher.open(PART.offsetIndex, bytes));
     });
   }
   /** First row of each data page of a leaf column. Empty when the file has no index of them. */
@@ -204,8 +215,8 @@ export class ParquetFile {
     if (rg === undefined || m === undefined || m.columnIndexOffset === null || m.columnIndexLength === null) return null;
     const oi = await this.offsetIndex(rowGroup, leaf), r = this.range(m.columnIndexOffset, m.columnIndexLength, 'Column index');
     if (oi === null) return null;
-    const ci = readColumnIndex(await this.source.read(r.start, r.end - r.start));
-    return pageStatistics(this.leaf(leaf), this.leafType(leaf), ci, oi, rg.numRows, this.metadata.columnOrders?.[leaf]);
+    const cipher = this.cipher(rowGroup, leaf), bytes = await this.source.read(r.start, r.end - r.start);
+    return pageStatistics(this.leaf(leaf), this.leafType(leaf), readColumnIndex(cipher === null ? bytes : cipher.open(PART.columnIndex, bytes)), oi, rg.numRows, this.metadata.columnOrders?.[leaf]);
   }
   /** False when the bloom filter of a leaf column proves that no row equals `value`. True when it might, or when there is no filter. */
   async mightContain(rowGroup: number, leaf: number, value: Raw): Promise<boolean> {
@@ -219,7 +230,7 @@ export class ParquetFile {
       const m = this.rowGroups[rowGroup]?.meta.columns[leaf];
       if (m === undefined || m.bloomFilterOffset === null) return null;
       this.bytesRead += m.bloomFilterLength ?? 0;
-      return readBloomFilter(this.source, m.bloomFilterOffset, m.bloomFilterLength);
+      return readBloomFilter(this.source, m.bloomFilterOffset, m.bloomFilterLength, this.cipher(rowGroup, leaf));
     });
   }
   async close(): Promise<void> { await this.source.close?.(); }
@@ -247,23 +258,22 @@ function normalise(ranges: readonly RowRange[], numRows: number, limit: number):
 }
 
 /** Reads the metadata at the end of a file, and says how many bytes it takes up. */
-export async function readMetadata(source: ByteSource, sizeHint = 512 * 1024): Promise<{ readonly meta: FileMeta; readonly length: number }> {
+export async function readMetadata(source: ByteSource, sizeHint = 512 * 1024, keys: FileDecryption | null = null): Promise<{ readonly meta: FileMeta; readonly length: number }> {
   const { size } = source;
   if (size < FOOTER) throw parquetErr(size === 0 ? 'Invalid Parquet file. Corrupt footer' : `Invalid Parquet file. Size is smaller than footer`);
   const want = Math.min(size, Math.max(FOOTER, sizeHint));
   let tail = await source.read(size - want, want);
   const f = tail.subarray(tail.length - FOOTER), magic = String.fromCharCode(...f.subarray(4));
-  if (magic === 'PARE') throw nyiErr('Encrypted Parquet files are not supported');
-  if (magic !== 'PAR1') throw parquetErr('Invalid Parquet file. Corrupt footer');
+  if (magic !== 'PAR1' && magic !== 'PARE') throw parquetErr('Invalid Parquet file. Corrupt footer');
   const length = (f[0]! | (f[1]! << 8) | (f[2]! << 16) | (f[3]! << 24)) >>> 0;
   if (length + FOOTER > size) throw parquetErr(`Invalid Parquet file. Reported metadata length of ${length} + ${FOOTER} byte footer, but file is only ${size} bytes`);
   if (length + FOOTER > want) tail = await source.read(size - length - FOOTER, length + FOOTER);
-  try { return { meta: readFileMeta(tail.subarray(tail.length - FOOTER - length, tail.length - FOOTER)), length }; }
+  try { return { meta: readSealedFileMeta(tail.subarray(tail.length - FOOTER - length, tail.length - FOOTER), magic === 'PARE', keys), length }; }
   catch (e) { throw e instanceof DataFusionError ? e : parquetErr(`Invalid Parquet file. ${(e as Error).message}`); }
 }
 /** Opens a Parquet file: reads its metadata and works out its Arrow schema. */
 export async function openParquet(source: ByteSource, options: OpenOptions = {}): Promise<ParquetFile> {
-  const { meta } = await readMetadata(source, options.metadataSizeHint);
+  const { meta } = await readMetadata(source, options.metadataSizeHint, options.decryption);
   try { return new ParquetFile(source, meta, options); }
   catch (e) { throw e instanceof DataFusionError ? e : parquetErr(`Invalid Parquet file. ${(e as Error).message}`); }
 }

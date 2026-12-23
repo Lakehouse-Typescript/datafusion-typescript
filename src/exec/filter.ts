@@ -2,13 +2,14 @@
 /* Keeping the rows for which a condition is true. */
 import type { RecordBatch } from '../arrow/batch.ts';
 import { type Schema, isString, typeToString } from '../arrow/datatype.ts';
+import { exactText } from '../arrow/intern.ts';
 import { scalarEq } from '../arrow/scalar.ts';
 import { Scalar, type Vector, maskToIndices } from '../arrow/vector.ts';
 import type { Config } from '../session/config.ts';
 import { internalErr, planErr } from '../util/errors.ts';
 import type { Interval } from '../logical/interval.ts';
 import type { ConstantExpr, EquivalenceProperties } from '../physical/equivalence.ts';
-import { type PhysicalExpr, TRUE, columnsOf, conjoin, conjunctsOf, isTrue } from '../physical/expr.ts';
+import { type PhysicalExpr, TRUE, columnsOf, conjoin, conjunctsOf, isTrue, test } from '../physical/expr.ts';
 import { projectPartitioning } from '../physical/partitioning.ts';
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterAnswer, type FilterOutcome, type FilterPhase, PlanProperties, type TaskContext, answerIfAll, passFilters, remapFilter } from '../physical/plan.ts';
 import { ProjectionMapping, throughProjection } from '../physical/projection.ts';
@@ -115,7 +116,7 @@ export class FilterExec extends ExecutionPlan {
     const { predicate, projection, fetch } = this, ready = new Coalescer(this.schema, ctx.batchSize, fetch);
     const share = ctx.analyze ? ctx.metrics(this).ratio('selectivity', partition, { level: 'summary' }) : null;
     for await (const b of this.input.execute(partition, ctx)) {
-      const m = predicate.evaluate(b), all = m instanceof Scalar;
+      const m = test(predicate, b), all = m instanceof Scalar;
       if (m.type.kind !== 'Boolean') throw internalErr('Cannot create filter_array from non-boolean predicates');
       share?.addRatio(0, b.numRows);
       if (all ? m.value === true : true) {
@@ -198,13 +199,10 @@ function nullRejecting(parts: readonly PhysicalExpr[]): ReadonlySet<number> {
 function matchLimit(parts: readonly PhysicalExpr[], s: Statistics): number | null {
   let limit: number | null = null;
   for (const e of parts) {
-    let column: PhysicalExpr | null = null, values = 1;
+    let column: PhysicalExpr | null = null;
     if (e.kind === 'inList') {
-      if (e.negated || e.expr.kind !== 'column') continue;
-      const seen: Scalar[] = [];
-      if (!e.list.every((x) => { if (x.kind !== 'literal') return false; if (!x.value.isNull && !seen.some((v) => scalarEq(v, x.value))) seen.push(x.value); return true; })) continue;
+      if (e.negated || e.expr.kind !== 'column' || !e.list.every((x) => x.kind === 'literal')) continue;
       column = e.expr;
-      values = seen.length;
     } else if (e.kind === 'binary' && e.op === '=') {
       const [c, v] = e.left.kind === 'column' ? [e.left, e.right] : [e.right, e.left];
       if (c.kind === 'column' && v.kind === 'literal' && !v.value.isNull) column = c;
@@ -212,6 +210,7 @@ function matchLimit(parts: readonly PhysicalExpr[], s: Statistics): number | nul
     if (column?.kind !== 'column') continue;
     const c = s.columns[column.index];
     if (c === undefined || s.rows === null || c.distinct === null || c.nulls === null || c.distinct.value + c.nulls.value < s.rows.value) continue;
+    const values = e.kind === 'inList' ? new Set(e.list.flatMap((x) => (x.kind === 'literal' && !x.value.isNull ? [exactText(x.value.value)] : []))).size : 1;
     limit = limit === null ? values : Math.min(limit, values);
   }
   return limit;

@@ -127,7 +127,9 @@ function shortHash(s: string): number {
   return h ^ (h >>> 13);
 }
 
-const DENSE = 1 << 21;
+const DENSE = 1 << 21, DENSEST = 1 << 27;
+/** Numbers below this are looked up directly in a table of `size` values. */
+const directly = (size: number): number => (size < DENSE >> 4 ? DENSE : Math.min(DENSEST, size * 16));
 /** Gives each distinct value of a column a small integer: the first new value gets 0, the next 1, and so on. Null is a value too. */
 class ColumnTable {
   readonly type: DataType;
@@ -135,10 +137,15 @@ class ColumnTable {
   private readonly mode: 'num' | 'str' | 'key';
   /** Direct lookup for small non-negative integers: id + 1. */
   private dense = new Int32Array(0);
-  /** All other numbers, each at the place its hash gives or after it, with id + 1 at the same place of `slots`. */
+  /**
+   * All other numbers, each at the place its hash gives or after it. A place has 16 bytes, so that finding a number takes one
+   * access to memory: the number, as `keys[2 * place]`, and its id + 1, as `slots[4 * place + 2]`.
+   */
   private keys = new Float64Array(0);
   private slots = new Int32Array(0);
   private used = 0;
+  /** The smallest of these numbers that could have been looked up directly if there had been more of them. */
+  private low = Infinity;
   /** How many values are expected. */
   private expected = 0;
   private readonly map = new Map<string | bigint, number>();
@@ -149,6 +156,7 @@ class ColumnTable {
   private readonly parts: Vector[] = [];
   private readonly bytes = new GrowingBytes();
   private lastDict: Vector | null = null;
+  private seenDict: Vector | null = null;
   private lastIds = new Int32Array(0);
   /** Whether to hold on to one row of each value, for `values()`. */
   private readonly keeps: boolean;
@@ -177,10 +185,12 @@ class ColumnTable {
     const n = v.length;
     if (v.codes !== null) {
       const d = v.dict!;
-      if (d.length <= Math.max(64, n) || this.lastDict === d) {
+      if (d.length <= Math.max(64, n) || this.lastDict === d || this.seenDict === d) {
         if (this.lastDict !== d || !insert) { this.lastIds = new Int32Array(d.length).fill(-2); this.lastDict = insert ? d : null; }
         return this.viaDict(v, insert);
       }
+      // A large dictionary pays off from its second batch on.
+      this.seenDict = d;
       v = v.plain();
     }
     const out = new Int32Array(n), before = this.size;
@@ -223,12 +233,10 @@ class ColumnTable {
         if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
         const x = d[i]!;
         const k = x | 0;
-        if (k === x && k >= 0 && k < DENSE) {
+        if (k === x && k >= 0) {
           if (k < dense.length) { const c = dense[k]!; if (c !== 0) { out[i] = c - 1; continue; } }
-          if (!insert) { out[i] = -1; continue; }
-          if (k >= dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, dense.length * 2, k + 1))); g.set(dense); dense = this.dense = g; }
-          out[i] = this.size;
-          dense[k] = ++this.size;
+          out[i] = this.one(x, insert);
+          dense = this.dense;
           continue;
         }
         const id = this.number(x, insert);
@@ -269,12 +277,19 @@ class ColumnTable {
   }
   /** The id of one number. */
   private one(x: number, insert: boolean): number {
-    if (x >= 0 && x < DENSE && (x | 0) === x) {
-      if (x < this.dense.length && this.dense[x] !== 0) return this.dense[x]! - 1;
-      if (!insert) return -1;
-      if (x >= this.dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, this.dense.length * 2, x + 1))); g.set(this.dense); this.dense = g; }
-      this.dense[x] = this.size + 1;
-      return this.size++;
+    if (x >= 0 && x < DENSEST && (x | 0) === x) {
+      const { dense, size } = this;
+      if (x < dense.length && dense[x] !== 0) return dense[x]! - 1;
+      const most = directly(size);
+      if (x < most) {
+        // It may have come when there were fewer values.
+        if (x >= this.low) { const id = this.number(x, false); if (id >= 0) return id; }
+        if (!insert) return -1;
+        if (x >= dense.length) { const g = new Int32Array(Math.min(most, Math.max(256, dense.length * 2, x + 1))); g.set(dense); this.dense = g; }
+        this.dense[x] = size + 1;
+        return this.size++;
+      }
+      if (insert && x < this.low) this.low = x;
     }
     const id = this.number(x, insert);
     if (id === this.size) this.size++;
@@ -307,30 +322,32 @@ class ColumnTable {
   /** Looks up a double; returns the current size when it was just added. */
   private number(x0: number, insert: boolean): number {
     const x = x0 === 0 ? 0 : x0;
-    if (this.used * 2 >= this.slots.length) { if (!insert && this.used === 0) return -1; this.makeRoom(); }
-    const { slots, keys } = this, mask = slots.length - 1, nan = x !== x;
+    if (this.used * 8 >= this.slots.length) { if (!insert && this.used === 0) return -1; this.makeRoom(); }
+    const { slots, keys } = this, mask = (slots.length >> 2) - 1, nan = x !== x;
     let h = hashNumber(x) & mask, s: number;
-    while ((s = slots[h]!) !== 0) {
-      const k = keys[h]!;
+    while ((s = slots[4 * h + 2]!) !== 0) {
+      const k = keys[2 * h]!;
       if (k === x || (nan && k !== k)) return s - 1;
       h = (h + 1) & mask;
     }
     if (!insert) return -1;
-    keys[h] = x;
-    slots[h] = this.size + 1;
+    keys[2 * h] = x;
+    slots[4 * h + 2] = this.size + 1;
     this.used++;
     return this.size;
   }
   private makeRoom(): void {
-    const { keys, slots } = this;
-    let room = Math.max(32, slots.length * 4);
+    const { keys, slots } = this, old = slots.length >> 2;
+    let room = Math.max(32, old * 4);
     while (room < this.expected * 2) room *= 2;
-    const mask = room - 1, k = (this.keys = new Float64Array(room)), s = (this.slots = new Int32Array(room));
-    for (let i = 0; i < slots.length; i++) {
-      if (slots[i] === 0) continue;
-      let h = hashNumber(keys[i]!) & mask;
-      while (s[h] !== 0) h = (h + 1) & mask;
-      k[h] = keys[i]!; s[h] = slots[i]!;
+    const mask = room - 1, k = (this.keys = new Float64Array(room * 2)), s = (this.slots = new Int32Array(k.buffer));
+    for (let i = 0; i < old; i++) {
+      const id = slots[4 * i + 2]!;
+      if (id === 0) continue;
+      const x = keys[2 * i]!;
+      let h = hashNumber(x) & mask;
+      while (s[4 * h + 2] !== 0) h = (h + 1) & mask;
+      k[2 * h] = x; s[4 * h + 2] = id;
     }
   }
   expect(n: number): void { this.expected = n; }
@@ -341,17 +358,16 @@ export class PairTable {
   size = 0;
   a = new Int32Array(64);
   b = new Int32Array(64);
-  private slots = new Int32Array(256);
+  /** Four numbers for each place: id + 1, both parts of the pair, and nothing. */
+  private slots = new Int32Array(1024);
   ids(xs: Int32Array, ys: Int32Array, insert: boolean): Int32Array {
     const n = xs.length, out = new Int32Array(n);
-    let { a, b, slots } = this, mask = slots.length - 1, size = this.size;
+    let { a, b, slots } = this, mask = slots.length - 4, size = this.size;
     for (let i = 0; i < n; i++) {
       const x = xs[i]!, y = ys[i]!;
       if (x < 0 || y < 0) { out[i] = -1; continue; }
-      let h = Math.imul(x, 0x9e3779b1) ^ Math.imul(y, 0x85ebca6b);
-      h = (h ^ (h >>> 15)) & mask;
-      let s: number;
-      while ((s = slots[h]!) !== 0 && (a[s - 1] !== x || b[s - 1] !== y)) h = (h + 1) & mask;
+      let h = (pairHash(x, y) << 2) & mask, s: number;
+      while ((s = slots[h]!) !== 0 && (slots[h + 1] !== x || slots[h + 2] !== y)) h = (h + 4) & mask;
       if (s !== 0) { out[i] = s - 1; continue; }
       if (!insert) { out[i] = -1; continue; }
       if (size === a.length) {
@@ -361,15 +377,14 @@ export class PairTable {
       }
       a[size] = x; b[size] = y;
       out[i] = size;
-      slots[h] = ++size;
-      if (size * 2 > slots.length) {
-        slots = this.slots = new Int32Array(slots.length * 4);
-        mask = slots.length - 1;
+      slots[h] = ++size; slots[h + 1] = x; slots[h + 2] = y;
+      if (size * 8 > slots.length) {
+        slots = this.slots = new Int32Array(slots.length * (slots.length < 1 << 20 ? 4 : 2));
+        mask = slots.length - 4;
         for (let j = 0; j < size; j++) {
-          let g = Math.imul(a[j]!, 0x9e3779b1) ^ Math.imul(b[j]!, 0x85ebca6b);
-          g = (g ^ (g >>> 15)) & mask;
-          while (slots[g] !== 0) g = (g + 1) & mask;
-          slots[g] = j + 1;
+          let g = (pairHash(a[j]!, b[j]!) << 2) & mask;
+          while (slots[g] !== 0) g = (g + 4) & mask;
+          slots[g] = j + 1; slots[g + 1] = a[j]!; slots[g + 2] = b[j]!;
         }
       }
     }
@@ -377,6 +392,7 @@ export class PairTable {
     return out;
   }
 }
+const pairHash = (x: number, y: number): number => { const h = Math.imul(x, 0x9e3779b1) ^ Math.imul(y, 0x85ebca6b); return h ^ (h >>> 15); };
 
 /** Numbers distinct rows of one or more key columns. Rows are equal when every column is, with null equal to null. */
 export class KeyTable {

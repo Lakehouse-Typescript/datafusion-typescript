@@ -7,7 +7,8 @@
  * Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software
  * is freely granted, provided that this notice is preserved.
  *
- * sin, cos, tan and the arc functions are rounded correctly, as nearly all results of the library are.
+ * sin, cos, tan, asin, acos, atan and atan2 return the closest double. So does the library, except for one or two
+ * results in a thousand.
  */
 import { LOG2_INVERSES, LOG_INVERSES, POW_INVERSES, atanTable, expTable, logTable, reduceExactly, sineTable } from './libm-tables.ts';
 
@@ -234,7 +235,6 @@ export function tanh(x: number): number {
   const t = a < 1 ? expm1(-2 * a) : a < 22 ? expm1(2 * a) : 0, y = a < 1 ? -t / (t + 2) : a < 22 ? 1 - 2 / (t + 2) : 1;
   return x < 0 ? -y : y;
 }
-
 export function asinh(x: number): number {
   const a = Math.abs(x);
   if (!(a >= 2 ** -28 && a < Infinity)) return x;

@@ -47,7 +47,7 @@ export interface ConstantExpr { readonly expr: PhysicalExpr; readonly constant: 
 const sameConstant = (a: Constant, b: Constant): boolean => (a === 'perPartition' || b === 'perPartition' ? a === b : a.uniform === null || b.uniform === null ? a.uniform === b.uniform : scalarKey(a.uniform) === scalarKey(b.uniform));
 const constantText = (c: Constant): string => (c === 'perPartition' ? '(heterogeneous)' : c.uniform === null ? '(uniform: unknown)' : `(uniform: ${scalarText(c.uniform)})`);
 
-class EquivalenceClass {
+export class EquivalenceClass {
   readonly exprs = new Map<string, PhysicalExpr>();
   constant: Constant | null = null;
   constructor(es: Iterable<PhysicalExpr> = []) { for (const e of es) this.push(e); }

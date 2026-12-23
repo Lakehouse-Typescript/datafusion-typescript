@@ -23,14 +23,51 @@ const lookUp = perKey((d: NumData, valid: Uint8Array | null, low: number, span: 
   if (valid === null) for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = x >= 0 && x < span ? groups[x]! - 1 : -1; }
   else for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = valid[i] !== 0 && x >= 0 && x < span ? groups[x]! - 1 : -1; }
 });
+
+/*
+ * Whole numbers that are further apart are marked in a bitmap. Each 32 of them have two numbers in `marks`: their bits, and
+ * how many keys come before them. So the place of a key among all keys takes one access to memory, and so does finding out
+ * that there is no such key.
+ */
+const mark = perKey((d: NumData, valid: Uint8Array | null, low: number, marks: Int32Array): void => {
+  for (let i = 0; i < d.length; i++) if (valid === null || valid[i] !== 0) { const x = (d[i]! - low) | 0; marks[(x >>> 5) << 1]! |= 1 << (x & 31); }
+});
+const places = perKey((d: NumData, valid: Uint8Array | null, low: number, span: number, marks: Int32Array, groups: Int32Array | null, out: Int32Array): void => {
+  for (let i = 0; i < out.length; i++) {
+    const x = d[i]! - low;
+    out[i] = -1;
+    if (!(x >= 0 && x < span) || (valid !== null && valid[i] === 0)) continue;
+    const k = x | 0, at = (k >>> 5) << 1, bit = 1 << (k & 31), w = marks[at]!;
+    if ((w & bit) === 0) continue;
+    let b = w & (bit - 1);
+    b -= (b >>> 1) & 0x55555555;
+    b = (b & 0x33333333) + ((b >>> 2) & 0x33333333);
+    const place = marks[at + 1]! + (Math.imul((b + (b >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24);
+    out[i] = groups === null ? place : groups[place]! - 1;
+  }
+});
+const bitCount = (b: number): number => { b -= (b >>> 1) & 0x55555555; b = (b & 0x33333333) + ((b >>> 2) & 0x33333333); return Math.imul((b + (b >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24; };
+/** Fills in how many keys come before each group of 32, and returns the number of keys. */
+function countMarks(marks: Int32Array): number {
+  let n = 0;
+  for (let i = 0; i < marks.length; i += 2) { marks[i + 1] = n; n += bitCount(marks[i]!); }
+  return n;
+}
 const isWhole = (t: DataType): boolean => { const s = storageOf(t); return s === 'wide' || s === 'bool' || (s.length <= 3 && (s[0] === 'i' || s[0] === 'u')); };
 /** Numbers whose offsets from the smallest one can be used as positions; null for anything else. */
 const asWhole = (v: Vector): Vector | null => { const p = v.plain(); return isWhole(p.type) && ArrayBuffer.isView(p.data) && !(p.data instanceof BigInt64Array) && !(p.data instanceof BigUint64Array) ? p : null; };
 
+/** Whole numbers in another form, as doubles. Those that are not exact become NaN, which no key is equal to. */
+function asNumbers(v: Vector, n: number): Vector {
+  const p = v.plain(), out = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const x = p.get(i); out[i] = typeof x === 'number' ? x : typeof x === 'boolean' ? Number(x) : NaN; }
+  return new Vector(D.Float64, n, out);
+}
+
 /**
  * Build rows by key. Every key has a group: the row itself while no key occurs twice, and otherwise a number whose rows
- * are listed together, in their old order. A few whole numbers close to each other are looked up by position, other keys
- * by hash.
+ * are listed together, in their old order. Whole numbers close to each other are looked up by position, those further apart
+ * in a bitmap, and other keys by hash.
  */
 export class JoinTable implements KeySet {
   /** Whether no key occurs twice: groups are rows then. */
@@ -40,6 +77,8 @@ export class JoinTable implements KeySet {
   /** Group of each build row, -1 where its key cannot match. Null if that is the row's own number. */
   readonly groupOf: Int32Array | null;
   private readonly extent: Extent | null;
+  /** Which numbers of the extent are keys. Null when all have a position. */
+  private readonly marks: Int32Array | null;
   private readonly hash: KeyTable | null;
   /** Group + 1 for each position or hashed key, 0 for none. Null if they are the same. */
   private readonly groups: Int32Array | null;
@@ -51,21 +90,29 @@ export class JoinTable implements KeySet {
     let usable: Uint8Array | null = null;
     if (!nullsMatch) for (const k of keys) usable = andValidity(usable, k.validBytes());
     const whole = keys.length === 1 && (usable !== null || keys[0]!.nullCount === 0) ? asWhole(keys[0]!) : null;
-    let extent: Extent | null = null;
+    let extent: Extent | null = null, marks: Int32Array | null = null;
     if (whole !== null && n > 0) {
       const { low, high } = extentOf(cls(whole.data))(whole.data as NumData, usable), span = high - low + 1;
       if (span > 0 && span <= Math.max(1 << 16, n * 8)) extent = { low, span };
+      else if (span > 0 && span <= Math.min(n * 512, 2 ** 31)) { extent = { low, span }; marks = new Int32Array(Math.ceil(span / 32) * 2); }
     }
     this.extent = extent;
+    this.marks = marks;
     this.hash = extent === null ? new KeyTable(keys.map((k) => k.type), false) : null;
     let slots: Int32Array;
-    if (extent !== null) offsets(cls(whole!.data))(whole!.data as NumData, usable, extent.low, extent.span, (slots = new Int32Array(n)));
+    let count = extent?.span ?? 0;
+    if (marks !== null) {
+      const d = whole!.data as NumData, kind = cls(d);
+      mark(kind)(d, usable, extent!.low, marks);
+      count = countMarks(marks);
+      places(kind)(d, usable, extent!.low, extent!.span, marks, null, (slots = new Int32Array(n)));
+    } else if (extent !== null) offsets(cls(whole!.data))(whole!.data as NumData, usable, extent.low, extent.span, (slots = new Int32Array(n)));
     else {
       this.hash!.expect(n);
       slots = this.hash!.intern(keys, n);
       if (usable !== null) for (let i = 0; i < n; i++) if (usable[i] === 0) slots[i] = -1;
     }
-    const count = extent?.span ?? this.hash!.size;
+    if (extent === null) count = this.hash!.size;
     if (extent === null && count === n && usable === null) {
       this.isUnique = true; this.distinct = n; this.groupOf = this.groups = this.start = this.rows = null;
       return;
@@ -103,16 +150,27 @@ export class JoinTable implements KeySet {
     this.rows = rows;
   }
 
+  /** The dictionary of the last keys, and the group of each of its entries once that pays off. */
+  private dict: Vector | null = null;
+  private dictGroups: Int32Array | null = null;
   /** The group of each key, -1 for keys that no build row has. */
   find(keys: readonly Vector[], n: number): Int32Array {
-    const { extent, groups } = this, out = new Int32Array(n);
+    const k = keys[0];
+    if (keys.length !== 1 || k!.codes === null || k!.dict!.nullCount > 0) return this.search(keys, n);
+    const { codes, validity, dict } = k!;
+    if (this.dict !== dict) { this.dict = dict; this.dictGroups = null; if (dict!.length > n) return this.search(keys, n); }
+    const of = (this.dictGroups ??= this.search([dict!], dict!.length)), out = new Int32Array(n);
+    const none = validity === null || validity.every((x) => x === 1) ? -1 : this.search([Vector.nulls(k!.type, 1)], 1)[0]!;
+    if (validity === null) for (let i = 0; i < n; i++) out[i] = of[codes![i]!]!;
+    else for (let i = 0; i < n; i++) out[i] = validity[i] === 0 ? none : of[codes![i]!]!;
+    return out;
+  }
+  private search(keys: readonly Vector[], n: number): Int32Array {
+    const { extent, groups, marks } = this, out = new Int32Array(n);
     if (extent !== null) {
-      const v = asWhole(keys[0]!);
-      if (v !== null) lookUp(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, groups!, out);
-      else {
-        const p = keys[0]!.plain();
-        for (let i = 0; i < n; i++) { const raw = p.get(i), x = raw === null ? -1 : Number(raw) - extent.low; out[i] = x >= 0 && x < extent.span ? groups![x]! - 1 : -1; }
-      }
+      const v = asWhole(keys[0]!) ?? asNumbers(keys[0]!, n);
+      if (marks !== null) places(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, marks, groups!, out);
+      else lookUp(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, groups!, out);
       return out;
     }
     const slots = this.hash!.find(keys, n);

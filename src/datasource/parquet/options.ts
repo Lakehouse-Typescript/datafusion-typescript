@@ -1,6 +1,7 @@
 /* Settings of the Parquet writer, with the names, defaults and error messages of DataFusion's `datafusion.execution.parquet.*`. */
 import { configErr } from '../../util/errors.ts';
 import type { Compression } from './codec.ts';
+import type { FileEncryption } from './crypto.ts';
 import type { Codec, Encoding, KeyValue, SortingColumn } from './format.ts';
 
 export type StatisticsLevel = 'none' | 'chunk' | 'page';
@@ -33,6 +34,8 @@ export interface ParquetWriteOptions extends ColumnWriteOptions {
   readonly sortingColumns?: readonly SortingColumn[] | null;
   /** Counts the different values of each column in a row group. */
   readonly distinctValues?: boolean;
+  /** Encrypts the file or some of its columns. */
+  readonly encryption?: FileEncryption | null;
   /** Overrides by column path, e.g. `a` or `list_col.list.item`. */
   readonly columns?: Readonly<Record<string, ColumnWriteOptions>>;
 }
@@ -41,7 +44,7 @@ export type ResolvedOptions = { readonly [K in keyof ParquetWriteOptions]-?: Exc
 export const WRITE_DEFAULTS: ResolvedOptions = {
   compression: { codec: 'ZSTD', level: 3 }, dictionaryEnabled: true, statisticsEnabled: 'page', encoding: null, bloomFilterEnabled: false, bloomFilterFpp: 0.05, bloomFilterNdv: 1048576,
   maxRowGroupSize: 1048576, maxRowGroupBytes: null, dataPageSizeLimit: 1048576, dataPageRowCountLimit: 20000, dictionaryPageSizeLimit: 1048576, writeBatchSize: 1024, writerVersion: '1.0',
-  createdBy: 'datafusion version 56.0.0', columnIndexTruncateLength: 64, statisticsTruncateLength: 64, skipArrowMetadata: false, keyValueMetadata: [], sortingColumns: null, distinctValues: false, columns: {},
+  createdBy: 'datafusion version 56.0.0', columnIndexTruncateLength: 64, statisticsTruncateLength: 64, skipArrowMetadata: false, keyValueMetadata: [], sortingColumns: null, distinctValues: false, encryption: null, columns: {},
 };
 export function resolveOptions(o: ParquetWriteOptions): ResolvedOptions {
   const set = Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<ResolvedOptions>, r = { ...WRITE_DEFAULTS, ...set };

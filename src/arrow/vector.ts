@@ -56,6 +56,8 @@ export function storageOf(t: DT): Storage {
 
 const NO_CHILDREN: readonly Vector[] = [];
 const NO_DATA: Data = new Uint8Array(0);
+/** Longest column that keeps its decoded form. */
+const KEEP_DECODED = 1 << 14;
 
 export function allocNum(s: Storage, n: number): NumData {
   switch (s) {
@@ -95,6 +97,8 @@ export class Vector {
   readonly codes: Int32Array | null;
   readonly dict: Vector | null;
   private nulls = -1;
+  /** This column without its dictionary, once somebody has asked for it. */
+  private decoded: Vector | null = null;
 
   constructor(type: DT, length: number, data: Data, validity: Uint8Array | null = null, offsets: Int32Array | null = null,
     children: readonly Vector[] = NO_CHILDREN, codes: Int32Array | null = null, dict: Vector | null = null) {
@@ -296,8 +300,15 @@ export class Vector {
   /** Removes dictionary or run-end encoding. The result has the value type. */
   plain(): Vector {
     if (this.codes === null) return this;
+    if (this.decoded !== null) return this.decoded;
+    const v = this.decode();
+    // Several expressions often read the same column of a batch.
+    if (this.length <= KEEP_DECODED) this.decoded = v;
+    return v;
+  }
+  private decode(): Vector {
     const dict = this.dict!.plain();
-    let out = take(dict, this.codes);
+    let out = take(dict, this.codes!);
     if (this.validity !== null) out = out.withValidity(andValidity(this.validity, out.validity));
     return this.type.kind === 'Dictionary' || this.type.kind === 'RunEndEncoded' || out.type === this.type ? out : out.withType(this.type);
   }
@@ -544,16 +555,46 @@ export function encodeAs(type: DT, v0: Vector): Vector {
   return new Vector(type, n, NO_DATA, v.validity, null, NO_CHILDREN, codes, dict.length === 0 ? Vector.nulls(v.type, Math.min(1, n)) : dict);
 }
 
+const NO_WORDS = new Int32Array(0);
+/** Four bytes at a time of an array of bytes. The last few may be missing, and all are when it does not start at a multiple of four. */
+const wordsOf = (d: Uint8Array): Int32Array => (d.byteOffset % 4 === 0 ? new Int32Array(d.buffer, d.byteOffset, d.length >> 2) : NO_WORDS);
+/** How many bytes are 1, when all others are 0. */
+export function countOnes(d: Uint8Array): number {
+  const w = wordsOf(d);
+  let n = 0;
+  for (let i = 0; i < w.length;) {
+    let s = 0;
+    for (const end = Math.min(w.length, i + 255); i < end; i++) s = (s + w[i]!) | 0;
+    n += (s & 255) + ((s >>> 8) & 255) + ((s >>> 16) & 255) + (s >>> 24);
+  }
+  for (let i = w.length * 4; i < d.length; i++) n += d[i]!;
+  return n;
+}
+/** Sets bytes of 0 and 1 to `a AND b`, in place. */
+export function andInto(a: Uint8Array, b: Uint8Array): void {
+  const x = wordsOf(a), y = wordsOf(b), n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) x[i]! &= y[i]!;
+  for (let i = n * 4; i < a.length; i++) a[i]! &= b[i]!;
+}
 /** Positions whose mask byte is 1 (and valid). */
 export function maskToIndices(mask: Vector): Int32Array {
-  const m = mask.plain();
-  const n = m.length;
+  const m = mask.plain(), n = m.length;
   if (m.type.kind === 'Null') return new Int32Array(0);
-  const d = m.data as Uint8Array, v = m.validity;
-  const out = new Int32Array(n);
-  let k = 0;
-  if (v === null) for (let i = 0; i < n; i++) { out[k] = i; k += d[i]!; }
-  else for (let i = 0; i < n; i++) { out[k] = i; k += d[i]! & v[i]!; }
+  let d = m.data as Uint8Array;
+  if (m.validity !== null) { d = d.slice(0, n); andInto(d, m.validity); }
+  const w = wordsOf(d), found = countOnes(d);
+  // One more, since each position is written before it is known to count.
+  const out = new Int32Array(found + 1);
+  let k = 0, i = 0;
+  if (found * 8 < n) {
+    for (let j = 0; j < w.length; j++) {
+      if (w[j] === 0) continue;
+      i = j * 4;
+      for (const end = i + 4; i < end; i++) { out[k] = i; k += d[i]!; }
+    }
+    i = w.length * 4;
+  }
+  for (; i < n; i++) { out[k] = i; k += d[i]!; }
   return out.subarray(0, k);
 }
 

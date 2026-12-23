@@ -19,6 +19,8 @@ class PoolFile {
   private path = '';
   private whole: SpillFile | null = null;
   private batches: AsyncGenerator<RecordBatch, void, undefined> | null = null;
+  /** Ends when nothing is being read. */
+  private busy: Promise<unknown> = Promise.resolve();
   constructor(writer: SpillWriter) { this.writer = writer; }
   async add(b: RecordBatch): Promise<void> {
     await this.writer.append(b);
@@ -40,7 +42,8 @@ class PoolFile {
       }
     } finally { await f?.close(); }
   }
-  async take(): Promise<RecordBatch> {
+  take(): Promise<RecordBatch> { const r = this.next(); this.busy = r.catch(() => {}); return r; }
+  private async next(): Promise<RecordBatch> {
     this.batches ??= (await IpcStreamReader.open(this.chunks())).batches();
     const r = await this.batches.next();
     if (r.done === true) throw internalErr('a batch is missing in a spill file');
@@ -48,6 +51,7 @@ class PoolFile {
     return r.value;
   }
   async remove(): Promise<void> {
+    await this.busy;
     await this.batches?.return();
     if (this.whole !== null) await this.whole.remove(); else await this.writer.abort();
   }
@@ -74,18 +78,22 @@ export class SpillQueue {
     if (this.open === null) this.files.push((this.open = new PoolFile(this.spiller.start('SpillPool'))));
     const f = this.open;
     await f.add(b);
-    if (f.size > this.most) { this.open = null; await f.end(); }
+    if (f.size <= this.most) return;
+    await f.end();
+    this.open = null;
+    if (f.read === f.written) await this.drop(f);
   }
   /** Gives the next batch. There must be one. */
   async take(): Promise<RecordBatch> {
     const f = this.files[0]!, b = await f.take();
-    if (f !== this.open && f.read === f.written) { this.files.shift(); await f.remove(); }
+    if (f !== this.open && f.read === f.written) await this.drop(f);
     return b.withSchema(this.spiller.schema);
   }
+  private async drop(f: PoolFile): Promise<void> { const i = this.files.indexOf(f); if (i >= 0) { this.files.splice(i, 1); await f.remove(); } }
   /** Deletes the files once nothing is being written any more. */
   close(): Promise<void> {
     this.closed = true;
-    const done = this.last.then(async () => { for (const f of this.files.splice(0)) await f.remove(); });
+    const done = this.last.then(async () => { await Promise.all(this.files.splice(0).map((f) => f.remove())); });
     this.last = done.catch(() => {});
     return done;
   }

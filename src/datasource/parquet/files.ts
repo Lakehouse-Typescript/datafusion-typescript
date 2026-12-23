@@ -13,6 +13,7 @@ import { parseSize } from '../../session/config.ts';
 import { DataFusionError } from '../../util/errors.ts';
 import type { ByteSource } from '../source.ts';
 import type { FileInfo, FileStore } from '../store.ts';
+import type { FileDecryption } from './crypto.ts';
 import type { FileMeta } from './format.ts';
 import { ParquetFile, readMetadata } from './reader.ts';
 import type { SchemaOptions } from './schema.ts';
@@ -48,15 +49,15 @@ function cacheOf(state: SessionState): MetadataCache { let c = caches.get(state)
 export function readerOptions(o: Config, table: Schema | null): SchemaOptions {
   return { forceViewTypes: false, binaryAsString: false, coerceInt96: o.get('execution.parquet.coerce_int96') as SchemaOptions['coerceInt96'] & string | null, coerceInt96Tz: o.get('execution.parquet.coerce_int96_tz'), skipMetadata: false, table };
 }
-/** Opens a file with metadata the session may have already. The caller closes it. */
-export async function openTableFile(state: SessionState, store: FileStore, file: FileInfo, options: Config, table: Schema | null): Promise<ParquetFile> {
+/** Opens a file with metadata the session may have already, unless it takes keys to read. The caller closes it. */
+export async function openTableFile(state: SessionState, store: FileStore, file: FileInfo, options: Config, table: Schema | null, keys: FileDecryption | null = null): Promise<ParquetFile> {
   const source: ByteSource = await store.open(file.path), cache = cacheOf(state);
   try {
-    let meta = cache.get(file)?.meta;
+    let meta = keys === null ? cache.get(file)?.meta : undefined;
     if (meta === undefined) {
-      const hint = options.get('execution.parquet.metadata_size_hint'), read = await readMetadata(source, hint === null ? undefined : Number(hint)), limit = state.config.get('runtime.metadata_cache_limit');
+      const hint = options.get('execution.parquet.metadata_size_hint'), read = await readMetadata(source, hint === null ? undefined : Number(hint), keys), limit = state.config.get('runtime.metadata_cache_limit');
       meta = read.meta;
-      cache.put(file, meta, read.length, limit === null ? Infinity : parseSize('runtime.metadata_cache_limit', limit));
+      if (keys === null) cache.put(file, meta, read.length, limit === null ? Infinity : parseSize('runtime.metadata_cache_limit', limit));
     }
     return new ParquetFile(source, meta, readerOptions(options, table));
   } catch (e) { await source.close?.(); throw e instanceof DataFusionError ? e : new DataFusionError('PARQUET', `Invalid Parquet file. ${(e as Error).message}`); }

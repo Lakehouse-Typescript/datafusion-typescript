@@ -19,7 +19,9 @@ import { CsvWriter, inferCsvSchema } from './csv.ts';
 import { IpcFileReader, IpcStreamReader, IpcWriter, type IpcWriteOptions, isIpcFile } from './ipc.ts';
 import { JsonWriter, inferJsonSchema } from './json.ts';
 import { type TextOptions, formatOptions, textOptions } from './options.ts';
+import { CryptoSettings } from './parquet/crypto-options.ts';
 import { uniformDictionaries, withDictionaries } from './parquet/dictionaries.ts';
+import type { FileEncryption } from './parquet/crypto.ts';
 import { openTableFile, parquetOrdering, parquetStatistics } from './parquet/files.ts';
 import { ParquetWriter, type ParquetWriteOptions, parseWriteOptions } from './parquet/index.ts';
 import { checkUniqueNames, mergeSchemas } from './schema-merge.ts';
@@ -186,17 +188,22 @@ export class ParquetFormat extends FileFormat {
   readonly settings: Config;
   /** The options that were given, for the writer. */
   readonly given: readonly (readonly [string, string])[];
-  constructor(settings: Config, given: readonly (readonly [string, string])[] = []) { super(); this.settings = settings; this.given = given; }
+  readonly crypto: CryptoSettings;
+  constructor(settings: Config, given: readonly (readonly [string, string])[] = [], crypto = new CryptoSettings()) { super(); this.settings = settings; this.given = given; this.crypto = crypto; }
   static of(state: SessionState, options: Readonly<Record<string, string>>): ParquetFormat {
-    const settings = state.config.clone(), given = [...formatOptions(options)];
-    for (const [k, v] of given) if (k.startsWith('metadata::') || k.includes('::')) parseWriteOptions([[k, v]]); else if (!k.startsWith('crypto.')) settings.assign(`execution.parquet.${k}`, v);
-    return new ParquetFormat(settings, given);
+    const settings = state.config.clone(), crypto = new CryptoSettings(), given: (readonly [string, string])[] = [];
+    for (const [k, v] of formatOptions(options)) {
+      if (k.startsWith('crypto.')) { crypto.set(k.slice(7), v); continue; }
+      given.push([k, v]);
+      if (k.includes('::')) parseWriteOptions([[k, v]]); else settings.assign(`execution.parquet.${k}`, v);
+    }
+    return new ParquetFormat(settings, given, crypto);
   }
   async inferSchema(files: readonly FileInfo[], store: FileStore, state: SessionState): Promise<Schema> {
-    const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1)), dictionaries = this.settings.bool('execution.parquet.enable_rle_to_dictionary');
+    const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1)), dictionaries = this.settings.bool('execution.parquet.enable_rle_to_dictionary'), keys = this.crypto.decryption();
     let schemas: readonly Schema[] = [];
     for (let i = 0; i < sorted.length; i += AT_ONCE) {
-      schemas = schemas.concat(await Promise.all(sorted.slice(i, i + AT_ONCE).map(async (f) => { const p = await openTableFile(state, store, f, this.settings, null); await p.close(); return dictionaries ? withDictionaries(p.schema, p.metadata) : p.schema; })));
+      schemas = schemas.concat(await Promise.all(sorted.slice(i, i + AT_ONCE).map(async (f) => { const p = await openTableFile(state, store, f, this.settings, null, keys); await p.close(); return dictionaries ? withDictionaries(p.schema, p.metadata) : p.schema; })));
     }
     for (const [i, s] of schemas.entries()) await inFile('Parquet', sorted[i]!, new Promise<void>((done) => { checkUniqueNames(s); done(); }));
     if (dictionaries) schemas = uniformDictionaries(schemas);
@@ -207,14 +214,15 @@ export class ParquetFormat extends FileFormat {
     return on('schema_force_view_types') ? retyped(s, TO_VIEW) : s;
   }
   override async facts(file: FileInfo, store: FileStore, schema: Schema, state: SessionState): Promise<FileFacts> {
-    const f = await openTableFile(state, store, file, this.settings, schema);
+    const f = await openTableFile(state, store, file, this.settings, schema, this.crypto.decryption());
     try { return { statistics: parquetStatistics(f, schema), ordering: parquetOrdering(f, schema) }; } finally { await f.close(); }
   }
-  source(table: TableSchema): FormatSource { return new ParquetSource(table, this.settings); }
+  source(table: TableSchema): FormatSource { this.crypto.checkFactory(); return new ParquetSource(table, this.settings, { crypto: this.crypto }); }
   protected writer(schema: Schema, _state: SessionState, sortingColumns: readonly SortedColumn[]): (sink: ByteSink) => RowWriter {
     const settings = this.settings.entries().flatMap(({ name, value }): [string, string][] => (name.startsWith(SETTINGS) && value !== null ? [[name.slice(SETTINGS.length), value]] : []));
     const options = parseWriteOptions([...settings, ...this.given.filter(([k]) => k.includes('::'))], sortingColumns.length === 0 ? {} : { sortingColumns });
-    return (sink) => { const w = new ParquetWriter(sink, schema, options); return { write: (b) => w.write(b), close: async () => (await w.close()).rowGroups.reduce((n, g) => n + g.columns.reduce((m, c) => m + c.compressedSize, 0), 0) }; };
+    let encryption: FileEncryption | null | undefined;
+    return (sink) => { const w = new ParquetWriter(sink, schema, { ...options, encryption: (encryption ??= this.crypto.encryption()) }); return { write: (b) => w.write(b), close: async () => (await w.close()).rowGroups.reduce((n, g) => n + g.columns.reduce((m, c) => m + c.compressedSize, 0), 0) }; };
   }
 }
 const SETTINGS = 'datafusion.execution.parquet.';

@@ -18,7 +18,7 @@ import type { MemoryReservation } from './memory.ts';
 import { mergeSorted } from './merge.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
 import { SpillQueue } from './spill-pool.ts';
-import type { Spiller } from './spill.ts';
+import { type Spiller, queryOver } from './spill.ts';
 
 /** Reads all partitions into one, in no particular order. */
 export class CoalescePartitionsExec extends ExecutionPlan {
@@ -170,7 +170,8 @@ class Exchange {
   /** Resolves once some output has run out of rows from this input. */
   async room(input: number): Promise<void> { const g = this.gate(input); while (g.every((l) => !l.open || l.done || l.queue.length > 0) && !this.abandoned(input)) await new Promise<void>((r) => this.waiting.push(r)); }
   private close(l: Lane): Promise<void> | undefined { l.open = false; l.queue.length = 0; return l.store?.close(); }
-  abandon(): void { for (const l of this.lanes) this.close(l)?.catch(() => {}); this.release(); }
+  /** Ends everything. Readers that still wait get an error, so that they can close what they have open. */
+  abandon(): void { for (const l of this.lanes) this.close(l)?.catch(() => {}); this.fail(queryOver()); }
   finish(lane: number): void { const l = this.lanes[lane]!; l.done = true; this.notify(l); this.release(); }
   fail(error: unknown): void { for (const l of this.lanes) { l.failure ??= { error }; l.done = true; this.notify(l); } this.release(); }
   async *read(lane: number): AsyncGenerator<RecordBatch, void, undefined> {
@@ -311,6 +312,7 @@ export class RepartitionExec extends ExecutionPlan {
             for (const p of parts) { if (limited) await send(p.to, p.rows); else x.put(lane(p.to), p.rows); clock?.sent(p.to); }
             if (!limited) { await x.room(i); clock?.sent(parts.at(-1)?.to ?? 0); }
             if (x.abandoned(i)) break;
+            await ctx.breathe();
           }
           clock?.fetched();
           open--;

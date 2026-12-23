@@ -2,12 +2,13 @@
  * Elementary functions of single-precision numbers as in the GNU C library. Arguments must be single-precision numbers.
  *
  * exp, log, log2, pow, sin and cos compute with doubles and round once. They follow the Arm Optimized Routines,
- * Copyright (c) 2017-2019 Arm Limited (MIT). The others round after every operation and follow fdlibm: Copyright (C) 1993
- * by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use,
- * copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
+ * Copyright (c) 2017-2019 Arm Limited (MIT). All others except asin, cbrt and hypot round after every operation and follow
+ * fdlibm: Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc.
+ * business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is
+ * preserved.
  */
 import { expTable } from './libm-tables.ts';
-import { R, pow as powWide, reduce } from './libm.ts';
+import { R, asin as asinWide, pow as powWide, reduce } from './libm.ts';
 
 const f = Math.fround, F = new Float32Array(1), I = new Int32Array(F.buffer), LEAST = 2 ** -126;
 const bits = (x: number): number => { F[0] = x; return I[0]!; };
@@ -139,23 +140,9 @@ export function tan(x: number): number {
 
 // ------------------------------------------------------------------------------------------------------ arc functions
 
-const HALF_PI_HI = f(1.57079637050628662109375), HALF_PI_LO = f(-4.37113900018624283e-8), ASIN0 = f(0.1666675248), ASIN1 = f(0.07495297643), ASIN2 = f(0.04547037598), ASIN3 = f(0.02417951451), ASIN4 = f(0.0421663088);
-export function asin(x: number): number {
-  const a = Math.abs(x);
-  if (!(a >= 2 ** -27)) return x;
-  if (a >= 1) return a === 1 ? f(f(x * HALF_PI_HI) + f(x * HALF_PI_LO)) : NaN;
-  const t = a < 0.5 ? f(x * x) : f(f(1 - a) * 0.5), p = f(t * ma(t, ma(t, ma(t, ma(t, ASIN4, ASIN3), ASIN2), ASIN1), ASIN0));
-  if (a < 0.5) return f(x + f(x * p));
-  const s = f(Math.sqrt(t));
-  let y: number;
-  if (a >= 0.9750000238418579) y = f(HALF_PI_HI - f(f(2 * f(s + f(s * p))) - HALF_PI_LO));
-  else {
-    const w = cut(s), c = f(f(t - f(w * w)) / f(s + w));
-    y = f(QUARTER - f(f(f(f(2 * s) * p) - f(HALF_PI_LO - f(2 * c))) - f(QUARTER - f(2 * w))));
-  }
-  return x > 0 ? y : -y;
-}
-const QUARTER = f(0.785398185253143310546875), PI_DOWN = f(3.1415925026), HALF_DOWN = f(1.5707962513), HALF_REST = f(7.5497894159e-8);
+/** The closest number. The library returns the one next to it for 3 to 8 arguments in a hundred. */
+export const asin = (x: number): number => f(asinWide(x));
+const PI_DOWN = f(3.1415925026), HALF_DOWN = f(1.5707962513), HALF_REST = f(7.5497894159e-8);
 const PS0 = f(0.16666667163), PS1 = f(-0.32556581497), PS2 = f(0.20121252537), PS3 = f(-0.040055535734), PS4 = f(7.9153501429e-4), PS5 = f(3.4793309169e-5);
 const QS1 = f(-2.4033949375), QS2 = f(2.0209457874), QS3 = f(-0.68828397989), QS4 = f(0.077038154006);
 export function acos(x: number): number {
@@ -184,11 +171,11 @@ export function atan(x0: number): number {
   const y = f(ATAN_HI[i]! - f(f(p - ATAN_LO[i]!) - x));
   return x0 < 0 ? -y : y;
 }
-const PI = f(Math.PI), PI_LO = f(-8.7422776573e-8);
+const PI = f(Math.PI), PI_LO = f(-8.7422776573e-8), HALF_PI = f(Math.PI / 2);
 export function atan2(y: number, x: number): number {
   if (x === 1) return atan(y);
   if (!(y !== 0 && x !== 0 && Math.abs(y) < Infinity && Math.abs(x) < Infinity)) return f(Math.atan2(y, x));
-  const k = ((bits(y) & 0x7fffffff) - (bits(x) & 0x7fffffff)) >> 23, z = k > 60 ? f(HALF_PI_HI + f(0.5 * PI_LO)) : x < 0 && k < -60 ? 0 : atan(Math.abs(f(y / x))), r = x > 0 ? z : f(PI - f(z - PI_LO));
+  const k = ((bits(y) & 0x7fffffff) - (bits(x) & 0x7fffffff)) >> 23, z = k > 60 ? f(HALF_PI + f(0.5 * PI_LO)) : x < 0 && k < -60 ? 0 : atan(Math.abs(f(y / x))), r = x > 0 ? z : f(PI - f(z - PI_LO));
   return y > 0 ? r : -r;
 }
 
@@ -277,5 +264,6 @@ export const atanh = (x: number): number => f(0.5 * log1p(f(f(2 * x) / f(1 - x))
 
 // ---------------------------------------------------------------------------------------------------------- cbrt, hypot
 
+/** Rounded correctly, as by Rust's standard library, which does not call the C library here. */
 export const cbrt = (x: number): number => f(Math.cbrt(x));
 export const hypot = (x: number, y: number): number => (Math.abs(x) === Infinity || Math.abs(y) === Infinity ? Infinity : f(Math.sqrt(x * x + y * y)));

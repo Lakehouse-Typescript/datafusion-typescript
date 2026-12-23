@@ -1,4 +1,5 @@
 /* Ported from Apache Arrow parquet-rs (Apache-2.0). Decoders for Parquet's value encodings, working on whole pages. */
+import { align, kernels, SPARE } from '../../util/kernels.ts';
 import { MAX_SAFE } from '../../util/num.ts';
 import { compile } from '../../util/specialize.ts';
 import { eofErr, parquetErr, type Encoding } from './format.ts';
@@ -148,6 +149,13 @@ export function ownBytes(src: Uint8Array, p: number, length: number): ArrayBuffe
 export type Longs = Float64Array | BigInt64Array;
 /** Reads little-endian 64-bit integers without creating BigInts, unless one needs it. */
 export function readLongs(src: Uint8Array, p: number, n: number): Longs {
+  if (kernels !== null) {
+    const { u8 } = kernels.heap, there = src.buffer === u8.buffer, from = there ? src.byteOffset + p : 0, out = there ? align(src.byteOffset + src.length + SPARE) : 0, end = out + n * 8 + SPARE;
+    if (there ? end <= u8.length : kernels.room(end)) {
+      if (!there) kernels.heap.u8.set(src.subarray(p, p + n * 8), 0);
+      return kernels.run.longs(from, out, n) ? kernels.heap.f64.slice(out >> 3, (out >> 3) + n) : new BigInt64Array(ownBytes(src, p, n * 8));
+    }
+  }
   const buf = ownBytes(src, p, n * 8);
   return joinHalves(new Uint32Array(buf), new Int32Array(buf), new Float64Array(buf), n) ? new Float64Array(buf) : new BigInt64Array(ownBytes(src, p, n * 8));
 }

@@ -26,10 +26,10 @@ export function parseSlt(file: string, text: string = readFileSync(file, 'utf8')
   const lines = text.split('\n'), out: SltRecord[] = [];
   let i = 0, skip = false, connection = 'default';
   const base = { types: '', sort: 'nosort' as const, label: '', error: null, errorText: null, count: null, results: [], words: [] };
-  const sqlLines = (): string => { const s: string[] = i < lines.length ? [lines[i++]!] : []; while (i < lines.length && lines[i]!.trim() !== '' && lines[i]!.trim() !== '----') s.push(lines[i++]!); return s.join('\n'); };
+  const sqlLines = (): string => { const s: string[] = i < lines.length ? [lines[i++]!] : []; while (i < lines.length && lines[i]!.trim() !== '' && lines[i] !== '----') s.push(lines[i++]!); return s.join('\n'); };
   /** Message lines after `----`, up to two blank lines. */
   const errorBlock = (): string | null => {
-    if (lines[i]?.trim() !== '----') return null;
+    if (lines[i] !== '----') return null;
     i++;
     const s: string[] = [];
     while (i < lines.length && !(lines[i]!.trim() === '' && (lines[i + 1] ?? '').trim() === '')) s.push(lines[i++]!);
@@ -50,11 +50,11 @@ export function parseSlt(file: string, text: string = readFileSync(file, 'utf8')
       if (words[1] === 'error') {
         const error = t.slice(t.indexOf('error') + 5).trim(), sql = sqlLines(), errorText = errorBlock();
         add({ kind: 'statement', sql, error, errorText });
-      } else { const count = words[1] === 'count' ? Number(words[2]) : null, sql = sqlLines(); if (lines[i]?.trim() === '----') errorBlock(); add({ kind: 'statement', sql, count }); }
+      } else { const count = words[1] === 'count' ? Number(words[2]) : null, sql = sqlLines(); if (lines[i] === '----') errorBlock(); add({ kind: 'statement', sql, count }); }
     } else if (w === 'query') {
       if (words[1] === 'error') { const error = t.slice(t.indexOf('error') + 5).trim(), sql = sqlLines(); add({ kind: 'query', sql, error, errorText: errorBlock() }); continue; }
       const sql = sqlLines(), results: string[] = [];
-      if (lines[i]?.trim() === '----') { i++; while (i < lines.length && lines[i] !== '') results.push(lines[i++]!); }
+      if (lines[i] === '----') { i++; while (i < lines.length && lines[i] !== '') results.push(lines[i++]!); }
       const sort = words.slice(2).find((x) => x === 'rowsort' || x === 'valuesort') as 'rowsort' | undefined;
       add({ kind: 'query', sql, types: words[1] ?? '', sort: sort ?? 'nosort', label: words.slice(2).filter((x) => !/sort$/.test(x)).join(' '), results });
     } else if (w === 'system') { const sql = sqlLines(); add({ kind: 'system', sql }); }

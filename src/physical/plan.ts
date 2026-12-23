@@ -1,6 +1,6 @@
 /* The base of all operators: what a plan says about its output, and how it runs. */
 import { type MemoryPool, MemoryReservation } from '../exec/memory.ts';
-import { SpillFolder, Spiller } from '../exec/spill.ts';
+import { SpillFolder, Spiller, queryOver } from '../exec/spill.ts';
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import type { FunctionSession } from '../functions/types.ts';
@@ -208,7 +208,7 @@ export class TaskContext {
     this.folder = this.parent?.folder ?? new SpillFolder(state.config, state.disk);
   }
   /** Has `f` called when the query is over, however it ends. Work that goes on by itself must stop then. */
-  atEnd(f: () => void): void { this.cleanups.push(f); }
+  atEnd(f: () => void): void { if (this.folder.over) f(); else this.cleanups.push(f); }
   end(): void { for (const f of this.cleanups.splice(0)) f(); this.folder.remove(); }
   /** Memory for what an operator keeps. `name` is what errors call the operator. It is given back when the query ends, if not before. */
   reserve(name: string, canSpill = false): MemoryReservation {
@@ -241,9 +241,10 @@ export class TaskContext {
     return m;
   }
   recordedFor(plan: ExecutionPlan): MetricSet | null { return this.recorded.get(plan) ?? null; }
-  /** Await this in long loops: it lets timers and other work run once enough time has passed, and stops cancelled queries. */
+  /** Await this in long loops: it lets timers and other work run once enough time has passed, and stops queries that were cancelled or have ended. */
   breathe(): Promise<void> | undefined {
     this.signal?.throwIfAborted();
+    if (this.folder.over) throw queryOver();
     return performance.now() - turn > SLICE_MS ? pause() : undefined;
   }
   /** Makes time count for `to` from now on. Returns what it counted for before. */
@@ -283,6 +284,9 @@ class Running implements AsyncGenerator<RecordBatch, void, undefined> {
   [Symbol.asyncIterator](): this { return this; }
   [Symbol.asyncDispose](): Promise<void> { return this.return().then(() => undefined); }
 }
+
+/** Records rows that an operator measures before it is done with them. Its own output must not be `measured` then. */
+export const observe = (rows: AsyncGenerator<RecordBatch, void, undefined>, ctx: TaskContext, base: Baseline): AsyncGenerator<RecordBatch, void, undefined> => new Running(rows, ctx, base);
 
 /** Runs an input whose output must meet a stricter schema, checking that NOT NULL columns have no nulls. */
 export async function* executeInput(input: ExecutionPlan, sink: Schema, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {

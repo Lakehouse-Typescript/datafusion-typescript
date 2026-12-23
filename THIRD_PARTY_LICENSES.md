@@ -28,7 +28,8 @@ The hash function behind `approx_distinct` and similar functions is ported from 
 
 ## Arm Optimized Routines
 
-`src/util/libm.ts` and `src/util/libm32.ts` follow the Arm Optimized Routines in `exp`, `log`, `log2`, `pow`, `sin` and `cos`.
+`src/util/libm.ts` and `src/util/libm32.ts` follow the Arm Optimized Routines in `exp`, `log`, `log2` and `pow`, `src/util/libm32.ts` also in
+`sin` and `cos`.
 
 > MIT License
 >
@@ -49,7 +50,8 @@ The hash function behind `approx_distinct` and similar functions is ported from 
 
 ## fdlibm
 
-The other functions in `src/util/libm.ts` and `src/util/libm32.ts` follow fdlibm.
+`expm1`, `log1p`, `log10` and the hyperbolic functions in `src/util/libm.ts` and `src/util/libm32.ts` follow fdlibm, and so do `tan`, `acos`,
+`atan` and `atan2` in `src/util/libm32.ts`.
 
 > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 >
@@ -58,5 +60,5 @@ The other functions in `src/util/libm.ts` and `src/util/libm32.ts` follow fdlibm
 
 ## Test data
 
-The file `test/fixtures/parquet/decimal_old_stats.parquet` is from [apache/parquet-testing](https://github.com/apache/parquet-testing)
-(Apache License 2.0). It is not part of the npm package.
+The files `test/fixtures/parquet/decimal_old_stats.parquet` and `test/fixtures/parquet/encrypted/*.parquet` are from
+[apache/parquet-testing](https://github.com/apache/parquet-testing) (Apache License 2.0). They are not part of the npm package.

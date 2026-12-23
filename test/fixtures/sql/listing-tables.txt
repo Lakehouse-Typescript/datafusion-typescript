@@ -1,0 +1,181 @@
+FILE h/y=2023/m=1/a.csv
+a,b
+1,x
+2,y
+
+FILE h/y=2023/m=2/a.csv
+a,b
+3,
+
+FILE h/y=2024/m=1/a.csv
+a,b
+4,"q,r"
+
+FILE h/y=2024/m=1/other.txt
+zzz
+
+FILE g/a1.csv
+a
+1
+
+FILE g/a2.csv
+a
+2
+
+FILE g/b1.csv
+a
+3
+
+FILE g/sub/a3.csv
+a
+4
+
+FILE mix/x=1/a.csv
+a
+1
+
+FILE mix/y=1/a.csv
+a
+1
+
+FILE js/a.json
+{"a":1,"b":{"c":[1,2]}}
+{"a":2.5}
+
+FILE hd/a.csv
+1;2
+3;4
+
+COPY (SELECT 7 AS a, 'g' AS b) TO '$DIR/z/one.csv.gz' STORED AS CSV OPTIONS ('format.compression' 'gzip', 'format.has_header' 'true')
+----
+1
+
+CREATE EXTERNAL TABLE t STORED AS CSV PARTITIONED BY (y, m) LOCATION '$DIR/h/' OPTIONS ('format.has_header' 'true')
+
+SELECT a, b, y, m, arrow_typeof(y) FROM t
+----
+1 | x | 2023 | 1 | Dictionary(UInt16, Utf8)
+2 | y | 2023 | 1 | Dictionary(UInt16, Utf8)
+3 | NULL | 2023 | 2 | Dictionary(UInt16, Utf8)
+4 | q,r | 2024 | 1 | Dictionary(UInt16, Utf8)
+
+SELECT a FROM t WHERE y = '2024'
+----
+4
+
+SELECT DISTINCT y, m FROM t WHERE m = '1'
+----
+2023 | 1
+2024 | 1
+
+SELECT count(*) FROM t WHERE y > '2023' AND a > 100
+----
+0
+
+CREATE EXTERNAL TABLE u (a INT, b VARCHAR, y INT, m INT) STORED AS CSV PARTITIONED BY (y, m) LOCATION '$DIR/h/' OPTIONS ('format.has_header' 'true')
+
+SELECT sum(y + m), arrow_typeof(min(y)) FROM u WHERE y + 1 = 2025 OR m = 2
+----
+error: Arrow error: Csv error: incorrect number of fields for line 1, expected 2 got 1
+
+CREATE EXTERNAL TABLE v STORED AS CSV PARTITIONED BY (z) LOCATION '$DIR/h/'
+----
+error: Error during planning: Inferred partitions to be ["y", "m"], but got ["z"]
+
+CREATE EXTERNAL TABLE v STORED AS CSV PARTITIONED BY (y) LOCATION '$DIR/h/y=2023/m=1/a.csv'
+----
+error: Error during planning: Can't create a partitioned table backed by a single file, perhaps the URL is missing a trailing slash?
+
+CREATE EXTERNAL TABLE v STORED AS CSV LOCATION '$DIR/mix/' OPTIONS ('format.has_header' 'true')
+----
+error: Error during planning: Found mixed partition values on disk [["x"], ["y"]]
+
+SELECT * FROM v
+----
+error: Error during planning: table 'datafusion.public.v' not found
+
+CREATE EXTERNAL TABLE v2 STORED AS CSV LOCATION '$DIR/none/'
+----
+error: Error during planning: No files found at file://$DIR/none/. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table.
+
+CREATE EXTERNAL TABLE v2 STORED AS PARQUET LOCATION '$DIR/none/x.parquet'
+----
+error: Error during planning: No files found at file://$DIR/none/x.parquet. Cannot infer schema from an empty location; either add data files or declare an explicit schema for the table.
+
+CREATE EXTERNAL TABLE v2 (a INT) STORED AS CSV LOCATION '$DIR/none2/'
+
+SELECT count(*) FROM v2
+----
+0
+
+CREATE EXTERNAL TABLE gz STORED AS CSV LOCATION '$DIR/z/one.csv.gz' OPTIONS ('format.compression' 'gzip', 'format.has_header' 'true')
+
+SELECT * FROM gz
+----
+7 | g
+
+CREATE EXTERNAL TABLE g STORED AS CSV LOCATION '$DIR/g/a*.csv' OPTIONS ('format.has_header' 'true')
+
+SELECT * FROM g
+----
+1
+2
+
+CREATE EXTERNAL TABLE g2 STORED AS CSV LOCATION '$DIR/g/' OPTIONS ('format.has_header' 'true')
+
+SELECT * FROM g2
+----
+1
+2
+3
+
+CREATE EXTERNAL TABLE j STORED AS JSON LOCATION '$DIR/js/'
+
+SELECT a, b['c'][2] FROM j
+----
+1.0 | 2
+2.5 | NULL
+
+CREATE EXTERNAL TABLE hd STORED AS CSV LOCATION '$DIR/hd/' OPTIONS ('format.has_header' 'false', 'format.delimiter' ';')
+
+SELECT * FROM hd
+----
+1 | 2
+3 | 4
+
+DESCRIBE hd
+----
+column_1 | Int64 | YES
+column_2 | Int64 | YES
+
+CREATE EXTERNAL TABLE o (a INT) STORED AS CSV WITH ORDER (zz) LOCATION '$DIR/g/'
+----
+error: Error during planning: Column zz is not in schema
+
+CREATE EXTERNAL TABLE o STORED AS CSV WITH ORDER (zz) LOCATION '$DIR/g/' OPTIONS ('format.has_header' 'true')
+----
+error: Error during planning: Column zz is not in schema
+
+CREATE EXTERNAL TABLE o STORED AS FOO LOCATION '$DIR/g/'
+----
+error: Execution error: Unable to find factory for FOO
+
+CREATE EXTERNAL TABLE o STORED AS CSV LOCATION '$DIR/g/' OPTIONS ('format.nope' '1')
+----
+error: Invalid or Unsupported Configuration: Config value "nope" not found on CsvOptions
+
+CREATE EXTERNAL TABLE t STORED AS CSV LOCATION '$DIR/g/' OPTIONS ('format.has_header' 'true')
+----
+error: Execution error: External table 't' already exists
+
+CREATE EXTERNAL TABLE IF NOT EXISTS t STORED AS CSV LOCATION '$DIR/g/' OPTIONS ('format.has_header' 'true')
+
+CREATE OR REPLACE EXTERNAL TABLE t STORED AS CSV LOCATION '$DIR/g/b1.csv' OPTIONS ('format.has_header' 'true')
+
+SELECT * FROM t
+----
+3
+
+SELECT * FROM '$DIR/g/b1.csv'
+----
+error: Error during planning: table 'datafusion.public.$DIR/g/b1.csv' not found

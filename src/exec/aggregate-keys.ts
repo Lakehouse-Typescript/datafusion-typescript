@@ -132,6 +132,7 @@ export class RunTracker {
 /** For rows that arrive with those of each group next to each other. */
 export class RunKeys implements GroupKeys {
   size = 0;
+  most: number | null = null;
   private readonly exprs: readonly PhysicalExpr[];
   private readonly tracker = new RunTracker([]);
   private readonly parts: Vector[][];
@@ -149,8 +150,10 @@ export class RunKeys implements GroupKeys {
     return [groups];
   }
   columns(): readonly Vector[] { return this.parts.map((p) => (p.length === 1 ? p[0]! : concat(p, p[0]!.type))); }
+  /** DataFusion only does without a table if there are several keys. */
   byteSize(): number {
     const { size } = this;
+    if (this.types.length === 1) return tableSize(this.types, size, [{ count: size, bytes: size === 0 ? 0 : this.bytes[0]!.of(this.parts[0]!) / size }], this.rows, this.most);
     return this.parts.reduce((n, p, i) => { const w = widthOf(this.types[i]!); return n + 80 + (w !== null ? room(size) * w : columnBytes(this.types[i]!, size, { count: size, bytes: size === 0 ? 0 : this.bytes[i]!.of(p) / size })); }, room(this.rows) * 8);
   }
 }

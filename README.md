@@ -1,0 +1,181 @@
+# datafusion-typescript
+
+[Apache DataFusion](https://datafusion.apache.org) in TypeScript: a query engine for SQL and typed DataFrames that runs inside
+your Node.js program. It reads and writes Parquet, CSV, JSON, Arrow and Avro, streams results, and spills to disk under a
+memory limit. It is a port of DataFusion 56, with no native code and no dependencies.
+
+```sh
+npm install datafusion-typescript
+```
+
+Needs Node.js 22.18 or newer. The package has ES modules and type definitions.
+
+## Quick start
+
+```ts
+import { SessionContext, f } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+const orders = ctx.fromRows([
+  { id: 1, city: 'Paris', price: 20.5, day: new Date('2026-01-05') },
+  { id: 2, city: 'Oslo', price: 12, day: new Date('2026-01-06') },
+  { id: 3, city: 'Paris', price: 7.25, day: new Date('2026-02-01') },
+]);
+
+const sales = await orders
+  .filter((o) => o.price.gt(10))
+  .aggregate(['city'], (o) => ({ total: f.sum(o.price), orders: f.count() }))
+  .sort((s) => s.total.desc())
+  .toRows();
+// sales: { city: string; total: number | null; orders: number }[]
+console.log(sales);
+
+// The same with SQL. Values in the template are parameters and are never read as SQL.
+ctx.register('orders', orders);
+const city = 'Paris';
+await ctx.sql`SELECT day, sum(price) OVER (ORDER BY day) AS so_far FROM orders WHERE city = ${city}`.show();
+```
+
+Columns, results and mistakes are typed: `o.prize` or `o.city.gt(10)` do not compile.
+
+## Files
+
+```ts
+import { DataType, SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+await ctx.sql(`COPY (SELECT value AS id, concat('user ', value % 3) AS name FROM generate_series(1, 1000)) TO 'data/events.parquet'`);
+
+// Types are found in the file. A schema gives rows a TypeScript type too.
+const events = await ctx.readParquet('data/events.parquet', { schema: { id: DataType.Int64, name: DataType.Utf8 } });
+await events.filter((e) => e.id.ltEq(100)).writeCsv('data/first.csv');
+
+await ctx.registerCsv('first', 'data/first.csv');
+const [row] = await ctx.sql<{ names: number }>('SELECT count(DISTINCT name) AS names FROM first').toRows();
+console.log(row?.names); // 3
+```
+
+`readParquet`, `readCsv`, `readJson`, `readArrow` and `readAvro` take a file, a folder, a pattern such as `logs/*.csv`, or a
+list of these; compressed files and Hive folders (`year=2026/month=1/…`) work as well. In SQL, `CREATE EXTERNAL TABLE`,
+`COPY … TO` and `INSERT INTO` do the same. Files that are not on the disk, such as objects in S3, can be read through a store
+of your own with `ctx.registerStore('s3://bucket', store)`.
+
+## DataFrames
+
+```ts
+import { SessionContext, f, when } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+const people = ctx.fromRows([{ id: 1, name: 'Ada', team: 'red' }, { id: 2, name: 'Bo', team: 'blue' }, { id: 3, name: 'Cy', team: 'red' }]);
+const scores = ctx.fromRows([{ id: 1, points: 10 }, { id: 1, points: 4 }, { id: 3, points: 7 }]);
+
+const table = people
+  .join(scores, { on: 'id', how: 'left' })
+  .aggregate(['team', 'name'], (r) => ({ points: f.coalesce(f.sum(r.points), 0) }))
+  .select((r) => ({
+    team: r.team,
+    name: f.upper(r.name),
+    level: when(r.points.gtEq(10), 'high').otherwise('low'),
+    place: f.rowNumber().over({ partitionBy: [r.team], orderBy: [r.points.desc()] }),
+  }))
+  .sort('team', 'place');
+console.log(await table.toText());
+```
+
+A frame describes a query and never changes. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
+`collect` (Arrow batches), `toArrow` (bytes that `apache-arrow`, Polars, pandas or DuckDB can read) or a loop:
+
+```ts
+import { SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+let sum = 0;
+for await (const { value } of ctx.sql<{ value: number }>('SELECT value FROM generate_series(1, 1000000000)')) {
+  sum += value;
+  if (sum > 1e6) break; // stops the query
+}
+console.log(sum);
+
+// Every method that runs a query takes a signal.
+const count = await ctx.sql('SELECT * FROM generate_series(1, 100000)').count({ signal: AbortSignal.timeout(60_000) });
+console.log(count);
+```
+
+## Values
+
+| SQL type | JavaScript |
+| --- | --- |
+| all integers | `number`; `bigint` for all with `{ integers: 'bigint' }` |
+| `FLOAT`, `DOUBLE` | `number` |
+| `DECIMAL` | exact text such as `'12.50'`; other choices with `{ decimals: … }` |
+| `VARCHAR`, `BYTEA`, `BOOLEAN` | `string`, `Uint8Array`, `boolean` |
+| `DATE`, `TIMESTAMP` | `Date` |
+| arrays, structs, maps | arrays, objects, `Map` |
+
+An integer that a `number` cannot hold exactly is an error, not a rounded value; ask for `bigint` in that case.
+
+## Your own functions and tables
+
+```ts
+import { DataType, SessionContext, defineTable, udaf, udf } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+const initials = udf({ name: 'initials', args: [DataType.Utf8], returns: DataType.Utf8, run: (s) => s.split(' ').map((w) => w[0]).join('') });
+const product = udaf({ name: 'product', args: [DataType.Float64], returns: DataType.Float64, init: () => 1, update: (p, x) => p * x, result: (p) => p });
+ctx.register(initials).register(product);
+
+// A table whose rows come from code, such as pages of a web service.
+ctx.register('people', defineTable({
+  schema: { name: DataType.Utf8, factor: DataType.Float64 },
+  *scan() { yield { name: 'Ada Lovelace', factor: 2 }; yield { name: 'Alan Turing', factor: 3 }; },
+}));
+console.log(await ctx.sql('SELECT product(factor) AS p, min(initials(name)) AS first FROM people').first()); // { p: 6, first: 'AL' }
+```
+
+There are also functions that are awaited (`asyncUdf`), functions of whole columns (`columnUdf`), window functions (`udwf`) and
+table functions (`udtf`).
+
+## Settings, memory and errors
+
+```ts
+import { DataFusionError, SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext({ settings: { 'execution.time_zone': 'Europe/Paris', 'runtime.memory_limit': '256M' } });
+try {
+  await ctx.sql('SELECT nme FROM (SELECT 1 AS name)').toRows();
+} catch (e) {
+  if (!(e instanceof DataFusionError)) throw e;
+  console.log(e.code); // SCHEMA
+  console.log(e.message); // Schema error: No field named nme. Did you mean 'name'? …
+}
+```
+
+Settings have DataFusion's names, with or without `datafusion.` in front, and `SET` changes them too. Sorts, joins and
+aggregates that need more than the limit move data to temporary files. Every error of the engine has a `code`.
+
+`SessionContext` has a `close()` method that stops its queries, and works with `await using`.
+
+`new SessionContext({ dialect: 'spark' })` adds functions that behave as in Apache Spark.
+
+## Command line
+
+```sh
+npx datafusion-typescript -c "SELECT city, count(*) FROM 'orders.csv' GROUP BY city"
+npx datafusion-typescript            # a prompt with history and completion
+npx datafusion-typescript --help
+```
+
+It has the options and commands of `datafusion-cli`. The installed command is called `datafusion-ts`.
+
+## More
+
+- `datafusion-typescript/arrow` has columns, types, casts and other functions on Arrow data, and Arrow's file format.
+- `datafusion-typescript/files` reads and writes Parquet, CSV, JSON, Avro and Arrow files without a session.
+- `datafusion-typescript/engine` has plans, operators and catalogs for those who extend the engine.
+- [How close it is to the original](docs/COMPATIBILITY.md), [how fast it is](docs/BENCHMARKS.md), and
+  [how it is put together](docs/ARCHITECTURE.md).
+
+## License
+
+Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
+`THIRD_PARTY_LICENSES.md`. It is not a product of The Apache Software Foundation.

@@ -27,7 +27,7 @@ import { StatementPlanner } from '../sql/planner-stmt.ts';
 import { tableNames } from '../sql/resolve.ts';
 import { type PlanSource, Scope } from '../sql/scope.ts';
 import { planErr } from '../util/errors.ts';
-import { Config } from './config.ts';
+import { Config, QuerySession } from './config.ts';
 
 /** `@name` and `@@name` values in SQL. */
 export interface VariableProvider { type(names: readonly string[]): Field | null; value(names: readonly string[]): Scalar }
@@ -100,7 +100,7 @@ export class SessionState {
     const p = names[0]?.startsWith('@@') ? this.variables.system : this.variables.user;
     return p === null ? null : p.value(names);
   }
-  functionSession(): FunctionSession { return { now: BigInt(Date.now()) * 1_000_000n, timeZone: this.config.get('execution.time_zone'), get: (k) => this.config.get(k) }; }
+  functionSession(): FunctionSession { return new QuerySession(this.config); }
   parse(sql: string): Statement[] {
     const d = dialectOf(this.config.get('sql_parser.dialect')!) ?? GENERIC;
     return new Parser(sql, d, this.config.num('sql_parser.recursion_limit')).statements();

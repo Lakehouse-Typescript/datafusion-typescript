@@ -106,26 +106,26 @@ export class MemoryReservation {
   /** Bytes that anyone could still get. */
   get available(): number { return this.pool.limit === null ? Infinity : Math.max(0, this.pool.limit - this.pool.reserved); }
   private keep(bytes: number): void { this.held += bytes; if (this.held > this.most) this.most = this.held; }
-  /** Takes memory even if there is none left. */
-  grow(bytes: number): void { this.pool.grow(this, bytes); this.keep(bytes); }
+  /** Takes memory even if there is none left. Once closed, a reservation gets nothing: work that goes on after its query must not take memory from others. */
+  grow(bytes: number): void { if (this.open) { this.pool.grow(this, bytes); this.keep(bytes); } }
   /** Takes memory if there is enough. */
   tryGrow(bytes: number): boolean {
-    if (this.pool.tryGrow(this, bytes) !== null) return false;
+    if (!this.open || this.pool.tryGrow(this, bytes) !== null) return false;
     this.keep(bytes);
     return true;
   }
   /** Takes memory, or fails with an error that says who has it. */
   mustGrow(bytes: number): void {
-    const why = this.pool.tryGrow(this, bytes);
+    const why = this.open ? this.pool.tryGrow(this, bytes) : `${this.name} has been closed`;
     if (why !== null) throw new DataFusionError('RESOURCES', why);
     this.keep(bytes);
   }
-  shrink(bytes: number): void { this.held -= bytes; this.pool.shrink(this, bytes); }
+  shrink(bytes: number): void { if (this.open) { this.held -= bytes; this.pool.shrink(this, bytes); } }
   resize(to: number): void { if (to > this.held) this.grow(to - this.held); else this.shrink(this.held - to); }
   tryResize(to: number): boolean { if (to > this.held) return this.tryGrow(to - this.held); this.shrink(this.held - to); return true; }
   mustResize(to: number): void { if (to > this.held) this.mustGrow(to - this.held); else this.shrink(this.held - to); }
   /** Gives everything back. The reservation can be used again. */
   free(): number { const n = this.held; if (n !== 0) this.shrink(n); return n; }
   /** Gives everything back for good. */
-  close(): void { if (!this.open) return; this.open = false; this.free(); this.pool.unregister(this); }
+  close(): void { if (!this.open) return; this.free(); this.open = false; this.pool.unregister(this); }
 }

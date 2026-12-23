@@ -7,7 +7,7 @@ import { type Operator, binarySignature, canCast, castsStructs, nestedCastProble
 import { and, compare, distinctFrom, identical, isNullMask, not, or, spread } from '../arrow/compare.ts';
 import { keyText } from '../arrow/intern.ts';
 import { concatElements, like, regexMatch } from '../arrow/like.ts';
-import { type Datum, type Raw, Scalar, Vector, concat, maskToIndices, storageOf, toVector } from '../arrow/vector.ts';
+import { type Datum, type Raw, Scalar, Vector, andInto, concat, countOnes, maskToIndices, storageOf, toVector } from '../arrow/vector.ts';
 import { verifyArguments } from '../functions/signature.ts';
 import type { CallContext, FieldOrLambda, FunctionSession, HigherOrderFunction, LambdaArg, Placement, ScalarFunction } from '../functions/types.ts';
 import { objectId, precedence, scalarDebug, scalarText } from '../logical/expr.ts';
@@ -176,33 +176,104 @@ export class Binary extends PhysicalExprBase {
     }
     return or(l, this.right.evaluate(b), n);
   }
+  private parts: readonly Part[] | null = null;
   /** Runs the parts of an AND left to right, on few rows once most are known to fail. */
   private conjunction(b: RecordBatch): Datum {
     const total = b.numRows, picked: { rows: Int32Array; n: number }[] = [];
-    let input = b, result: Datum = Scalar.bool(true);
-    for (const e of conjunctsOf(this)) {
+    /** `owned`: nobody else sees the bytes of the result. */
+    let input = b, result: Datum = Scalar.bool(true), owned = false;
+    for (const p of (this.parts ??= partsOf(this))) {
       if (result instanceof Vector && result.length > 0) {
         const v = result.plain(), d = v.data as Uint8Array, valid = v.validity, m = v.length;
         let open = 0;
-        if (valid === null) for (let i = 0; i < m; i++) open += d[i]!;
+        if (valid === null) open = countOnes(d);
         else for (let i = 0; i < m; i++) open += d[i]! | (valid[i]! ^ 1);
-        if (open < m && open / total <= PRESELECT && !cheap(e, b.schema)) {
+        if (open === 0) break;
+        if (open < m && open / total <= PRESELECT && !p.tests.every((e) => cheap(e, b.schema))) {
           let mask = d;
           if (valid !== null) { mask = new Uint8Array(m); for (let i = 0; i < m; i++) mask[i] = d[i]! | (valid[i]! ^ 1); }
           const rows = indicesOf(mask, 1, open);
           result = v.nullCount === 0 ? Scalar.bool(true) : v.take(rows);
+          owned = false;
           input = pickRows(input, rows, this.columns);
           picked.push({ rows, n: m });
         }
       }
-      const x = e.evaluate(input);
+      const x = p.evaluate(input), n = input.numRows;
       if (x.type.kind !== 'Boolean' && x.type.kind !== 'Null') throw internalErr(`Cannot evaluate AND with a ${typeToString(x.type)} operand`);
-      result = and(result, x, input.numRows);
-      if (allFalse(result)) break;
+      if (owned && result instanceof Vector && x instanceof Vector && x.type.kind === 'Boolean' && x.codes === null && x.validity === null) { andInto(result.data as Uint8Array, x.data as Uint8Array); continue; }
+      const whole: boolean = !(result instanceof Scalar);
+      result = and(result, x, n);
+      owned = result instanceof Vector && result.validity === null && (whole ? result !== x : p.column >= 0);
+      if (result instanceof Scalar && result.value === false) break;
     }
     for (let i = picked.length - 1; i >= 0; i--) result = scatter(result, picked[i]!.rows, picked[i]!.n, 0);
     return result;
   }
+}
+/**
+ * One part of a condition. A test of a single column gives the same answer for the same value, so where the column has a
+ * dictionary, only that is tested, once for all batches which share it.
+ */
+class Part {
+  /** All of these must hold. */
+  readonly tests: readonly PhysicalExpr[];
+  /** The only column that is read, or -1 if this is not such a test. */
+  readonly column: number;
+  private seen: Vector | null = null;
+  private answers: Vector | null = null;
+  constructor(tests: readonly PhysicalExpr[], column: number) { this.tests = tests; this.column = column; }
+  private run(b: RecordBatch): Datum {
+    let d = this.tests[0]!.evaluate(b);
+    for (let i = 1; i < this.tests.length; i++) d = and(d, this.tests[i]!.evaluate(b), b.numRows);
+    return d;
+  }
+  evaluate(b: RecordBatch): Datum {
+    const v = this.column < 0 ? undefined : b.columns[this.column];
+    if (v === undefined || v.codes === null || v.type !== v.dict!.type) return this.run(b);
+    const d = v.dict!;
+    if (this.seen !== d) { this.seen = d; this.answers = null; if (d.length > b.numRows) return this.run(b); }
+    if (this.answers === null) {
+      const columns = b.columns.slice();
+      columns[this.column] = d;
+      this.answers = toVector(this.run(new RecordBatch(b.schema, columns, d.length)), d.length).plain();
+    }
+    return spread(v, this.answers);
+  }
+}
+/** The column that `e` tests, or -1 unless it reads just one, cannot fail and is null for null. */
+function testedColumn(e: PhysicalExpr): number {
+  const constant = (x: PhysicalExpr): boolean => x.kind === 'literal' && !x.value.isNull;
+  switch (e.kind) {
+    case 'binary': {
+      if (e.op === 'AND' || e.op === 'OR') { const l = testedColumn(e.left); return l >= 0 && l === testedColumn(e.right) ? l : -1; }
+      if (!TESTS.has(e.op)) return -1;
+      return e.left.kind === 'column' && constant(e.right) ? e.left.index : e.right.kind === 'column' && constant(e.left) ? e.right.index : -1;
+    }
+    case 'like': return e.expr.kind === 'column' && constant(e.pattern) ? e.expr.index : -1;
+    case 'inList': return e.expr.kind === 'column' && e.isStatic && e.list.length > 0 && e.list.every(constant) ? e.expr.index : -1;
+    case 'not': return testedColumn(e.expr);
+    default: return -1;
+  }
+}
+const TESTS: ReadonlySet<Operator> = new Set<Operator>(['=', '!=', '<', '<=', '>', '>=']);
+/** The parts of an AND in their order. Tests of the same column that follow each other are one part. */
+function partsOf(e: PhysicalExpr): Part[] {
+  const out: Part[] = [];
+  for (const c of conjunctsOf(e)) {
+    const column = testedColumn(c), last = out[out.length - 1];
+    if (column >= 0 && last?.column === column) out[out.length - 1] = new Part([...last.tests, c], column);
+    else out.push(new Part([c], column));
+  }
+  return out;
+}
+const conditions = new WeakMap<PhysicalExpr, Part>();
+/** Tests every row, as `e.evaluate(b)` does. Faster when many batches have the same dictionaries. */
+export function test(e: PhysicalExpr, b: RecordBatch): Datum {
+  if (e.kind === 'binary' && e.op === 'AND') return e.evaluate(b);
+  let p = conditions.get(e);
+  if (p === undefined) conditions.set(e, (p = new Part([e], testedColumn(e))));
+  return p.evaluate(b);
 }
 const OP_NAMES: Partial<Record<Operator, string>> = { '@>': 'AtArrow', '<@': 'ArrowAt', '->': 'Arrow', '->>': 'LongArrow', '#>': 'HashArrow', '#>>': 'HashLongArrow', '@@': 'AtAt', '#-': 'HashMinus', '@?': 'AtQuestion', '?': 'Question', '?&': 'QuestionAnd', '?|': 'QuestionPipe', DIV: 'IntegerDivide', ':': 'Colon' };
 /** Refuses values of different types, such as decimals with another scale. */
@@ -230,14 +301,6 @@ function scatter(r: Datum, rows: Int32Array, n: number, fill: 0 | 1): Datum {
   let valid: Uint8Array | null = null;
   if (v.validity !== null) { valid = new Uint8Array(n).fill(1); for (let i = 0; i < rows.length; i++) valid[rows[i]!] = v.validity[i]!; }
   return new Vector(D.Boolean, n, out, valid);
-}
-function allFalse(d: Datum): boolean {
-  if (d instanceof Scalar) return d.value === false;
-  const v = d.plain();
-  if (v.type.kind !== 'Boolean' || v.nullCount > 0) return false;
-  const x = v.data as Uint8Array;
-  for (let i = 0; i < x.length; i++) if (x[i] === 1) return false;
-  return true;
 }
 /** Splits `a AND b AND c`. */
 export function conjunctsOf(e: PhysicalExpr): PhysicalExpr[] {

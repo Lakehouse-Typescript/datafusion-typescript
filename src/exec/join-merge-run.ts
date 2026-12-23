@@ -1,7 +1,7 @@
 // Ported from Apache DataFusion's physical-plan/joins/sort_merge_join/{materializing_stream,bitwise_stream}.rs (Apache-2.0).
 /* Running a sort merge join: both inputs are read side by side, and rows of one are paired with the group of equal keys of the other. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
-import { batchSize } from '../arrow/size.ts';
+import { batchSize, sizeExact } from '../arrow/size.ts';
 import { type Vector, concat } from '../arrow/vector.ts';
 import type { Metric } from '../physical/metrics.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
@@ -10,7 +10,7 @@ import { type KeyOrder, keyOrder } from './join-keys.ts';
 import { Part, PartMemory, existenceOnDisk, gather, partsOf, putExisting } from './join-merge-spill.ts';
 import type { SortMergeJoinExec } from './join-merge.ts';
 import { rowsWhere } from './join-rows.ts';
-import { combine, filterPairs, isExistence, passingPairs, pick } from './join-utils.ts';
+import { type JoinShape, combine, filterPairs, isExistence, passingPairs, pick } from './join-utils.ts';
 
 interface Metrics { readonly joinTime: Metric; readonly inputBatches: Metric; readonly inputRows: Metric; readonly memory: Metric }
 function metricsOf(plan: ExecutionPlan, partition: number, ctx: TaskContext): Metrics | null {
@@ -43,6 +43,8 @@ type Need = 'streamed' | 'buffered' | 'room' | 'disk' | 'end';
  */
 class Merge {
   private readonly plan: SortMergeJoinExec;
+  /** The output, which may still have columns that the projection drops. */
+  private readonly shape: JoinShape;
   private readonly size: number;
   private readonly leftStreams: boolean;
   /** Rows of the streamed input without a partner are kept. */
@@ -97,14 +99,14 @@ class Merge {
 
   private order: KeyOrder | null = null;
   private same: KeyOrder | null = null;
-  constructor(plan: SortMergeJoinExec, size: number, memory: PartMemory | null, limited: boolean) {
+  constructor(plan: SortMergeJoinExec, shape: JoinShape, size: number, memory: PartMemory | null, limited: boolean) {
     const { type, filter } = plan;
-    this.plan = plan; this.size = size; this.memory = memory;
+    this.plan = plan; this.shape = shape; this.size = size; this.memory = memory;
     this.leftStreams = !type.startsWith('Right');
     this.existence = isExistence(type); this.full = type === 'Full'; this.outer = this.full || type === 'Left' || type === 'Right';
     this.deferred = filter !== null && this.outer;
     this.apart = limited && !this.existence;
-    this.out = new Coalescer(plan.schema, size);
+    this.out = new Coalescer(shape.schema, size);
     this.si = new Int32Array(size); this.bi = new Int32Array(size);
   }
   private keys(b: RecordBatch, streamed: boolean): Vector[] { return this.plan.on.map(([l, r]) => (streamed === this.leftStreams ? l : r).column(b)); }
@@ -125,7 +127,7 @@ class Merge {
     if (!this.existence || b === null) return;
     this.freezeStreamed();
     this.streamed = null;
-    putExisting(this.plan, b, this.matched, this.out);
+    putExisting(this.plan.type, this.shape, b, this.matched, this.out);
   }
 
   // ---- the buffered input ----
@@ -250,18 +252,19 @@ class Merge {
 
   // ---- output ----
   private put(b: RecordBatch, rows = b.numRows): void {
+    sizeExact(b.columns);
     if (!this.deferred) { this.out.push(b); return; }
     this.lateRows += rows;
     if (b.numRows > 0) this.late.push(b);
   }
   private putAlone(rows: ArrayLike<number>): void {
     if (rows.length === 0) return;
-    const { schema, columns, left } = this.plan, { batch, rows: at } = this.rowsIn(Int32Array.from(rows));
+    const { left } = this.plan, { schema, columns } = this.shape, { batch, rows: at } = this.rowsIn(Int32Array.from(rows));
     this.put(combine(schema, columns, RecordBatch.empty(left.schema), null, batch, at, rows.length, { left: true }));
   }
   /** Puts out the pairs collected so far. */
   private freezeStreamed(): void {
-    const { n, plan } = this, { filter, schema, columns } = plan;
+    const { n, plan: { filter }, shape: { schema, columns } } = this;
     if (n === 0) return;
     this.n = 0;
     const was = this.bi.subarray(0, n), { batch: b, rows } = this.rowsIn(was), s = this.streamed!;
@@ -304,7 +307,7 @@ class Merge {
   }
   private putLate(): void {
     this.lateRows = 0;
-    if (this.late.length > 0) this.out.push(concatBatches(this.plan.schema, this.late));
+    if (this.late.length > 0) this.out.push(concatBatches(this.shape.schema, this.late));
     this.late = [];
   }
 
@@ -313,7 +316,8 @@ class Merge {
     const { outer, existence, size, si, bi, matched } = this, filter = this.plan.filter !== null;
     for (;;) {
       if (this.ended) return 'end';
-      if (this.deferred && this.n + this.lateRows >= size) { if (this.wants()) return 'disk'; this.freezeAll(); this.putLate(); return 'room'; }
+      // Rows that wait for the filter come out once a streamed row is done with all of its group.
+      if (this.deferred && this.n + this.lateRows >= size && !(this.at > this.from && this.at < this.to)) { if (this.wants()) return 'disk'; this.freezeAll(); this.putLate(); return 'room'; }
       const s = this.streamed!, streamRows = s === null ? 0 : s.numRows;
       if (existence && this.bufferEnded) return 'streamed';
       const { row } = this;
@@ -359,13 +363,13 @@ class Merge {
   }
 }
 
-export async function* runMergeJoin(plan: SortMergeJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
+export async function* runMergeJoin(plan: SortMergeJoinExec, partition: number, ctx: TaskContext, shape: JoinShape): AsyncGenerator<RecordBatch, void, undefined> {
   const { type, filter } = plan, leftStreams = !type.startsWith('Right'), [outer, inner] = leftStreams ? [plan.left, plan.right] : [plan.right, plan.left];
   const memory = ctx.reserve(`SMJStream[${partition}]`, true), spiller = ctx.spiller(plan, inner.schema, partition), m = metricsOf(plan, partition, ctx), { limited } = memory, peak = m?.memory ?? null;
   const streamed = new Reader(outer, partition, ctx, m), buffered = new Reader(inner, partition, ctx, m), counts = (limited || peak !== null) && (filter !== null || !isExistence(type));
-  const join = new Merge(plan, ctx.batchSize, counts ? new PartMemory(memory, spiller, peak) : null, limited), { out } = join;
+  const join = new Merge(plan, shape, ctx.batchSize, counts ? new PartMemory(memory, spiller, peak) : null, limited), { out } = join;
   try {
-    if (limited && isExistence(type) && filter !== null) { yield* existenceOnDisk(plan, streamed, buffered, out, memory, spiller, peak, ctx); return; }
+    if (limited && isExistence(type) && filter !== null) { yield* existenceOnDisk(plan, shape, streamed, buffered, out, memory, spiller, peak, ctx); return; }
     await join.setStreamed(await streamed.next());
     for (let need: Need = join.ended ? 'end' : 'buffered'; need !== 'end';) {
       if (need === 'streamed') await join.setStreamed(await streamed.next()); else if (need === 'buffered') await join.loadGroup(buffered); else if (need === 'disk') await join.load();

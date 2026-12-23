@@ -37,10 +37,12 @@ const rooms = new WeakMap<Vector, number>();
 export function arrowSize(v: Vector): number {
   const have = known.get(v);
   if (have !== undefined) return have;
-  const whole = origins.get(v), rows = rooms.get(v), size = whole !== undefined ? arrowSize(whole) : rows === undefined ? measure(v) : withRoom(v, rows);
+  const whole = origins.get(v), rows = rooms.get(v), size = tight.has(v) ? overhead(v) + sliceBytes(v) : whole !== undefined ? arrowSize(whole) : rows === undefined ? measure(v) : withRoom(v, rows);
   known.set(v, size);
   return size;
 }
+/** A column whose size was found out elsewhere. */
+export function sizeKnown(v: Vector, bytes: number): void { known.set(v, bytes); }
 /** The columns that others are slices of. */
 const origins = new WeakMap<Vector, Vector>();
 /** The column whose memory this one uses. All slices of a column have the same one. */
@@ -69,8 +71,9 @@ function blocks(bytes: number): number {
   for (let size = 16384, left = bytes; left > 0; left -= size, size = Math.min(size * 2, 2 << 20)) sum += size;
   return sum;
 }
+const tight = new WeakSet<Vector>();
 /** Columns made by picking rows of others, which have room for exactly those. */
-export function sizeExact(columns: readonly Vector[]): void { for (const v of columns) known.set(v, overhead(v) + sliceBytes(v)); }
+export function sizeExact(columns: readonly Vector[]): void { for (const v of columns) { known.delete(v); tight.add(v); } }
 /** The part of a column's memory that is not data. */
 function overhead(v: Vector): number {
   const inner = v.children.reduce((s, c) => s + overhead(c), 0);

@@ -7,3 +7,4 @@ export type { Compression } from './codec.ts';
 export { arrowSchemaOf, toParquetSchema, type ArrowNode, type SchemaOptions } from './schema.ts';
 export { BloomFilter } from './bloom.ts';
 export type { ColumnChunkMeta, Codec, ColumnIndex, Encoding, FileMeta, KeyValue, LeafColumn, LogicalType, OffsetIndex, PhysicalType, RowGroupMeta, SchemaNode, SortingColumn } from './format.ts';
+export type { EncryptionKey, FileDecryption, FileEncryption } from './crypto.ts';

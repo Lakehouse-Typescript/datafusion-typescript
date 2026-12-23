@@ -272,7 +272,7 @@ export async function* topK(rows: AsyncGenerator<RecordBatch, void, undefined>, 
     for await (const b of rows) { top.insert(b); if (top.finished) break; }
     const out = top.finish();
     o.memory.free();
-    if (out !== null && ctx.measures) sizeExact(out.columns);
+    if (out !== null) sizeExact(out.columns);
     if (out !== null) yield* splitBatch(out, ctx.batchSize);
   } finally { o.memory.close(); }
 }

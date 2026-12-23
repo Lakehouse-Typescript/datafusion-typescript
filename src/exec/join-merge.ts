@@ -7,7 +7,7 @@ import { type Ordering, type OrderingRequirements, hardRequirement, ordering } f
 import { type PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts';
 import { ASC, type SortOptions } from '../physical/order.ts';
 import type { InputDistributions } from '../physical/partitioning.ts';
-import { type DisplayFormat, ExecutionPlan, type PlanProperties, type TaskContext } from '../physical/plan.ts';
+import { type DisplayFormat, ExecutionPlan, type PlanProperties, type TaskContext, observe } from '../physical/plan.ts';
 import { type Statistics, type StatisticsOf, projectStatistics } from '../physical/statistics.ts';
 import { type ColumnIndex, type JoinFilter, type JoinOn, type JoinShape, type Side, checkJoin, checkProjection, chosen, filterText, isExistence, joinOutput, joinShape, joinStatistics, onText, onTree, pairedPartitioning, projectInputs, projectionList, restoreOrder, samePartitions, swapOn, swapProjection, swapType } from './join-utils.ts';
 import { type ProjectionExec, embedProjection } from './project.ts';
@@ -90,8 +90,11 @@ export class SortMergeJoinExec extends ExecutionPlan {
     const below = projectInputs(p, this.left, this.right, this.on, this.filter, this.shape.columns);
     return below !== null ? this.with(below) : embedProjection(p, this.schema.fields.length, (projection) => this.with({ projection }));
   }
+  protected override get measured(): boolean { return this.projection === null; }
   protected run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     samePartitions('SortMergeJoinExec', this.left.partitioning.count, this.right.partitioning.count);
-    return runMergeJoin(this, partition, ctx);
+    return ctx.analyze && this.projection !== null ? this.projected(observe(runMergeJoin(this, partition, ctx, this.shape), ctx, ctx.metrics(this).baseline(partition))) : runMergeJoin(this, partition, ctx, this);
   }
+  /** The metrics count the output as it is before the projection. */
+  private async *projected(rows: AsyncGenerator<RecordBatch, void, undefined>): AsyncGenerator<RecordBatch, void, undefined> { for await (const b of rows) yield b.project(this.projection!); }
 }

@@ -6,6 +6,7 @@ import type { Raw } from '../../arrow/vector.ts';
 import type { ByteSink } from '../source.ts';
 import { BloomFilter } from './bloom.ts';
 import { compress, compressAsync, threaded } from './codec.ts';
+import { DICTIONARY, FileEncryptor, PART, type ColumnCipher } from './crypto.ts';
 import { bitsFor } from './decode.ts';
 import { ByteBuf, DictionaryBuilder, encodeHybrid, expand, hybridSize, makeEncoder, numberRange, type Dense, type Encoder } from './encode.ts';
 import {
@@ -304,23 +305,25 @@ class ColumnWriter {
   /** Bytes the chunk takes up so far, with the current page before compression. */
   estimate(): number { return this.size + (this.dictionary !== null ? this.dictionary.size() + hybridSize(this.dictionary.bitWidth, this.values) : this.encoder.size()); }
 
-  /** Completes the chunk and writes it at `at`. */
-  async finish(out: Output): Promise<{ meta: ColumnChunkMeta; bloom: BloomFilter | null; columnIndex: ColumnIndex | null; offsetIndex: OffsetIndex }> {
+  /** Completes the chunk and writes it. */
+  async finish(out: Output, cipher: ColumnCipher | null): Promise<{ meta: ColumnChunkMeta; bloom: BloomFilter | null; columnIndex: ColumnIndex | null; offsetIndex: OffsetIndex }> {
     this.endPage();
     this.endDictionary();
     const start = out.position, encodings = new Set<Encoding>(['RLE']), encodingStats: { pageType: PageType; encoding: Encoding; count: number }[] = [], locations: PageLocation[] = [];
-    let uncompressed = 0, dataPageOffset = -1, firstRow = 0, numValues = 0;
+    let uncompressed = 0, dataPageOffset = -1, firstRow = 0, numValues = 0, number = this.dictionaryPage !== null ? DICTIONARY : 0;
     for (const p of this.dictionaryPage !== null ? [this.dictionaryPage, ...this.pages] : this.pages) {
-      let body = await p.body;
+      let body = await p.body, { levels } = p;
       const v2 = p.type === 'DATA_PAGE_V2', compressed = this.o.compression.codec !== 'UNCOMPRESSED' && (!v2 || body.length < p.raw.length);
       if (v2 && !compressed) body = p.raw;
+      if (cipher !== null) { body = cipher.seal(number === DICTIONARY ? PART.dictionaryPage : PART.dataPage, levels.length === 0 ? body : Buffer.concat([levels, body]), number); levels = NOTHING; }
       const h: PageHeader = {
-        type: p.type, uncompressedSize: p.levels.length + p.plainSize, compressedSize: p.levels.length + body.length, crc: null, numValues: p.numValues, encoding: p.encoding, defEncoding: 'RLE', repEncoding: 'RLE',
+        type: p.type, uncompressedSize: p.levels.length + p.plainSize, compressedSize: levels.length + body.length, crc: null, numValues: p.numValues, encoding: p.encoding, defEncoding: 'RLE', repEncoding: 'RLE',
         numRows: p.rows, defBytes: p.levels.length - p.repBytes, repBytes: p.repBytes, compressed,
       };
-      const head = writePageHeader(h, null, p.nulls), offset = out.position;
+      const plain = writePageHeader(h, null, p.nulls), offset = out.position, head = cipher === null ? plain : cipher.seal(number === DICTIONARY ? PART.dictionaryPageHeader : PART.dataPageHeader, plain, number);
+      number++;
       await out.write(head);
-      if (p.levels.length > 0) await out.write(p.levels);
+      if (levels.length > 0) await out.write(levels);
       if (body.length > 0) await out.write(body);
       uncompressed += head.length + h.uncompressedSize;
       encodings.add(p.encoding);
@@ -340,7 +343,7 @@ class ColumnWriter {
       filePath: null, codec: this.o.compression.codec, encodings: ENCODING_ORDER.filter((e) => encodings.has(e)), numValues, uncompressedSize: uncompressed, compressedSize: out.position - start,
       dataPageOffset: Math.max(dataPageOffset, 0), dictionaryPageOffset: this.dictionaryPage !== null ? start : null, statistics: this.chunkStatistics(), encodingStats: encodingStats as PageEncodingStats[],
       bloomFilterOffset: null, bloomFilterLength: null, unencodedBytes: bytes && this.o.statisticsEnabled !== 'none' ? sum((s) => s.unencoded) : null, repHistogram: total((s) => s.rep), defHistogram: total((s) => s.def), keyValue: [],
-      offsetIndexOffset: null, offsetIndexLength: null, columnIndexOffset: null, columnIndexLength: null,
+      offsetIndexOffset: null, offsetIndexLength: null, columnIndexOffset: null, columnIndexLength: null, crypto: null, sealed: null,
     };
     return { meta, bloom: this.bloom, columnIndex: this.columnIndex(), offsetIndex: { pages: locations, unencodedBytes: bytes ? stats.map((s) => s.unencoded) : null } };
   }
@@ -410,7 +413,7 @@ class Output {
 
 interface Chunk { meta: ColumnChunkMeta; columnIndex: ColumnIndex | null; offsetIndex: OffsetIndex }
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-const MAGIC = Uint8Array.of(0x50, 0x41, 0x52, 0x31);
+const MAGIC = Uint8Array.of(0x50, 0x41, 0x52, 0x31), SEALED_MAGIC = Uint8Array.of(0x50, 0x41, 0x52, 0x45);
 /** Bytes that may wait for compression before `write` pauses. */
 const MAX_PENDING = 32 << 20;
 
@@ -425,6 +428,8 @@ export class ParquetWriter {
   private readonly out: Output;
   private readonly sink: ByteSink;
   private readonly leaves: readonly LeafColumn[];
+  private readonly encryptor: FileEncryptor | null;
+  private readonly magic: Uint8Array;
   private readonly types: DT[] = [];
   /** Leaf columns of each top-level field. */
   private readonly fields: (readonly LeafColumn[])[] = [];
@@ -442,6 +447,8 @@ export class ParquetWriter {
     this.o = resolveOptions(options);
     this.parquetSchema = toParquetSchema(schema);
     this.leaves = leavesOf(this.parquetSchema);
+    this.encryptor = this.o.encryption === null ? null : new FileEncryptor(this.o.encryption, this.leaves);
+    this.magic = this.encryptor?.sealsFooter === true ? SEALED_MAGIC : MAGIC;
     schema.fields.forEach((f, i) => {
       const before = this.types.length;
       leafTypes(f.type, this.types);
@@ -490,14 +497,15 @@ export class ParquetWriter {
   async flush(): Promise<void> {
     const { columns, rows, out } = this;
     if (columns === null || rows === 0) return;
+    const ciphers = this.leaves.map((l) => this.encryptor?.column(l, this.groups.length) ?? null);
     this.columns = null;
     this.rows = 0;
-    if (out.position === 0) await out.write(MAGIC);
+    if (out.position === 0) await out.write(this.magic);
     const fileOffset = out.position, chunks: Chunk[] = [], blooms: (BloomFilter | null)[] = [];
-    for (const c of columns) { const r = await c.finish(out); chunks.push(r); blooms.push(r.bloom); }
+    for (const [i, c] of columns.entries()) { const r = await c.finish(out, ciphers[i]!); chunks.push(r); blooms.push(r.bloom); }
     for (const [i, b] of blooms.entries()) {
       if (b === null) continue;
-      const bytes = b.serialize();
+      const bytes = b.serialize(ciphers[i]);
       chunks[i]!.meta = { ...chunks[i]!.meta, bloomFilterOffset: out.position, bloomFilterLength: bytes.length };
       await out.write(bytes);
     }
@@ -509,20 +517,25 @@ export class ParquetWriter {
     if (this.meta !== null) return this.meta;
     await this.flush();
     const { out, o } = this;
-    if (out.position === 0) await out.write(MAGIC);
-    const index = async (bytes: Uint8Array): Promise<[number, number]> => { const at = out.position; await out.write(bytes); return [at, bytes.length]; };
-    for (const g of this.groups) for (const c of g.chunks) if (c.columnIndex !== null) { const [columnIndexOffset, columnIndexLength] = await index(writeColumnIndex(c.columnIndex)); c.meta = { ...c.meta, columnIndexOffset, columnIndexLength }; }
-    for (const g of this.groups) for (const c of g.chunks) { const [offsetIndexOffset, offsetIndexLength] = await index(writeOffsetIndex(c.offsetIndex)); c.meta = { ...c.meta, offsetIndexOffset, offsetIndexLength }; }
+    if (out.position === 0) await out.write(this.magic);
+    const index = async (part: typeof PART.columnIndex | typeof PART.offsetIndex, group: number, column: number, plain: Uint8Array): Promise<[number, number]> => {
+      const at = out.position, bytes = this.encryptor?.column(this.leaves[column]!, group)?.seal(part, plain) ?? plain;
+      await out.write(bytes);
+      return [at, bytes.length];
+    };
+    for (const [i, g] of this.groups.entries()) for (const [j, c] of g.chunks.entries()) if (c.columnIndex !== null) { const [columnIndexOffset, columnIndexLength] = await index(PART.columnIndex, i, j, writeColumnIndex(c.columnIndex)); c.meta = { ...c.meta, columnIndexOffset, columnIndexLength }; }
+    for (const [i, g] of this.groups.entries()) for (const [j, c] of g.chunks.entries()) { const [offsetIndexOffset, offsetIndexLength] = await index(PART.offsetIndex, i, j, writeOffsetIndex(c.offsetIndex)); c.meta = { ...c.meta, offsetIndexOffset, offsetIndexLength }; }
     const keyValue: KeyValue[] = [...o.keyValueMetadata];
     if (!o.skipArrowMetadata && !keyValue.some(([k]) => k === ARROW_SCHEMA_KEY)) keyValue.push([ARROW_SCHEMA_KEY, encodeArrowSchema(embeddableSchema(this.schema))]);
     const meta: Mutable<FileMeta> = {
       version: o.writerVersion === '2.0' ? 2 : 1, schema: this.parquetSchema, leaves: this.leaves, numRows: this.numRows, createdBy: o.createdBy, keyValue,
       columnOrders: this.leaves.map((l): ColumnOrder => (isFloat(l) ? 'IEEE_754_TOTAL_ORDER' : 'TYPE_DEFINED')),
       rowGroups: this.groups.map((g, i): RowGroupMeta => ({ columns: g.chunks.map((c) => c.meta), totalByteSize: g.chunks.reduce((n, c) => n + c.meta.uncompressedSize, 0), numRows: g.numRows, sortingColumns: o.sortingColumns, fileOffset: g.fileOffset, ordinal: i })),
+      crypto: null, signingKey: null, decryptor: null,
     };
-    const footer = writeFileMeta(meta), tail = new Uint8Array(8);
+    const footer = this.encryptor?.footer(meta) ?? writeFileMeta(meta), tail = new Uint8Array(8);
     new DataView(tail.buffer).setUint32(0, footer.length, true);
-    tail.set(MAGIC, 4);
+    tail.set(this.magic, 4);
     await out.write(footer);
     await out.write(tail);
     this.meta = meta;

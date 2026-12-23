@@ -3,6 +3,7 @@ import type { DataType as DT } from '../../arrow/datatype.ts';
 import type { Raw } from '../../arrow/vector.ts';
 import { ThriftReader, ThriftWriter } from '../../util/thrift.ts';
 import type { ByteSource } from '../source.ts';
+import { PART, SEAL, sealedLength, type ColumnCipher } from './crypto.ts';
 import { eofErr, nyiErr, parquetErr, type LeafColumn } from './format.ts';
 import { plainBytes } from './values.ts';
 
@@ -124,27 +125,28 @@ export class BloomFilter {
     this.words = out;
   }
   /** The filter as stored in a file: header and bits. */
-  serialize(): Uint8Array {
+  serialize(cipher: ColumnCipher | null = null): Uint8Array {
     const w = new ThriftWriter(), none = (): void => {};
     w.element(() => { w.i32(1, this.byteLength); w.struct(2, () => w.struct(1, none)); w.struct(3, () => w.struct(1, none)); w.struct(4, () => w.struct(1, none)); });
-    const h = w.finish(), out = new Uint8Array(h.length + this.byteLength);
-    out.set(h);
-    out.set(new Uint8Array(this.words.buffer, this.words.byteOffset, this.byteLength), h.length);
-    return out;
+    const h = w.finish(), bits = new Uint8Array(this.words.buffer, this.words.byteOffset, this.byteLength);
+    return cipher === null ? Buffer.concat([h, bits]) : Buffer.concat([cipher.seal(PART.bloomHeader, h), cipher.seal(PART.bloomBits, bits)]);
   }
 }
 
-export async function readBloomFilter(src: ByteSource, offset: number, length: number | null): Promise<BloomFilter> {
+/** Some writers leave the filters of encrypted columns readable. The length in front of a sealed header is small, and a filter's size in a readable one is not. */
+const openHeader = (head: Uint8Array, cipher: ColumnCipher | null): ThriftReader => new ThriftReader(cipher !== null && head[1] === 0 ? cipher.open(PART.bloomHeader, head) : head);
+export async function readBloomFilter(src: ByteSource, offset: number, length: number | null, cipher: ColumnCipher | null = null): Promise<BloomFilter> {
   if (offset < 0 || offset >= src.size) throw eofErr('Bloom filter is outside of the file');
-  const head = await src.read(offset, Math.min(src.size - offset, length !== null && length > 0 ? length : 64)), r = new ThriftReader(head);
+  const head = await src.read(offset, Math.min(src.size - offset, length !== null && length > 0 ? length : 128)), r = openHeader(head, cipher);
   let size = -1, id = 0;
   while ((id = r.field(id)) >= 0) {
     if (id === 1) { size = r.int(); continue; }
     if (id >= 2 && id <= 4) { const f = r.field(0); if (f !== 1) throw nyiErr('Unsupported bloom filter algorithm, hash or compression'); r.skip(); while (r.field(0) >= 0) r.skip(); continue; }
     r.skip();
   }
-  if (size < MIN || size % 32 !== 0 || size > src.size - offset - r.pos) throw parquetErr(`Invalid bloom filter size: ${size}`);
-  const bits = r.pos + size <= head.length ? head.subarray(r.pos, r.pos + size) : await src.read(offset + r.pos, size), words = new Int32Array(size / 4);
-  new Uint8Array(words.buffer).set(bits);
+  const sealed = r.buf !== head, at = sealed ? sealedLength(head) : r.pos;
+  if (size < MIN || size % 32 !== 0 || size > src.size - offset - at) throw parquetErr(`Invalid bloom filter size: ${size}`);
+  const stored = size + (sealed ? SEAL : 0), bits = at + stored <= head.length ? head.subarray(at, at + stored) : await src.read(offset + at, Math.min(stored, src.size - offset - at)), words = new Int32Array(size / 4);
+  new Uint8Array(words.buffer).set(sealed ? cipher!.open(PART.bloomBits, bits) : bits);
   return new BloomFilter(words);
 }
