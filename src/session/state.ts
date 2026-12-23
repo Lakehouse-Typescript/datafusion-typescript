@@ -4,11 +4,14 @@ import { type CatalogProvider, MemoryCatalog, MemorySchema, type SchemaProvider 
 import { INFORMATION_SCHEMA, InformationSchema } from '../catalog/information-schema.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { type FileStore, LOCAL } from '../datasource/store.ts';
+import { GreedyMemoryPool, type MemoryPool, TrackingPool, UnboundedMemoryPool } from '../exec/memory.ts';
+import { DiskUsage } from '../exec/spill.ts';
 import { datetimeFunctions, datetimeFunctionsFor } from '../functions/datetime.ts';
 import { FunctionRegistry } from '../functions/registry.ts';
 import { sparkFunctions, sparkFunctionsFor, sparkPlanner } from '../functions/spark/index.ts';
 import type { FunctionSession, ScalarFunction, SyntaxFunctions } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
+import type { ExtensionType } from '../logical/extension-types.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
 import { createContext } from '../optimizer/context.ts';
@@ -17,6 +20,7 @@ import { Coercer } from '../optimizer/type-coercion.ts';
 import type { Statement } from '../sql/ast.ts';
 import { GENERIC, dialectOf } from '../sql/dialect.ts';
 import { Parser } from '../sql/parser.ts';
+import type { PhysicalRule } from '../physical/rules/rule.ts';
 import type { StatisticsProvider } from '../physical/statistics.ts';
 import { StatementPlanner } from '../sql/planner-stmt.ts';
 import { tableNames } from '../sql/resolve.ts';
@@ -40,6 +44,15 @@ export class SessionState {
   /** Asked for the statistics of an operator before the operator itself; the first answer counts. */
   readonly statistics: StatisticsProvider[] = [];
   readonly variables: { user: VariableProvider | null; system: VariableProvider | null } = { user: null, system: null };
+  /** Extension types whose names are shown in place of how they are stored. None by default. */
+  readonly extensionTypes = new Map<string, ExtensionType>();
+  /** Rules that physical plans go through, when not the usual ones. */
+  physicalRules: readonly PhysicalRule[] | null = null;
+  /** What this session's queries have on disk, for lack of memory. */
+  readonly disk = new DiskUsage();
+  /** Gives queries their memory. Set it to share a limit between sessions; `datafusion.runtime.memory_limit` replaces it. */
+  pool: MemoryPool = new UnboundedMemoryPool();
+  private poolLimit: string | null = null;
   /** What EXTRACT and SUBSTRING call, when it is not a built-in function. */
   syntax: SyntaxFunctions = {};
   /** The functions whose result type contains the session time zone, the zone they were made for, and what makes them for another. */
@@ -52,6 +65,12 @@ export class SessionState {
       c.registerSchema(config.get('catalog.default_schema')!, new MemorySchema());
       this.catalogs.set(config.get('catalog.default_catalog')!, c);
     }
+  }
+  /** The memory that queries starting now may use. */
+  get memory(): MemoryPool {
+    const text = this.config.get('runtime.memory_limit'), limit = this.config.bytes('runtime.memory_limit');
+    if (text !== this.poolLimit) { if (limit !== null || this.poolLimit !== null) this.pool = limit === null ? new UnboundedMemoryPool() : new TrackingPool(new GreedyMemoryPool(limit)); this.poolLimit = text; }
+    return this.pool;
   }
   /** Fills in the default catalog and schema. */
   resolve(r: TableRef): TableRef { return r.catalog !== null ? r : new TableRef(r.table, r.schema ?? this.config.get('catalog.default_schema')!, this.config.get('catalog.default_catalog')!); }

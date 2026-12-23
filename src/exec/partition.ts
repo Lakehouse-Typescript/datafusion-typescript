@@ -11,7 +11,7 @@ import { HashPartitioning, type Partitioning, type RangePartitioning, RoundRobin
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterPhase, type LimitBehavior, PlanProperties, type SortPushdown, type TaskContext, passFilters } from '../physical/plan.ts';
 import { throughProjection } from '../physical/projection.ts';
 import { type Statistics, type StatisticsOf, limitStatistics, mapPrecision, roughly, unknownColumns } from '../physical/statistics.ts';
-import { Coalescer, mergePartitions } from './batches.ts';
+import { Coalescer, mergePartitions, mixPartitions } from './batches.ts';
 import { mergeSorted } from './merge.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
 
@@ -205,6 +205,7 @@ export class RepartitionExec extends ExecutionPlan {
     const { input, to, keepsOrder } = this, inputs = input.partitioning.count, all = Array.from({ length: to.count }, (_, i) => i);
     let open = inputs;
     ctx.atEnd(() => x.abandon());
+    mixPartitions(input, ctx);
     if (inputs === 0) for (const o of all) x.finish(o);
     for (let i = 0; i < inputs; i++) {
       void (async () => {

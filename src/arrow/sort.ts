@@ -1,6 +1,8 @@
 import { valueType } from './datatype.ts';
 import { Vector, type WideData, storageOf, isBig } from './vector.ts';
 import { cmpRaw, cmpStr } from './compare.ts';
+import { radix } from './radix.ts';
+import { manyDistinct, orderStrings } from './sort-strings.ts';
 
 export interface SortOptions { descending: boolean; nullsFirst: boolean }
 export interface SortColumn extends SortOptions { values: Vector }
@@ -71,7 +73,9 @@ function doubles(d: Float64Array, n: number, valid: Uint8Array | null, flip: num
 function ranks(v: Vector, desc: boolean): Uint32Array | null {
   const n = v.length, out = new Uint32Array(n);
   if (storageOf(v.type) === 'str') {
-    const d = v.data as string[], valid = v.validity, seen = new Map<string, number>(), distinct: string[] = [], ids = new Uint32Array(n);
+    const d = v.data as string[], valid = v.validity;
+    if (manyDistinct(d)) return ranksInOrder(d, valid, desc);
+    const seen = new Map<string, number>(), distinct: string[] = [], ids = new Uint32Array(n);
     let odd = false;
     for (let i = 0; i < n; i++) {
       if (valid !== null && valid[i] === 0) continue;
@@ -92,6 +96,18 @@ function ranks(v: Vector, desc: boolean): Uint32Array | null {
   const cmp = rowComparator([{ values: v, descending: false, nullsFirst: true }]);
   let r = 0;
   for (let i = 0; i < n; i++) { if (i > 0 && cmp(idx[i - 1]!, idx[i]!) !== 0) r++; out[idx[i]!] = r; }
+  return out;
+}
+
+function ranksInOrder(d: readonly string[], valid: Uint8Array | null, desc: boolean): Uint32Array {
+  const n = d.length, out = new Uint32Array(n);
+  let k = 0;
+  const rows = new Int32Array(n);
+  for (let i = 0; i < n; i++) if (valid === null || valid[i] === 1) rows[k++] = i;
+  const order = orderStrings(d, rows.subarray(0, k));
+  let rank = 0;
+  for (let i = 1; i < k; i++) { if (d[order[i]!] !== d[order[i - 1]!]) rank++; out[order[i]!] = rank; }
+  if (desc) for (let i = 0; i < k; i++) out[rows[i]!] = rank - out[rows[i]!]!;
   return out;
 }
 
@@ -123,25 +139,3 @@ export function sortIndices(cols: readonly SortColumn[], n: number): Int32Array 
   const cmp = rowComparator(cols);
   return Int32Array.from(Array.from(idx).sort(cmp));
 }
-
-function radix(keys: readonly Uint32Array[], idx0: Int32Array, n: number): Int32Array {
-  let idx: Int32Array = idx0, tmp: Int32Array = new Int32Array(n);
-  const wide = n > 60000, bits = wide ? 16 : 8, size = 1 << bits, m = size - 1;
-  const count = new Int32Array(size);
-  for (const k of keys) {
-    let or = 0, and = 0xffffffff;
-    for (let i = 0; i < n; i++) { or |= k[i]!; and &= k[i]!; }
-    const vary = (or ^ and) >>> 0;
-    for (let shift = 0; shift < 32; shift += bits) {
-      if (((vary >>> shift) & m) === 0) continue;
-      count.fill(0);
-      for (let i = 0; i < n; i++) count[(k[i]! >>> shift) & m]!++;
-      let at = 0;
-      for (let i = 0; i < size; i++) { const c = count[i]!; count[i] = at; at += c; }
-      for (let i = 0; i < n; i++) { const j = idx[i]!; tmp[count[(k[j]! >>> shift) & m]!++] = j; }
-      const t = idx; idx = tmp; tmp = t;
-    }
-  }
-  return idx;
-}
-

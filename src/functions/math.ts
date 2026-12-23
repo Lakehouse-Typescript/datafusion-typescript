@@ -24,7 +24,7 @@ const loop2 = perKey((x: NumData, y: NumData, out: NumData, f: (a: number, b: nu
 /** Rounds a double to what a column of type `t` can hold. */
 const fit = (t: DataType, v: number): number => (t.kind === 'Float32' ? Math.fround(v) : t.kind === 'Float16' ? f16round(v) : v);
 /** Applies `f` to each slot of a column of plain numbers. Every `key` gets a compiled loop of its own. */
-function each(key: string, d: Datum, t: DataType, f: (x: number) => number): Datum {
+export function each(key: string, d: Datum, t: DataType, f: (x: number) => number): Datum {
   if (d instanceof Scalar) return new Scalar(t, d.value === null ? null : fit(t, f(d.value as number)));
   if (d.codes !== null) return d.dict!.length < d.length ? overDict(d, (x) => each(key, x, t, f)) : each(key, d.plain(), t, f);
   if (d.type.kind === 'Null') return Vector.nulls(t, d.length);
@@ -35,7 +35,7 @@ function each(key: string, d: Datum, t: DataType, f: (x: number) => number): Dat
 }
 const plain = (d: Datum, n: number): Vector => toVector(d, n).plain();
 /** Combines two float columns. */
-function each2(key: string, a: Datum, b: Datum, n: number, t: DataType, f: (x: number, y: number) => number): Datum {
+export function each2(key: string, a: Datum, b: Datum, n: number, t: DataType, f: (x: number, y: number) => number): Datum {
   if (a instanceof Scalar && b instanceof Scalar) return new Scalar(t, a.value === null || b.value === null ? null : fit(t, f(a.value as number, b.value as number)));
   if ((a instanceof Scalar && a.value === null) || (b instanceof Scalar && b.value === null)) return Vector.nulls(t, n);
   if (b instanceof Scalar) { const y = b.value as number; return each(key + '|s', a, t, (x) => f(x, y)); }
@@ -59,7 +59,7 @@ function wide2(args: readonly Datum[], ctx: CallContext, t: DataType, f: (a: num
 }
 
 /** Rust's `powi`: repeated squaring, so results differ from `**` in the last digits. */
-function powi(base: number, n: number, f32 = false): number {
+export function powi(base: number, n: number, f32 = false): number {
   const r = f32 ? Math.fround : (v: number): number => v;
   let e = Math.abs(n), b = base, out = 1;
   for (;;) {
@@ -71,7 +71,7 @@ function powi(base: number, n: number, f32 = false): number {
   return n < 0 ? r(1 / out) : out;
 }
 /** Rounds half away from zero. */
-const roundAway = (v: number): number => { const t = Math.trunc(v), d = v - t; return d >= 0.5 ? t + 1 : d <= -0.5 ? t - 1 : t; };
+export const roundAway = (v: number): number => { const t = Math.trunc(v), d = v - t; return d >= 0.5 ? t + 1 : d <= -0.5 ? t - 1 : t; };
 
 // ----------------------------------------------------------------------------------------- functions of one float
 
@@ -314,7 +314,7 @@ const log: ScalarFunction = {
 };
 
 /** Rust's `powf`, which unlike `**` gives 1 for `1^NaN` and `(-1)^±inf`. */
-const powf = (a: number, b: number): number => (a === 1 || (a === -1 && (b === Infinity || b === -Infinity)) ? 1 : a ** b);
+export const powf = (a: number, b: number): number => (a === 1 || (a === -1 && (b === Infinity || b === -Infinity)) ? 1 : a ** b);
 const isWhole = (s: Scalar, k: 0 | 1): boolean => {
   if (s.value === null) return false;
   if (isDecimal(s.type)) return s.value === (k === 0 ? 0 : s.type.scale < 0 ? NaN : norm(pow10(s.type.scale)));

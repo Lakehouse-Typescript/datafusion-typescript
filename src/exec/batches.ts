@@ -3,6 +3,7 @@ import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import { sizeAs, sizeFor } from '../arrow/size.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
+import type { AggregateExec } from './aggregate.ts';
 
 /**
  * Turns many small batches into batches of `size` rows, except the last. Large batches pass through as they are when
@@ -92,10 +93,17 @@ export class Channel<T> {
     } finally { this.abandon(); }
   }
 }
+const ROWWISE = new Set(['ProjectionExec', 'FilterExec', 'SortExec', 'CooperativeExec']);
+/** Lets an aggregation below know that it does not matter which partition a group ends up in. */
+export function mixPartitions(p: ExecutionPlan, ctx: TaskContext): void {
+  while (ROWWISE.has(p.name) || (p as AggregateExec).mode === 'Partial') p = p.children[0]!;
+  if (p.name === 'AggregateExec') ctx.shared(p, () => true, 'mixed');
+}
 /** Reads all partitions at the same time, in whatever order rows arrive. */
 export async function* mergePartitions(p: ExecutionPlan, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   const n = p.partitioning.count;
   if (n === 1) { yield* p.execute(0, ctx); return; }
+  mixPartitions(p, ctx);
   const ch = new Channel<RecordBatch>(n);
   let open = n;
   for (let i = 0; i < n; i++) {

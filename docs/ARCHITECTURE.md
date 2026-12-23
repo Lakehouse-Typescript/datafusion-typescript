@@ -51,3 +51,19 @@ and maps (a map's elements are key/value structs), an array of field values for 
 Build columns with `Vector.from(type, raws)` or `new Vector(type, length, data, validity)`; `Vector.list`, `Vector.struct`.
 
 A `Datum` is a `Vector` or a `Scalar` that stands for every row.
+
+## Memory limits and spilling
+
+`datafusion.runtime.memory_limit` limits what the operators of a session's queries keep (`src/exec/memory.ts`). Sizes are those of
+Arrow's layout (`src/arrow/size.ts`), so that a limit has the same effect as in DataFusion; JavaScript needs somewhat more.
+
+- `ctx.reserve(name, canSpill)` gives a `MemoryReservation`. `tryGrow(bytes)` returns false when there is no more memory;
+  `mustGrow(bytes)` throws "Resources exhausted"; `shrink`, `free` and `close` give memory back. The end of the query closes all.
+  Check `limited` before working out sizes: without a limit nothing can fail.
+- `batchBytes(columns)` counts data like `get_record_batch_memory_size`, `batchSize(columns)` includes the array structs like
+  `get_array_memory_size`, and `sliceBytes(column)` is the size of the values alone, like `get_slice_memory_size`.
+- `ctx.spiller(plan, schema, partition)` gives a `Spiller` (`src/exec/spill.ts`) that counts `spill_count`, `spilled_bytes` and
+  `spilled_rows` for `EXPLAIN ANALYZE`. `write(batches, what)` makes one `SpillFile`; `start(what)` gives a writer with
+  `append`, `finish` and `abort`. A file has `read()`, `consume()` (deletes it afterwards) and `largestBatch`.
+- Files are Arrow streams in one folder per query, which is deleted when the query ends, fails or is abandoned.
+- `state.pool` can be set to a pool that several sessions share.

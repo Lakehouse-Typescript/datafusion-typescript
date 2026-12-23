@@ -2,7 +2,7 @@
 import { RecordBatch } from '../arrow/batch.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { createExternalTable } from '../datasource/external.ts';
-import { collectPartition, mergePartitions } from '../exec/batches.ts';
+import { mergePartitions } from '../exec/batches.ts';
 import type { PlanStage } from '../exec/explain.ts';
 import type { Expr } from '../logical/expr.ts';
 import { type CreateExternalTable, EmptyRelation, Explain, type LogicalPlan } from '../logical/plan.ts';
@@ -72,10 +72,10 @@ export class Engine implements StatementHost {
     const ctx = this.context(options);
     try { yield* mergePartitions(p, ctx); } finally { ctx.end(); }
   }
-  /** All rows, by partition. */
+  /** All batches, by partition. Those without rows count too: they show when a table is made from the result. */
   async partitions(p: ExecutionPlan, options: RunOptions = {}): Promise<RecordBatch[][]> {
     const ctx = this.context(options);
-    try { return await Promise.all(Array.from({ length: p.partitioning.count }, (_, i) => collectPartition(p, i, ctx))); } finally { ctx.end(); }
+    try { return await Promise.all(Array.from({ length: p.partitioning.count }, async (_, i) => { const out: RecordBatch[] = []; for await (const b of p.execute(i, ctx)) out.push(b); return out; })); } finally { ctx.end(); }
   }
   async collect(p: LogicalPlan): Promise<RecordBatch[][]> { return this.partitions(await this.physical(p)); }
 }

@@ -11,7 +11,7 @@ import type { ColumnStatistics, Precision } from './statistics.ts';
 
 interface Node { readonly expr: PhysicalExpr; readonly children: readonly Node[]; range: Interval }
 const isArithmetic = (op: string): boolean => op === '+' || op === '-' || op === '*' || op === '/';
-const COMPARISONS = new Set(['=', '<', '<=', '>', '>=']);
+const COMPARISONS = new Set(['=', '!=', '<', '<=', '>', '>=']);
 const mayWrap = (e: Binary, l: Interval, r: Interval, result: Interval): boolean => !e.checked && isInteger(result.type) && (e.op === '+' || e.op === '-' || e.op === '*') && (result.isUnbounded || mayUnderflow(e.op, l, r, result));
 
 function boundsOf(e: PhysicalExpr, c: readonly Interval[]): Interval {

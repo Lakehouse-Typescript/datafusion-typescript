@@ -79,7 +79,7 @@ export class PhysicalPlanner {
     if (p.kind === 'analyze') return this.analyze(p);
     return this.optimize(await this.initial(p));
   }
-  optimize(p: ExecutionPlan, observe?: PhysicalObserver): ExecutionPlan { return optimizePhysical(p, this.rules, observe); }
+  optimize(p: ExecutionPlan, observe?: PhysicalObserver): ExecutionPlan { return optimizePhysical(p, this.rules, observe, this.state.physicalRules ?? undefined); }
   /** The plan before optimization. */
   initial(p: LogicalPlan): Promise<ExecutionPlan> { return this.withSubqueries(renumberCtes(p)); }
 

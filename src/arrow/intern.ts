@@ -48,6 +48,42 @@ function firstRows(ids: Int32Array, from: number, to: number): Int32Array {
   return out;
 }
 
+/** The low and high 32 bits of 64-bit integers, one after the other. */
+const halves = (d: BigInt64Array | BigUint64Array): Int32Array => new Int32Array(d.buffer, d.byteOffset, d.length * 2);
+function hashLong(lo: number, hi: number): number {
+  const h = Math.imul(lo ^ Math.imul(hi, 0x9e3779b1), 0x85ebca6b);
+  return Math.imul(h ^ (h >>> 15), 0xc2b2ae35) ^ (h >>> 13);
+}
+/** Ids of 64-bit integers that doubles cannot hold. */
+class LongTable {
+  private size = 0;
+  /** Low half, high half and id of each number. */
+  private items = new Int32Array(48);
+  private slots = new Int32Array(32);
+  /** The id of a number. New ones get `fresh`, unless that is -1. */
+  id(lo: number, hi: number, fresh: number): number {
+    const { items, slots } = this, mask = slots.length - 1;
+    let h = hashLong(lo, hi) & mask, s: number;
+    while ((s = slots[h]!) !== 0) {
+      if (items[3 * s - 3] === lo && items[3 * s - 2] === hi) return items[3 * s - 1]!;
+      h = (h + 1) & mask;
+    }
+    if (fresh < 0) return -1;
+    slots[h] = this.size + 1;
+    this.push(lo, hi, fresh);
+    return fresh;
+  }
+  private push(lo: number, hi: number, id: number): void {
+    const at = 3 * this.size++;
+    if (at === this.items.length) { const more = new Int32Array(at * 2); more.set(this.items); this.items = more; }
+    const { items } = this;
+    items[at] = lo; items[at + 1] = hi; items[at + 2] = id;
+    if (this.size * 2 <= this.slots.length) return;
+    const slots = (this.slots = new Int32Array(this.slots.length * 4)), mask = slots.length - 1;
+    for (let j = 0; j < this.size; j++) { let h = hashLong(items[3 * j]!, items[3 * j + 1]!) & mask; while (slots[h] !== 0) h = (h + 1) & mask; slots[h] = j + 1; }
+  }
+}
+
 const DENSE = 1 << 21;
 /** Gives each distinct value of a column a small integer: the first new value gets 0, the next 1, and so on. Null is a value too. */
 class ColumnTable {
@@ -61,6 +97,7 @@ class ColumnTable {
   private keyIds = new Int32Array(16);
   private used = 0;
   private readonly map = new Map<string | bigint, number>();
+  private longs: LongTable | null = null;
   nullId = -1;
   private minusZeroId = -1;
   private readonly parts: Vector[] = [];
@@ -195,6 +232,19 @@ class ColumnTable {
   }
   private fillBig(v: Vector, n: number, insert: boolean, valid: Uint8Array | null, out: Int32Array): void {
     const d = v.data as WideData, map = this.map;
+    if (!Array.isArray(d)) {
+      // Reading the halves saves making a bigint per row.
+      const w = halves(d as BigInt64Array), top = d instanceof BigUint64Array ? 2 ** 32 : 0, longs = (this.longs ??= new LongTable());
+      for (let i = 0; i < n; i++) {
+        if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
+        const lo = w[2 * i]!, hi = w[2 * i + 1]!, x = (hi < 0 ? hi + top : hi) * 4294967296 + (lo >>> 0);
+        if (x <= 9007199254740991 && x >= -9007199254740991) { out[i] = this.one(x, insert); continue; }
+        const id = longs.id(lo, hi, insert ? this.size : -1);
+        if (id === this.size) this.size++;
+        out[i] = id;
+      }
+      return;
+    }
     for (let i = 0; i < n; i++) {
       if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
       const b = d[i] as bigint;
@@ -335,7 +385,8 @@ function encodedKey(t: DataType, col: Vector): Vector {
 }
 
 const hashText = (s: string): number => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193); return h ^ (h >>> 15); };
-const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string' ? hashText(v) : typeof v === 'number' ? hashNumber(v === 0 ? 0 : v) : hashText(keyText(v)));
+const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string' ? hashText(v) : typeof v === 'number' ? hashNumber(v === 0 ? 0 : v) : typeof v === 'bigint' ? hashBig(v) : hashText(keyText(v)));
+const hashBig = (v: bigint): number => (v >= -9223372036854775808n && v <= 18446744073709551615n ? hashLong(Number(BigInt.asIntN(32, v)), Number(BigInt.asIntN(32, v >> 32n))) : hashText(keyText(v)));
 /** A hash per row over all columns. Rows with equal values get the same one, however the columns are stored. */
 export function hashRows(vs: readonly Vector[], n: number): Uint32Array {
   const out = new Uint32Array(n);
@@ -352,6 +403,12 @@ export function hashRows(vs: readonly Vector[], n: number): Uint32Array {
     if (v.data instanceof Float64Array && s !== 'str') {
       const { data, validity } = v;
       for (let i = 0; i < n; i++) { const x = data[i]!; add(i, mix(validity !== null && validity[i] === 0 ? 0x9e37 : hashNumber(x === 0 ? 0 : x))); }
+    } else if (s === 'wide' && !Array.isArray(v.data)) {
+      const { data, validity } = v, w = halves(data as BigInt64Array), top = data instanceof BigUint64Array ? 2 ** 32 : 0;
+      for (let i = 0; i < n; i++) {
+        const lo = w[2 * i]!, hi = w[2 * i + 1]!, x = (hi < 0 ? hi + top : hi) * 4294967296 + (lo >>> 0);
+        add(i, mix(validity !== null && validity[i] === 0 ? 0x9e37 : x <= 9007199254740991 && x >= -9007199254740991 ? hashNumber(x) : hashLong(lo, hi)));
+      }
     } else for (let i = 0; i < n; i++) add(i, mix(hashRaw(v.get(i))));
   }
   return out;

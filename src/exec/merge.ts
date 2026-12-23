@@ -9,6 +9,7 @@ import type { PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts';
 import { UnknownPartitioning } from '../physical/partitioning.ts';
 import { type Cardinality, type DisplayFormat, ExecutionPlan, type LimitBehavior, PlanProperties, type TaskContext } from '../physical/plan.ts';
 import { type Statistics, type StatisticsOf, limitStatistics } from '../physical/statistics.ts';
+import { mixPartitions } from './batches.ts';
 import { limited } from './limit.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
 import { keysThroughProjection } from './sort.ts';
@@ -211,6 +212,7 @@ export class SortPreservingMergeExec extends ExecutionPlan {
     const { input, keys, fetch } = this, n = input.partitioning.count;
     if (n === 0) throw internalErr('SortPreservingMergeExec requires at least one input partition');
     if (n === 1) return fetch === null ? input.execute(0, ctx) : limited(input.execute(0, ctx), 0, fetch);
+    mixPartitions(input, ctx);
     return mergeSorted(Array.from({ length: n }, (_, i) => input.execute(i, ctx)), keys, this.schema, ctx, { fetch });
   }
 }

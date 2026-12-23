@@ -1,4 +1,6 @@
 /* The base of all operators: what a plan says about its output, and how it runs. */
+import { type MemoryPool, MemoryReservation } from '../exec/memory.ts';
+import { SpillFolder, Spiller } from '../exec/spill.ts';
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import type { FunctionSession } from '../functions/types.ts';
@@ -166,6 +168,8 @@ const SLICE_MS = 12;
 let turn = 0;
 const pause = (): Promise<void> => new Promise((r) => { setImmediate(() => { turn = performance.now(); r(); }); });
 
+/** Gives the rows of a materialized CTE, one item per partition. */
+export type CteRows = () => Promise<readonly { replay(): AsyncIterable<RecordBatch> }[]>;
 /** What a query needs while it runs. Every run of a plan has its own, which also holds the operators' working state. */
 export class TaskContext {
   readonly state: SessionState;
@@ -179,10 +183,12 @@ export class TaskContext {
   readonly workTables: ReadonlyMap<string, readonly RecordBatch[]>;
   private readonly parent: TaskContext | null;
   private readonly held = new Map<ExecutionPlan, Map<string, unknown>>();
-  private readonly ctes = new Map<number, () => Promise<readonly (readonly RecordBatch[])[]>>();
+  private readonly ctes = new Map<number, CteRows>();
   private readonly recorded: Map<ExecutionPlan, MetricSet>;
   private readonly clock: Clock;
   private readonly cleanups: (() => void)[];
+  private readonly memory: MemoryPool;
+  private readonly folder: SpillFolder;
   constructor(state: SessionState, session: FunctionSession, o: { readonly signal?: AbortSignal | null; readonly analyze?: boolean; readonly parent?: TaskContext; readonly workTables?: ReadonlyMap<string, readonly RecordBatch[]> } = {}) {
     this.state = state;
     this.config = state.config;
@@ -195,10 +201,22 @@ export class TaskContext {
     this.recorded = this.parent?.recorded ?? new Map();
     this.clock = this.parent?.clock ?? new Clock();
     this.cleanups = this.parent?.cleanups ?? [];
+    this.memory = this.parent?.memory ?? state.memory;
+    this.folder = this.parent?.folder ?? new SpillFolder(state.config, state.disk);
   }
   /** Has `f` called when the query is over, however it ends. Work that goes on by itself must stop then. */
   atEnd(f: () => void): void { this.cleanups.push(f); }
-  end(): void { for (const f of this.cleanups.splice(0)) f(); }
+  end(): void { for (const f of this.cleanups.splice(0)) f(); this.folder.remove(); }
+  /** Memory for what an operator keeps. `name` is what errors call the operator. It is given back when the query ends, if not before. */
+  reserve(name: string, canSpill = false): MemoryReservation {
+    const r = new MemoryReservation(this.memory, name, canSpill);
+    if (r.limited) this.atEnd(() => { r.close(); });
+    return r;
+  }
+  /** Lets an operator write batches of this schema to disk. */
+  spiller(plan: ExecutionPlan, schema: Schema, partition: number | null, metrics: MetricSet | null = null): Spiller {
+    return new Spiller(schema, this.folder, this.analyze ? (metrics ?? this.metrics(plan)).spills(partition) : null);
+  }
   /** A context for running the same plans again, as each round of a recursive query does. */
   again(name: string, rows: readonly RecordBatch[]): TaskContext { return new TaskContext(this.state, this.session, { parent: this, workTables: new Map(this.workTables).set(name, rows) }); }
   /** State that the partitions of an operator have in common, made on first use. */
@@ -209,8 +227,8 @@ export class TaskContext {
     return m.get(key) as T;
   }
   /** Rows of a materialized CTE, per partition. They are computed when first asked for. */
-  defineCte(id: number, rows: () => Promise<readonly (readonly RecordBatch[])[]>): void { this.ctes.set(id, rows); }
-  cte(id: number): (() => Promise<readonly (readonly RecordBatch[])[]>) | null { return this.ctes.get(id) ?? this.parent?.cte(id) ?? null; }
+  defineCte(id: number, rows: CteRows): void { this.ctes.set(id, rows); }
+  cte(id: number): CteRows | null { return this.ctes.get(id) ?? this.parent?.cte(id) ?? null; }
   metrics(plan: ExecutionPlan): MetricSet {
     let m = this.recorded.get(plan);
     if (m === undefined) this.recorded.set(plan, (m = new MetricSet()));

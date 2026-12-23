@@ -31,6 +31,8 @@ export interface ReadOptions {
   readonly rowRanges?: (rowGroup: number) => readonly RowRange[] | null | undefined;
   /** Stops after this many rows. */
   readonly limit?: number;
+  /** Bytes of the row group fetched by earlier reads that wanted at least the same rows, to be used again and added to. Only for a single row group. */
+  readonly fetched?: Map<number, ChunkBytes>;
 }
 
 const FOOTER = 8, GAP = 1 << 20;
@@ -75,6 +77,8 @@ export class ParquetFile {
   /** For each field of `schema`, the leaf columns that hold it. */
   readonly nodes: readonly ArrowNode[];
   readonly rowGroups: readonly RowGroup[];
+  /** Bytes asked for so far, without metadata. */
+  bytesRead = 0;
   private readonly options: OpenOptions;
   /** Bytes to read after each column chunk: parquet-mr before 1.2.9 left the header of the dictionary page out of its size. */
   private readonly padding: number;
@@ -123,11 +127,11 @@ export class ParquetFile {
       const rg = this.rowGroups[g];
       if (rg === undefined) throw parquetErr(`Row group ${g} does not exist, the file has ${this.rowGroups.length}`);
       if (left <= 0) return;
-      for await (const b of this.readRowGroup(rg, nodes, schema, batchSize, o.rowRanges?.(g) ?? null, left)) { left -= b.numRows; yield b; }
+      for await (const b of this.readRowGroup(rg, nodes, schema, batchSize, o.rowRanges?.(g) ?? null, left, o.fetched)) { left -= b.numRows; yield b; }
     }
   }
 
-  private async *readRowGroup(rg: RowGroup, nodes: readonly ArrowNode[], schema: Schema, batchSize: number, wanted: readonly RowRange[] | null, limit: number): AsyncGenerator<RecordBatch, void, undefined> {
+  private async *readRowGroup(rg: RowGroup, nodes: readonly ArrowNode[], schema: Schema, batchSize: number, wanted: readonly RowRange[] | null, limit: number, fetched = new Map<number, ChunkBytes>()): AsyncGenerator<RecordBatch, void, undefined> {
     const ranges = normalise(wanted ?? [[0, rg.numRows]], rg.numRows, limit), some = wanted !== null || limit < rg.numRows;
     if (ranges.length === 0) return;
     // A column that is read twice is decoded once.
@@ -138,8 +142,8 @@ export class ParquetFile {
       for (const c of n.children) walk(c, inner);
     };
     for (const n of nodes) walk(n, 0);
-    const bytes = await this.fetchChunks(rg, [...specs.keys()], some ? ranges : null);
-    const readers = [...specs].map(([i, spec]) => [i, new LeafReader(spec, rg.meta.columns[i]!, bytes.get(i)!, !some, this.options.verifyChecksums === true)] as const);
+    await this.fetchChunks(rg, [...specs.keys()].filter((l) => !fetched.has(l)), some ? ranges : null, fetched);
+    const readers = [...specs].map(([i, spec]) => [i, new LeafReader(spec, rg.meta.columns[i]!, fetched.get(i)!, !some, this.options.verifyChecksums === true)] as const);
     let k = 0, at = 0;
     while (k < ranges.length) {
       const runs: RowRun[] = [];
@@ -163,8 +167,8 @@ export class ParquetFile {
     if (!(start >= 0 && length >= 0 && start + length <= this.source.size)) throw eofErr(`${what} at offset ${start} with ${length} bytes is outside of the file, which has ${this.source.size} bytes`);
     return { start, end: start + length };
   }
-  private async fetchChunks(rg: RowGroup, leaves: readonly number[], ranges: readonly RowRange[] | null): Promise<Map<number, ChunkBytes>> {
-    const requests: Request[] = [], later: ((got: Promise<Uint8Array>[]) => void)[] = [], out = new Map<number, ChunkBytes>();
+  private async fetchChunks(rg: RowGroup, leaves: readonly number[], ranges: readonly RowRange[] | null, out: Map<number, ChunkBytes>): Promise<void> {
+    const requests: Request[] = [], later: ((got: Promise<Uint8Array>[]) => void)[] = [];
     const ask = (r: Request): number => requests.push(r) - 1;
     for (const l of leaves) {
       const m = rg.meta.columns[l]!, name = `Column chunk '${this.leaf(l).path.join('.')}'`, start = chunkStart(m);
@@ -179,9 +183,9 @@ export class ParquetFile {
       const pages = pagesFor(index.pages, rg.numRows, ranges!).map((p) => ({ rows: p.rows, i: p.needed ? ask(this.range(p.at.offset, p.at.compressedSize, name)) : -1 }));
       later.push((got) => out.set(l, { whole: null, dictionary: dict < 0 ? null : got[dict]!, pages: pages.map((p) => ({ rows: p.rows, bytes: p.i < 0 ? null : got[p.i]! })) }));
     }
+    for (const r of requests) this.bytesRead += r.end - r.start;
     const got = fetchRanges(this.source, requests);
     for (const f of later) f(got);
-    return out;
   }
 
   private offsetIndex(rowGroup: number, leaf: number): Promise<OffsetIndex | null> {
@@ -192,6 +196,8 @@ export class ParquetFile {
       return readOffsetIndex(await this.source.read(r.start, r.end - r.start));
     });
   }
+  /** Number of data pages of a leaf column, or 0 when the file has no index of them. */
+  async pageCount(rowGroup: number, leaf: number): Promise<number> { return this.rowGroups[rowGroup]?.meta.columns[leaf] === undefined ? 0 : ((await this.offsetIndex(rowGroup, leaf))?.pages.length ?? 0); }
   /** Min, max and null count of each page of a leaf column. Null when the file has no page index for it. */
   async pageStatistics(rowGroup: number, leaf: number): Promise<PageStatistics | null> {
     const rg = this.rowGroups[rowGroup], m = rg?.meta.columns[leaf];
@@ -211,7 +217,9 @@ export class ParquetFile {
   private bloomFilter(rowGroup: number, leaf: number): Promise<BloomFilter | null> {
     return cached(this.blooms, `${rowGroup}/${leaf}`, async () => {
       const m = this.rowGroups[rowGroup]?.meta.columns[leaf];
-      return m === undefined || m.bloomFilterOffset === null ? null : readBloomFilter(this.source, m.bloomFilterOffset, m.bloomFilterLength);
+      if (m === undefined || m.bloomFilterOffset === null) return null;
+      this.bytesRead += m.bloomFilterLength ?? 0;
+      return readBloomFilter(this.source, m.bloomFilterOffset, m.bloomFilterLength);
     });
   }
   async close(): Promise<void> { await this.source.close?.(); }

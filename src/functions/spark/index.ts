@@ -5,8 +5,9 @@ import { aggregateFunctions } from './aggregate.ts';
 import { conversionFunctions, conversionFunctionsFor } from './conversion.ts';
 import { datetimeFunctions } from './datetime.ts';
 import { mathFunctions } from './math.ts';
+import { stringFunctions } from './string.ts';
 
-const scalar: readonly ScalarFunction[] = [...conversionFunctions, ...datetimeFunctions, ...mathFunctions];
+const scalar: readonly ScalarFunction[] = [...conversionFunctions, ...datetimeFunctions, ...mathFunctions, ...stringFunctions];
 export const sparkFunctions: {
   readonly scalar: readonly ScalarFunction[]; readonly aggregate: readonly AggregateFunction[]; readonly higherOrder: readonly HigherOrderFunction[];
   readonly window: readonly WindowFunction[]; readonly table: readonly TableFunction[];

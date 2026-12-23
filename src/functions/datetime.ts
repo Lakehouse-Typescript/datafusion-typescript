@@ -20,7 +20,7 @@ const doc = (description: string, syntax: string, example?: string): FunctionDoc
 const UNITS: readonly TimeUnit[] = ['Nanosecond', 'Microsecond', 'Millisecond', 'Second'];
 const NS = D.Timestamp('Nanosecond');
 /** Runs a column kernel on a column, on each distinct value of an encoded column, or on a constant. */
-function onColumn(d: Datum, f: (v: Vector) => Vector): Datum {
+export function onColumn(d: Datum, f: (v: Vector) => Vector): Datum {
   if (d instanceof Scalar) return Scalar.fromVector(f(d.toVector(1)), 0);
   return d.codes === null ? f(d) : overDict(d, f);
 }
@@ -33,15 +33,15 @@ const isTimeOfDay = (t: DataType): boolean => t.kind === 'Time32' || t.kind === 
 
 const LITTLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1, HI = LITTLE ? 1 : 0, LO = 1 - HI, TWO32 = 4294967296;
 /** Days chrono can represent, in years -262143 to 262142. */
-const MIN_DAY = daysFromCivil(-262143, 1, 1), MAX_DAY = daysFromCivil(262142, 12, 31);
+export const MIN_DAY = daysFromCivil(-262143, 1, 1), MAX_DAY = daysFromCivil(262142, 12, 31);
 /** Instants that fit in 64-bit nanoseconds. */
-const fitsNanos = (sec: number, nanos: number): boolean =>
+export const fitsNanos = (sec: number, nanos: number): boolean =>
   sec > -9223372037 && sec < 9223372036 ? true : sec === -9223372037 ? nanos >= 145224192 : sec === 9223372036 && nanos <= 854775807;
 
 /** A temporal column taken apart: days since the epoch, second of the day and nanoseconds within the second. */
-interface Clock { readonly n: number; readonly day: Float64Array; readonly second: Int32Array; readonly nanos: Int32Array }
+export interface Clock { readonly n: number; readonly day: Float64Array; readonly second: Int32Array; readonly nanos: Int32Array }
 
-function clock(v: Vector): Clock {
+export function clock(v: Vector): Clock {
   const n = v.length, day = new Float64Array(n), second = new Int32Array(n), nanos = new Int32Array(n), t = v.type;
   if (t.kind === 'Date32') { day.set(v.data as Int32Array); return { n, day, second, nanos }; }
   const per = t.kind === 'Date64' ? 1e3 : unitPerSecond((t as TimestampType).unit), perDay = per * DAY_SECONDS, toNanos = 1e9 / per, d = v.data as WideData;
@@ -63,7 +63,7 @@ function clock(v: Vector): Clock {
   return { n, day, second, nanos };
 }
 /** Moves a UTC clock to the wall time of a zone, in place. Returns the offsets that were added. */
-function toWallTime(c: Clock, zone: Zone): Int32Array {
+export function toWallTime(c: Clock, zone: Zone): Int32Array {
   const { n, day, second } = c, offsets = new Int32Array(n);
   for (let i = 0; i < n; i++) {
     const off = zone.offsetAtUtc(day[i]! * DAY_SECONDS + second[i]!), s = second[i]! + off, k = Math.floor(s / DAY_SECONDS);
@@ -72,7 +72,7 @@ function toWallTime(c: Clock, zone: Zone): Int32Array {
   return offsets;
 }
 /** Clears the rows whose day is outside chrono's calendar. */
-function inCalendar(c: Clock, valid: Uint8Array | null): Uint8Array | null {
+export function inCalendar(c: Clock, valid: Uint8Array | null): Uint8Array | null {
   let out: Uint8Array | null = null;
   for (let i = 0; i < c.n; i++) if (!(c.day[i]! >= MIN_DAY && c.day[i]! <= MAX_DAY)) { out ??= new Uint8Array(c.n).fill(1); out[i] = 0; }
   return andValidity(valid, out);
@@ -82,7 +82,7 @@ const zoneOf = (t: DataType): Zone | null => {
   try { return getZone(t.tz); } catch { throw execErr(`failed on timezone ${t.tz}: ParserError("Invalid timezone \\"${t.tz}\\": failed to parse timezone")`); }
 };
 /** Builds a timestamp column from seconds and nanoseconds since the epoch, rounding toward zero. Values must fit in 64 bits. */
-function fromSeconds(t: TimestampType, sec: Float64Array, nanos: Int32Array | null, valid: Uint8Array | null): Vector {
+export function fromSeconds(t: TimestampType, sec: Float64Array, nanos: Int32Array | null, valid: Uint8Array | null): Vector {
   const n = sec.length, per = unitPerSecond(t.unit);
   if (per === 1e9) {
     const out = allocBig(t, n) as BigInt64Array, w = new Int32Array(out.buffer, out.byteOffset, n * 2);
@@ -113,7 +113,7 @@ function computeCivil(days: number): number {
 }
 /** Results of `computeCivil` for the days from 1900 to 2099, filled in as they are needed. */
 const SEEN = new Int32Array(73049), SEEN_FROM = -25567;
-function civil(days: number): number {
+export function civil(days: number): number {
   const k = days - SEEN_FROM;
   if (k < 0 || k >= 73049) return computeCivil(days);
   const c = SEEN[k]!;
@@ -132,7 +132,7 @@ const PART_NAMES = {
   Millisecond: 'ms msec msecs msecond mseconds millisecond milliseconds', Microsecond: 'us usec usecs usecond useconds microsecond microseconds', Nanosecond: 'nanosecond nanoseconds',
 } as const;
 type Part = keyof typeof PART_NAMES;
-const PARTS = new Map((Object.keys(PART_NAMES) as Part[]).flatMap((p) => PART_NAMES[p].split(' ').map((s) => [s, p] as const)));
+export const PARTS = new Map((Object.keys(PART_NAMES) as Part[]).flatMap((p) => PART_NAMES[p].split(' ').map((s) => [s, p] as const)));
 /** Units per second of the parts below a second. */
 const SUBSECOND: Partial<Record<Part, number>> = { Millisecond: 1e3, Microsecond: 1e6, Nanosecond: 1e9 };
 const SECONDS_IN: Partial<Record<Part, number>> = { Second: 1, Minute: 60, Hour: 3600, Day: 86400, Week: 604800 };
@@ -159,7 +159,7 @@ function datePart(part: string, v: Vector): Vector {
   if (key === 'timezone' || key === 'timezone_hour' || key === 'timezone_minute') return zonePart(key, v);
   throw execErr(`Date part '${part}' not supported`);
 }
-function field(p: Part, v: Vector): Vector {
+export function field(p: Part, v: Vector): Vector {
   const t = v.type, n = v.length, valid = v.validity, unsupported = (): Error => computeErr(`${p} does not support: ${typeToString(t)}`);
   const per = SUBSECOND[p], out = per === 1e9 ? new Float64Array(n) : new Int32Array(n), type = per === 1e9 ? D.Int64 : D.Int32;
   switch (t.kind) {
@@ -277,7 +277,7 @@ const date_part: ScalarFunction = {
   },
 };
 /** Text of a string literal. */
-const literalText = (e: Expr): string | null => (e.kind === 'literal' ? constantText(e.value) : null);
+export const literalText = (e: Expr): string | null => (e.kind === 'literal' ? constantText(e.value) : null);
 /** The first instant of a day as a date or timestamp, or null when the type cannot hold it. */
 function startOfDay(day: number, t: DataType): Scalar | null {
   if (!(day >= MIN_DAY && day <= MAX_DAY)) return null;
@@ -831,18 +831,20 @@ function toLocalTime(d: Datum): Datum {
   if (t.tz === null) return d;
   let zone: Zone;
   try { zone = getZone(t.tz); } catch { throw arrowErr(`Parser error: Invalid timezone "${t.tz}": failed to parse timezone`); }
-  return onColumn(d, (v) => {
-    const c = clock(v), { n, day, second, nanos } = c, valid = v.validity, sec = new Float64Array(n), ok = inCalendar(c, valid);
-    if (ok !== valid) throw execErr('The local time does not exist because there is a gap in the local time.');
-    const offsets = toWallTime(c, zone);
-    for (let i = 0; i < n; i++) {
-      if (valid !== null && valid[i] === 0) continue;
-      const s = (sec[i] = day[i]! * DAY_SECONDS + second[i]!);
-      if (s < MIN_SECOND || s > MAX_SECOND) throw execErr(`Timezone adjustment of timestamp ${String(v.get(i))} by ${offsets[i]} seconds exceeds Chrono's calendar range`);
-      if (t.unit === 'Nanosecond' && !fitsNanos(s, nanos[i]!)) throw internalErr('Failed to convert DateTime to timestamp in nanosecond. This error may occur if the date is out of range. The supported date ranges are between 1677-09-21T00:12:43.145224192 and 2262-04-11T23:47:16.854775807');
-    }
-    return fromSeconds(D.Timestamp(t.unit), sec, nanos, valid);
-  });
+  return onColumn(d, (v) => wallTime(v, zone));
+}
+/** The wall time of a zone for each timestamp, as a timestamp without a zone. */
+export function wallTime(v: Vector, zone: Zone): Vector {
+  const { unit } = v.type as TimestampType, c = clock(v), { n, day, second, nanos } = c, valid = v.validity, sec = new Float64Array(n), ok = inCalendar(c, valid);
+  if (ok !== valid) throw execErr('The local time does not exist because there is a gap in the local time.');
+  const offsets = toWallTime(c, zone);
+  for (let i = 0; i < n; i++) {
+    if (valid !== null && valid[i] === 0) continue;
+    const s = (sec[i] = day[i]! * DAY_SECONDS + second[i]!);
+    if (s < MIN_SECOND || s > MAX_SECOND) throw execErr(`Timezone adjustment of timestamp ${String(v.get(i))} by ${offsets[i]} seconds exceeds Chrono's calendar range`);
+    if (unit === 'Nanosecond' && !fitsNanos(s, nanos[i]!)) throw internalErr('Failed to convert DateTime to timestamp in nanosecond. This error may occur if the date is out of range. The supported date ranges are between 1677-09-21T00:12:43.145224192 and 2262-04-11T23:47:16.854775807');
+  }
+  return fromSeconds(D.Timestamp(unit), sec, nanos, valid);
 }
 const to_local_time: ScalarFunction = {
   name: 'to_local_time',

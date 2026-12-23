@@ -255,6 +255,11 @@ async function computeAll(plan: AggregateExec, partial: AggregateExec, ctx: Task
   groups.addEmpty();
   const all = groups.result(false).withSchema(plan.schema);
   if (count === 1) return () => splitBatch(all, ctx.batchSize);
+  if (ctx.shared(plan, () => false, 'mixed')) {
+    // Whole batches for each partition, which takes no copying.
+    const n = all.numRows, part = Math.ceil(n / ctx.batchSize / count) * ctx.batchSize, start = (p: number): number => Math.min(p * part, n);
+    return (p) => splitBatch(all.slice(start(p), start(p + 1) - start(p)), ctx.batchSize);
+  }
   const { rows, offsets } = byPartition(hashRows(all.columns.slice(0, plan.groupBy.exprs.length), all.numRows), count);
   return function* (p) { for (let at = offsets[p]!; at < offsets[p + 1]!; at += ctx.batchSize) yield all.take(rows.subarray(at, Math.min(at + ctx.batchSize, offsets[p + 1]!))); };
 }

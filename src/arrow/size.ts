@@ -58,6 +58,26 @@ export function batchBytes(columns: readonly Vector[]): number {
   for (const v of new Set(columns)) sum += Math.max(0, arrowSize(v) - overhead(v));
   return sum;
 }
+/** Bytes of a batch with everything around the data. */
+export const batchSize = (columns: readonly Vector[]): number => columns.reduce((n, v) => n + arrowSize(v), 0);
+/** Bytes of the values alone, as they are once written and read again. */
+export function sliceBytes(v: Vector): number {
+  const { type: t, length: n } = v, nulls = v.nullCount > 0 ? Math.ceil(n / 8) : 0, width = widthOf(t);
+  if (width !== null) return n * width + nulls;
+  const inner = (): number => v.children.reduce((s, c) => s + sliceBytes(c), 0);
+  switch (t.kind) {
+    case 'Null': return 0;
+    case 'Boolean': return Math.ceil(n / 8) + nulls;
+    case 'Utf8': case 'Binary': return (n + 1) * 4 + textBytes(v) + nulls;
+    case 'LargeUtf8': case 'LargeBinary': return (n + 1) * 8 + textBytes(v) + nulls;
+    case 'Utf8View': case 'BinaryView': return n * 16 + textBytes(v, 12) + nulls;
+    case 'FixedSizeBinary': return n * t.size + nulls;
+    case 'Dictionary': return n * (widthOf(t.key) ?? 4) + (v.dict === null ? 0 : sliceBytes(v.dict)) + nulls;
+    case 'List': case 'Map': return (n + 1) * 4 + inner() + nulls;
+    case 'LargeList': return (n + 1) * 8 + inner() + nulls;
+    default: return inner() + nulls;
+  }
+}
 /** A column that was collected value by value, so that its memory doubled whenever it was full. */
 export function sizeGrown(v: Vector): void { known.set(v, measure(v, true)); }
 function measure(v: Vector, grown = false): number {

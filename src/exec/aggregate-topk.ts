@@ -2,7 +2,7 @@
 /* The first few groups by their smallest or largest value, without keeping the others. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { cmpRaw, cmpStr, cmpTotal } from '../arrow/compare.ts';
-import { type DataType, isFloat, isString, valueType } from '../arrow/datatype.ts';
+import { type DataType, isFloat, isInteger, isString, valueType } from '../arrow/datatype.ts';
 import { keyText, withoutNegZero } from '../arrow/intern.ts';
 import { type Raw, Vector } from '../arrow/vector.ts';
 import type { TaskContext } from '../physical/plan.ts';
@@ -12,6 +12,7 @@ import { splitBatch } from './batches.ts';
 import { numbersOf } from './topk.ts';
 
 interface Group { readonly key: Raw; value: Raw; /** Position in the heap, or -1 for a group that has only nulls so far. */ at: number; /** Reused by later groups, like the memory it stands for. */ readonly slot: number }
+const plain = (a: number | bigint, b: number | bigint): number => (a < b ? -1 : a > b ? 1 : 0);
 /** Groups with their best values. The worst of them is at the root of a heap, to be replaced by better ones. */
 class TopGroups {
   private readonly limit: number;
@@ -27,7 +28,7 @@ class TopGroups {
   private readonly skips: (a: Raw, b: Raw) => boolean;
   private readonly keyOf: (k: Raw) => unknown;
   constructor(limit: number, descending: boolean, keys: DataType, values: DataType) {
-    const t = valueType(values), sign = descending ? -1 : 1, order = (isFloat(t) ? cmpTotal : isString(t) ? cmpStr : (a: Raw, b: Raw) => cmpRaw(t, a, b)) as (a: Raw, b: Raw) => number;
+    const t = valueType(values), sign = descending ? -1 : 1, order = (isFloat(t) ? cmpTotal : isString(t) ? cmpStr : isInteger(t) ? plain : (a: Raw, b: Raw) => cmpRaw(t, a, b)) as (a: Raw, b: Raw) => number;
     this.limit = limit;
     this.descending = descending;
     this.worse = (a, b) => sign * order(a, b);

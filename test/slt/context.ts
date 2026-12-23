@@ -1,5 +1,5 @@
 /* Sessions as DataFusion's own test runner sets them up (sqllogictest/src/test_context.rs), with the tables and functions that some files expect. */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RecordBatch } from '../../src/arrow/batch.ts';
@@ -8,14 +8,19 @@ import { type Raw, Scalar, Vector, toVector } from '../../src/arrow/vector.ts';
 import { MemoryCatalog, MemorySchema } from '../../src/catalog/catalog.ts';
 import { MemTable } from '../../src/catalog/memory.ts';
 import type { TableProvider } from '../../src/catalog/provider.ts';
+import { ParquetWriter } from '../../src/datasource/parquet/index.ts';
+import { FileSink } from '../../src/datasource/source.ts';
 import { HashJoinExec } from '../../src/exec/join-hash.ts';
 import { sig, signature } from '../../src/functions/signature.ts';
 import type { ScalarFunction } from '../../src/functions/types.ts';
+import { canonicalExtensionTypes } from '../../src/logical/extension-types.ts';
 import { roughly } from '../../src/physical/statistics.ts';
 import { Config } from '../../src/session/config.ts';
 import { Engine } from '../../src/session/engine.ts';
 import { SessionState } from '../../src/session/state.ts';
 import { notImpl } from '../../src/util/errors.ts';
+import { rangeTables, timeBinTables } from './context-ranges.ts';
+import { sortTables } from './context-sort.ts';
 
 export interface TestContext { readonly engine: Engine; close(): void }
 
@@ -76,6 +81,20 @@ const example: ScalarFunction = {
   invoke(args, { n }) { const [a, b] = args.map((x) => toVector(x, n)) as [Vector, Vector]; return Vector.from(D.Float64, Array.from({ length: n }, (_, i) => (a.isNull(i) || b.isNull(i) ? null : (a.get(i) as number) + (b.get(i) as number)))); },
 };
 
+/** A file whose second row group has no smallest and largest value. */
+async function missingBounds(engine: Engine, dir: string): Promise<void> {
+  const path = join(dir, 'missing_bounds.parquet'), s = new Schema([new Field('a', D.Utf8, false)]), to = await FileSink.create(path, 'w'), long = 'z'.repeat(8192);
+  const w = new ParquetWriter(to, s, { statisticsEnabled: 'chunk' });
+  await w.write(new RecordBatch(s, [Vector.from(D.Utf8, ['a', 'b'])], 2));
+  await w.flush();
+  // Our writer shortens long values instead of leaving them out, so statistics go off for the second group.
+  Object.assign(w, { o: { ...w['o'], statisticsEnabled: 'none' } });
+  await w.write(new RecordBatch(s, [Vector.from(D.Utf8, [long, long])], 2));
+  await w.close();
+  await to.close();
+  await engine.sql(`CREATE EXTERNAL TABLE missing_bounds STORED AS PARQUET LOCATION '${path}'`);
+}
+
 export async function testContext(file: string): Promise<TestContext> {
   const config = new Config();
   config.set('datafusion.execution.target_partitions', '4');
@@ -117,6 +136,17 @@ export async function testContext(file: string): Promise<TestContext> {
       manyTypes(state);
       break;
     }
+    case 'sort_pushdown.slt': sortTables(state, add); break;
+    case 'range_partitioning.slt': await rangeTables(state, add); break;
+    case 'range_sorted_time_bin_agg.slt': await timeBinTables(state, add); break;
+    case 'sql_extension_types.slt': for (const t of canonicalExtensionTypes) state.extensionTypes.set(t.name, t); break;
+    case 'avro.slt': {
+      const d = folder();
+      for (const i of [1, 2]) copyFileSync('../../testing/data/avro/alltypes_plain.avro', join(d, `alltypes_plain${i}.avro`));
+      await engine.sql(`CREATE EXTERNAL TABLE alltypes_plain_multi_files STORED AS AVRO LOCATION '${d}/'`);
+      break;
+    }
+    case 'parquet_missing_bounds.slt': await missingBounds(engine, folder()); break;
     case 'metadata.slt': case 'arrow_field.slt': metadataTables(add); break;
     case 'union_function.slt': add('union_table', unionTable()); break;
     case 'aggregate.slt': add('approx_distinct_union_test', approxDistinctUnionTable()); break;

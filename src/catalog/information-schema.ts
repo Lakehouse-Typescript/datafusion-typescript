@@ -8,6 +8,7 @@ import { DataSourceExec, MemorySource } from '../exec/source.ts';
 import { type PartitionStream, StreamingTableExec } from '../exec/stream.ts';
 import { type Native, type Signature, type TypeClass, type TypeSignature, TIMEZONE_WILDCARD, native, nativeName, verifyArguments } from '../functions/signature.ts';
 import type { AggregateFunction, FunctionDoc, ScalarFunction, WindowFunction } from '../functions/types.ts';
+import { type ExtensionType, fieldTypeName } from '../logical/extension-types.ts';
 import type { ShowKind } from '../logical/plan.ts';
 import type { TableRef } from '../logical/schema.ts';
 import type { ExecutionPlan, SessionState } from '../physical/plan.ts';
@@ -51,7 +52,7 @@ async function tableRows(o: Scope): Promise<Row[]> {
   return out;
 }
 const viewRows = (o: Scope): Promise<Row[]> => eachTable(o, (c, s, n, t) => [[c, s, n, t.definition ?? null]]);
-const columnRows = (o: Scope): Promise<Row[]> => eachTable(o, (c, s, n, t) => t.schema.fields.map((f, i) => fullColumn([c, s, n], f, i)));
+const columnRows = (o: Scope): Promise<Row[]> => eachTable(o, (c, s, n, t) => t.schema.fields.map((f, i) => fullColumn([c, s, n], f, i, o.state.extensionTypes)));
 const schemaRows = (o: Scope): Row[] => catalogsOf(o).flatMap(([c, catalog]) => schemasOf(catalog).map(([n, s]) => [c, n, s.owner ?? null, null, null, null, null]));
 function settingRows({ config }: SessionState, name: string | null): Row[] {
   const all = config.entries();
@@ -71,9 +72,10 @@ function precisionOf({ type: t }: Field): [number | null, number | null, number 
     default: return [null, null, null];
   }
 }
-function fullColumn(table: readonly string[], f: Field, i: number): Row {
+type Known = ReadonlyMap<string, ExtensionType>;
+function fullColumn(table: readonly string[], f: Field, i: number, known: Known): Row {
   const k = f.type.kind, bytes = k === 'Utf8' || k === 'Binary' ? 2147483647 : k === 'LargeUtf8' || k === 'LargeBinary' ? 9223372036854775807n : null;
-  return [...table, f.name, i, null, nullable(f), typeToString(f.type), null, bytes, ...precisionOf(f), null, null];
+  return [...table, f.name, i, null, nullable(f), fieldTypeName(f, known), null, bytes, ...precisionOf(f), null, null];
 }
 
 type AnyFunction = ScalarFunction | AggregateFunction | WindowFunction;
@@ -196,11 +198,11 @@ export async function planShow(what: ShowKind, state: SessionState): Promise<Exe
   const scope: Scope = { state, catalog: null, itself: state.config.bool('catalog.information_schema') };
   switch (what.k) {
     case 'tables': return new StreamingTableExec(INFO.tables, [streamOf(INFO.tables, () => tableRows(scope))]);
-    case 'describe': return rowsPlan(describe(what.schema));
+    case 'describe': return rowsPlan(describe(what.schema, state.extensionTypes));
     case 'columns': {
       const name = state.resolve(what.table), { schema: s } = await tableNamed(state, name), at = [name.catalog!, name.schema!, name.table];
-      if (what.detail === 'describe') return rowsPlan(describe(s));
-      return rowsPlan(what.detail === 'full' ? toBatch(INFO.columns, s.fields.map((f, i) => fullColumn(at, f, i))) : toBatch(INFO.basicColumns, s.fields.map((f) => [...at, f.name, typeToString(f.type), nullable(f)])));
+      if (what.detail === 'describe') return rowsPlan(describe(s, state.extensionTypes));
+      return rowsPlan(what.detail === 'full' ? toBatch(INFO.columns, s.fields.map((f, i) => fullColumn(at, f, i, state.extensionTypes))) : toBatch(INFO.basicColumns, s.fields.map((f) => [...at, f.name, fieldTypeName(f, state.extensionTypes), nullable(f)])));
     }
     case 'createTable': { const r = state.resolve(what.table); return rowsPlan(toBatch(INFO.views, [[r.catalog, r.schema, r.table, (await tableNamed(state, r)).definition ?? null]])); }
     case 'variables': {
@@ -211,7 +213,7 @@ export async function planShow(what: ShowKind, state: SessionState): Promise<Exe
     case 'functions': return rowsPlan(functionRows(state, what.filter));
   }
 }
-const describe = (s: Schema): RecordBatch => toBatch(INFO.describe, s.fields.map((f) => [f.name, typeToString(f.type), nullable(f)]));
+const describe = (s: Schema, known: Known): RecordBatch => toBatch(INFO.describe, s.fields.map((f) => [f.name, fieldTypeName(f, known), nullable(f)]));
 async function tableNamed(state: SessionState, name: TableRef): Promise<TableProvider> {
   const t = await state.findTable(name);
   if (t === null) throw planErr(`table '${name}' not found`);

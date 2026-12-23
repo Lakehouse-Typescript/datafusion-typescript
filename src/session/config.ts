@@ -115,8 +115,11 @@ const DYNAMIC: readonly SettingName[] = ['optimizer.enable_dynamic_filter_pushdo
 /** The settings of a session, as `SET` and `SHOW` see them. */
 export class Config {
   private values: Map<SettingName, string | null>;
+  /** Sizes as they were given: the text of a setting has only whole units. */
+  private readonly sizes: Map<SettingName, number>;
   constructor(settings: Partial<Record<SettingKey, string | number | boolean>> = {}, from?: Config) {
     this.values = new Map(from?.values);
+    this.sizes = new Map(from?.sizes);
     for (const [k, v] of Object.entries(settings)) if (v !== undefined) this.set(k.startsWith('datafusion.') ? k : `datafusion.${k}`, String(v));
   }
   clone(): Config { return new Config({}, this); }
@@ -128,6 +131,8 @@ export class Config {
     return v === undefined ? SETTINGS[k][1] : v;
   }
   bool(key: SettingName): boolean { return this.get(key) === 'true'; }
+  /** A size in bytes, or null if there is no limit. */
+  bytes(key: SettingName): number | null { const n = this.sizes.get(key), v = this.get(key); return n !== undefined ? n : v === null || v === 'unlimited' ? null : parseSize(key, v); }
   num(key: SettingName): number { return Number(this.get(key) ?? Number.NaN); }
   /** Sets `datafusion.<name>`; throws when the name is unknown or the value does not fit. */
   set(key: string, value: string): void {
@@ -135,6 +140,7 @@ export class Config {
       const k = key.slice(11);
       if (!known(k)) throw planErr(`Unknown runtime configuration: ${key}`);
       this.values.set(k, check(k, SETTINGS[k][0], value));
+      if (SETTINGS[k][0] === 'size') this.sizes.set(k, parseSize(key, value));
       return;
     }
     const dot = key.indexOf('.');
@@ -157,6 +163,7 @@ export class Config {
       const k = key.slice(11);
       if (!known(k)) throw planErr(`Unknown runtime configuration: ${key}`);
       this.values.delete(k);
+      this.sizes.delete(k);
       return;
     }
     const dot = key.indexOf('.');

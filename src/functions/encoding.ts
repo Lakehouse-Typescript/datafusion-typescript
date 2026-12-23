@@ -33,8 +33,8 @@ function showByte(b: number): string {
   const c = String.fromCharCode(b), named = { '\0': '\\0', '\t': '\\t', '\n': '\\n', '\r': '\\r', "'": "\\'", '\\': '\\\\' }[c];
   return `'${named ?? (b < 32 || (b >= 127 && b <= 160) || b === 173 ? `\\u{${b.toString(16)}}` : c)}'`;
 }
-/** Decodes base64 with or without padding. Bad input is reported the way the `base64` crate does. */
-function decodeBase64(b: Uint8Array): Uint8Array {
+/** Decodes base64 with or without padding. Bad input is reported the way the `base64` crate does. `anyBits` ignores leftover bits at the end. */
+export function decodeBase64(b: Uint8Array, anyBits = false): Uint8Array {
   const n = b.length;
   if (n === 0) return EMPTY_BYTES;
   const symbol = (at: number): string => `Invalid symbol ${b[at]}, offset ${at}.`;
@@ -61,7 +61,7 @@ function decodeBase64(b: Uint8Array): Uint8Array {
   const size = end - whole;
   if (size < 2) throw `Invalid input length: ${end}`;
   const extra = size === 4 ? 0 : size === 3 ? 2 : 4;
-  if (bits & ((1 << extra) - 1)) {
+  if (!anyBits && bits & ((1 << extra) - 1)) {
     const last = b[end - 1]!;
     throw `Invalid last symbol 0x${last.toString(16).toUpperCase().padStart(2, '0')} (${showByte(last)}) at offset ${end - 1}, decoded as 0b${BASE64[last]!.toString(2).padStart(8, '0')}.`;
   }
