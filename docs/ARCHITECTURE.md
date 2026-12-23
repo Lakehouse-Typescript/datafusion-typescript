@@ -1,0 +1,53 @@
+# How the engine is put together
+
+`datafusion-typescript` follows Apache DataFusion 56.0.0 closely: same SQL dialect, types, coercion rules, function
+names, column names, plan text and error text. When a behaviour is in doubt, DataFusion's source and its `sqllogictest`
+suite decide.
+
+| Directory | What is in it |
+| --- | --- |
+| `src/util` | Errors, number/decimal formatting, dates and time zones, loop specialisation |
+| `src/arrow` | Arrow types, `Vector`/`Scalar`/`RecordBatch`, and the kernels: cast, arithmetic, compare, sort, interning, display |
+| `src/functions` | Scalar, higher-order, aggregate, window and table functions, plus signatures and argument coercion |
+| `src/sql` | Lexer, parser (AST) and the SQL-to-logical planner |
+| `src/logical` | Expressions, schemas with table qualifiers, logical plans, type inference |
+| `src/optimizer` | Logical optimizer rules |
+| `src/physical` | Physical planner, expression evaluation and operators (async generators of batches) |
+| `src/datasource` | CSV, JSON, Parquet, Arrow IPC and Avro readers and writers, listing and memory tables |
+| `src/catalog`, `src/session` | Catalogs, `information_schema`, settings, `SessionContext`, `DataFrame` |
+
+## Conventions
+
+- No runtime dependencies. Node >= 22.18 runs the `.ts` sources directly, so only erasable syntax is allowed: no enums,
+  namespaces or parameter properties. Import with the `.ts` extension and use `import type` for types.
+- Strict TypeScript; no `any` in the source.
+- Errors are `DataFusionError`s made by the helpers in `src/util/errors.ts`, worded exactly like DataFusion's.
+- Code ported from Apache DataFusion or arrow-rs says so in a comment at the top of the file.
+
+## Vectors
+
+A `Vector` is one immutable column. How values are stored depends on the type (`storageOf(type)`):
+
+| Types | `data` |
+| --- | --- |
+| Int8..Int32, UInt8..UInt32, Date32, Time32, Float32/64 | the matching typed array |
+| Float16 | `Float32Array` holding rounded values |
+| Boolean | `Uint8Array`, one byte per value |
+| Int64, UInt64, Date64, Time64, Timestamp, Duration, Decimal* (unscaled) | "wide": `Float64Array` while every value is an exact integer below 2^53, otherwise `BigInt64Array`, `BigUint64Array` or `bigint[]` |
+| strings | `string[]` |
+| binary | `Uint8Array[]` |
+| Interval | `IntervalValue[]` (months, days, nanos; DayTime milliseconds are kept in nanos) |
+| lists and maps | `offsets` (n + 1 entries, not necessarily starting at 0) and one child |
+| structs | one child per field |
+| Dictionary, RunEndEncoded | `codes` into `dict` |
+
+`validity` is one byte per slot (1 = valid) or null when nothing is null. **Any** column, whatever its type, may be stored
+as `codes` + `dict` to save work: call `plain()` before touching `data`, or use `get(i)`, which looks through everything.
+
+`get(i)` returns a `Raw`: `null`, `boolean`, `number`, `string`, `Uint8Array`, `IntervalValue`, a child `Vector` for lists
+and maps (a map's elements are key/value structs), an array of field values for structs, a `UnionValue`. Wide values are a
+`number` when safe and a `bigint` otherwise, always normalised with `norm()`, so equal values are `===`.
+
+Build columns with `Vector.from(type, raws)` or `new Vector(type, length, data, validity)`; `Vector.list`, `Vector.struct`.
+
+A `Datum` is a `Vector` or a `Scalar` that stands for every row.
