@@ -261,7 +261,8 @@ const PLACES: Record<string, string> = { a: 'array', b: 'other', x: 'value' };
 
 const registry = new FunctionRegistry();
 const docOf = (d: FunctionDoc | undefined, more = ''): string => {
-  const text = `${d?.description.trim() ?? ''}${more}`.replaceAll('*/', '*\u200b/').split('\n').map((l) => l.trimEnd());
+  // Links between pages of the original's documentation lead nowhere here.
+  const text = `${d?.description.trim() ?? ''}${more}`.replace(/[^.]*\]\((?!https?:)[^)]*\)\./g, '').replaceAll('*/', '*\u200b/').split('\n').map((l) => l.trimEnd());
   while (text.length > 1 && text.at(-1) === '') text.pop();
   const sql = d === undefined ? [] : ['', 'SQL:', '```sql', ...d.syntax.split('\n'), '```'];
   return `/**\n${[...text, ...sql].map((l) => ` * ${l}`.trimEnd()).join('\n')}\n */`;

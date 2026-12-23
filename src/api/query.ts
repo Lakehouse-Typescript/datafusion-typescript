@@ -13,7 +13,7 @@ export type Piped<X> = X extends PromiseLike<DataFrame<infer U>> | DataFrame<inf
 /**
  * A query whose tables and files still have to be looked up: what `sql`, `table` and methods such as `readCsv` give.
  *
- * It has the methods of a `DataFrame`, so steps can follow at once: `ctx.readCsv('orders.csv').filter((o) => o.price.gt(5)).toRows()`.
+ * It has the methods of a `DataFrame`, so steps can follow at once: `ctx.readCsv<{ price: number }>('orders.csv').filter((o) => o.price.gt(5)).toRows()`.
  * Await it for the `DataFrame`, for example to use it several times or to look at its columns. Until then nothing is read.
  */
 export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> {

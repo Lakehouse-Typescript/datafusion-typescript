@@ -1,13 +1,13 @@
 /** Which part of the engine raised an error. Mirrors DataFusion's error variants. */
 export type ErrorCode =
   | 'SQL_PARSE' | 'PLAN' | 'SCHEMA' | 'EXECUTION' | 'ARROW' | 'NOT_IMPLEMENTED' | 'CONFIGURATION' | 'INTERNAL'
-  | 'RESOURCES' | 'IO' | 'EXTERNAL' | 'OPTIMIZER' | 'PARQUET' | 'CANCELLED' | 'SUBSTRAIT';
+  | 'RESOURCES' | 'IO' | 'EXTERNAL' | 'OPTIMIZER' | 'PARQUET' | 'CANCELLED';
 
 const PREFIX: Record<ErrorCode, string> = {
   SQL_PARSE: 'SQL error: ', PLAN: 'Error during planning: ', SCHEMA: 'Schema error: ', EXECUTION: 'Execution error: ',
   ARROW: 'Arrow error: ', NOT_IMPLEMENTED: 'This feature is not implemented: ', CONFIGURATION: 'Invalid or Unsupported Configuration: ',
   INTERNAL: 'Internal error: ', RESOURCES: 'Resources exhausted: ', IO: 'IO error: ', EXTERNAL: 'External error: ', OPTIMIZER: '',
-  PARQUET: 'Parquet error: ', CANCELLED: 'Cancelled: ', SUBSTRAIT: 'Substrait error: ',
+  PARQUET: 'Parquet error: ', CANCELLED: 'Cancelled: ',
 };
 
 /** Every error the engine throws on purpose. `code` is stable and safe to branch on; `detail` is the message without its prefix. */

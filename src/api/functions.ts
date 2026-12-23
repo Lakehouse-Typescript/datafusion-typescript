@@ -1152,8 +1152,6 @@ export const mapValues = <const M extends Expr>(map: M): Expr<(Entry<M>[1] | nul
 export const md5 = <const X extends Bytes>(value: X): Expr<string | Nulls<X>> => call('md5', [value]);
 /**
  * Returns an Arrow struct using the specified name and input expressions pairs.
- * For information on comparing and ordering struct values (including `NULL` handling),
- * see [Comparison and Ordering](struct_coercion.md#comparison-and-ordering).
  *
  * SQL:
  * ```sql
@@ -1184,7 +1182,6 @@ export const nanvl = <const X extends Num, const Y extends Num>(value: X, y: Y):
 export const now = (): Expr<Date> => call('now', []);
 /**
  * Returns _null_ if _expression1_ equals _expression2_; otherwise it returns _expression1_.
- * This can be used to perform the inverse operation of [`coalesce`](#coalesce).
  *
  * SQL:
  * ```sql
@@ -1498,8 +1495,6 @@ export const strpos = <const X extends Text, const Y extends Text>(str: X, subst
  * Returns an Arrow struct using the specified input expressions optionally named.
  * Fields in the returned struct use the optional name or the `cN` naming convention.
  * For example: `c0`, `c1`, `c2`, etc.
- * For information on comparing and ordering struct values (including `NULL` handling),
- * see [Comparison and Ordering](struct_coercion.md#comparison-and-ordering).
  *
  * SQL:
  * ```sql

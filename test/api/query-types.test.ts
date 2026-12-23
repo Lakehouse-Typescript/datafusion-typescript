@@ -1,5 +1,5 @@
 /* Types of frames and queries. Nothing here runs: tsc checks it. */
-import { type Columns, type DataFrame, DataType, type Decimal, type Expr, type Query, type Row, type RowIn, type RowOptions, type SessionContext, and, decimal, defineTable, f, lit, notNull, or, udaf, udf, udwf, when } from '../../src/index.ts';
+import { type Columns, type DataFrame, DataType, type Decimal, type Expr, type Query, type Row, type RowIn, type RowOptions, type SessionContext, and, decimal, defineTable, f, lit, notNull, or, scalarSubquery, udaf, udf, udwf, when } from '../../src/index.ts';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const same = <A, B>(_: Equal<A, B>): void => {};
@@ -33,6 +33,11 @@ export async function frames(): Promise<void> {
   orders.crossJoin(cities);
   // @ts-expect-error types that cannot be compared
   orders.join(cities, { on: (o, c) => o.id.eq(c.country), suffix: '_c' });
+
+  const mean: Expr<number | null> = scalarSubquery(orders.aggregate([], (o) => ({ mean: f.avg(o.price) }))), town: Expr<string | null> = scalarSubquery(cities.select('city'));
+  // @ts-expect-error a text is no number
+  const wrong: Expr<number | null> = scalarSubquery(cities.select('city'));
+  void [mean, town, wrong];
 
   const grouped = later.aggregate('city', (o) => ({ n: f.count(), sum: f.sum(o.price), last: f.max(o.at) }));
   same<RowIn<typeof grouped>, { city: string; n: number; sum: number | null; last: Date | null }>(true);

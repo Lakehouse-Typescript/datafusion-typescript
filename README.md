@@ -86,7 +86,7 @@ console.log(await table.toText());
 ```
 
 A frame describes a query and never changes. `ctx.sql`, `ctx.table` and `ctx.readCsv` have the same methods, so steps can follow at
-once: `ctx.readCsv('orders.csv').filter(…).toRows()`. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
+once: `ctx.readCsv<Order>('orders.csv').filter((o) => o.price.gt(5)).toRows()`. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
 `collect` (Arrow batches), `toArrow` (bytes that `apache-arrow`, Polars, pandas or DuckDB can read) or a loop:
 
 ```ts
@@ -109,7 +109,7 @@ console.log(count);
 
 | SQL type | JavaScript |
 | --- | --- |
-| all integers | `number`; `bigint` for all with `{ integers: 'bigint' }` |
+| all integers | `number`; with `{ integers: 'bigint' }`, those of 64 bits are `bigint` |
 | `FLOAT`, `DOUBLE` | `number` |
 | `DECIMAL` | exact text such as `'12.50'`; other choices with `{ decimals: … }` |
 | `VARCHAR`, `BYTEA`, `BOOLEAN` | `string`, `Uint8Array`, `boolean` |
@@ -163,7 +163,8 @@ aggregates that need more than the limit move data to temporary files. Every err
 `await ctx.close()` stops the queries of a session. Where your code is compiled, `await using ctx = new SessionContext()` does it at
 the end of the block; Node.js 22 cannot run that syntax by itself.
 
-`new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark.
+`new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark. They are strict about types: `date_add` takes
+an `INT`, so write `date_add(day, 3::int)`.
 
 ## Threads
 
@@ -171,7 +172,7 @@ the end of the block; Node.js 22 cannot run that syntax by itself.
 import { SessionContext } from 'datafusion-typescript';
 
 const ctx = new SessionContext({ threads: 4 }); // or 'auto', for one per core
-const [row] = await ctx.sql('SELECT count(*) AS n FROM generate_series(1, 10) a, generate_series(1, 10) b').toRows();
+const row = await ctx.sql<{ n: number }>('SELECT count(*) AS n FROM generate_series(1, 10) a, generate_series(1, 10) b').first();
 console.log(row?.n); // 100
 await ctx.close();
 ```
@@ -194,6 +195,8 @@ It has the options and commands of `datafusion-cli`. The installed command is ca
 
 ## More
 
+- The [guide](docs/GUIDE.md) explains how things fit together, and the [API reference](docs/API.md) lists every method, function,
+  option and setting.
 - `datafusion-typescript/arrow` has columns, types, casts and other functions on Arrow data, and Arrow's file format.
 - `datafusion-typescript/files` reads and writes Parquet, CSV, JSON, Avro and Arrow files without a session.
 - `datafusion-typescript/engine` has plans, operators and catalogs for those who extend the engine.

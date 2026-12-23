@@ -57,6 +57,7 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "slt": "node test/slt/run.ts",
     "wasm": "node scripts/wasm.ts",
+    "reference": "node scripts/reference.ts",
     "prepack": "npm run build"
   },
   "devDependencies": {

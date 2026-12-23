@@ -180,6 +180,7 @@ export class Expr<out T = any> {
   isNotDistinctFrom<V>(this: Expr<V>, other: Operand<V> | null): Expr<boolean> { return this.op('IS NOT DISTINCT FROM', other); }
   /** From `low` to `high`, both included. */
   between<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, false, toNode(low), toNode(high))); }
+  /** Less than `low` or more than `high`. */
   notBetween<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, true, toNode(low), toNode(high))); }
   /** Whether the value is in a list, or in the only column of a query. */
   in<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, false); }
@@ -188,10 +189,13 @@ export class Expr<out T = any> {
   private member(v: readonly unknown[] | Subquery, negated: boolean): Expr<boolean | null> {
     return new Expr(Array.isArray(v) ? new InListExpr(this.node, v.map(toNode), negated) : new InSubqueryExpr(this.node, new SubqueryPlan(planOf(v as Subquery)), negated));
   }
+  /** True for null. Comparing with null by `eq` does not find nulls. */
   isNull(): Expr<boolean> { return this.is('isNull'); }
+  /** True for any value but null. */
   isNotNull(): Expr<boolean> { return this.is('isNotNull'); }
   /** True for true, false for false and null. */
   isTrue(): Expr<boolean> { return this.is('isTrue'); }
+  /** True for false, false for true and null. */
   isFalse(): Expr<boolean> { return this.is('isFalse'); }
 
   // ---- logic ----
@@ -220,10 +224,15 @@ export class Expr<out T = any> {
   mod<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('%', other); }
   /** The value with the other sign. */
   neg<V extends Numeric | Interval>(this: Expr<V>): Expr<V> { return new Expr<V>(new UnaryExpr('negative', this.node)); }
+  /** `&`: the bits that both whole numbers have. */
   bitAnd<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('&', other); }
+  /** `|`: the bits that at least one of the whole numbers has. */
   bitOr<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('|', other); }
+  /** The bits that just one of the whole numbers has. */
   bitXor<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('BIT_XOR', other); }
+  /** `<<`: moves the bits to the left, which doubles the value each time. */
   shiftLeft<V extends number | null, const U extends number | Expr<number | null>>(this: Expr<V>, bits: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('<<', bits); }
+  /** `>>`: moves the bits to the right, which halves the value each time. */
   shiftRight<V extends number | null, const U extends number | Expr<number | null>>(this: Expr<V>, bits: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('>>', bits); }
 
   // ---- text ----
@@ -231,9 +240,11 @@ export class Expr<out T = any> {
   concat<V extends string | readonly unknown[] | null, const U extends string | number | Expr>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('||', other); }
   /** `%` stands for any text and `_` for one character. */
   like<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, false, options.escape); }
+  /** True where `like` is false. */
   notLike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, false, options.escape); }
   /** `like` without regard to upper and lower case. */
   ilike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, true, options.escape); }
+  /** True where `ilike` is false. */
   notIlike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, true, options.escape); }
   private matches(p: unknown, negated: boolean, ignoreCase: boolean, escape: string | undefined): Expr { return new Expr(new LikeExpr(this.node, toNode(p), negated, escape ?? null, ignoreCase)); }
 
@@ -362,8 +373,12 @@ export const and = (...conditions: Conditions): Expr<boolean | null> => combined
 export const or = (...conditions: Conditions): Expr<boolean | null> => combined('OR', conditions);
 /** Whether a query has any rows. */
 export const exists = (query: Subquery): Expr<boolean> => new Expr(new ExistsExpr(new SubqueryPlan(planOf(query)), false));
+/** The type of the columns of a query, all together. */
+type InColumns<Q> = Q extends { readonly rowType: Typed<infer T> } ? (string extends keyof T ? any : T[keyof T]) : any;
 /** The only value of a query that gives one row with one column. Null if it gives no row. */
-export const scalarSubquery = <T = unknown>(query: Subquery): Expr<T | null> => new Expr(new ScalarSubqueryExpr(new SubqueryPlan(planOf(query))));
+export function scalarSubquery<const Q extends Subquery>(query: Q): Expr<InColumns<Q> | null>;
+export function scalarSubquery<T>(query: Subquery): Expr<T | null>;
+export function scalarSubquery(query: Subquery): Expr { return new Expr(new ScalarSubqueryExpr(new SubqueryPlan(planOf(query)))); }
 /** Whether an expression contains an aggregate that is not part of a window. */
 export function hasAggregate(e: Node): boolean { let found = false; walk(e, (x) => { if (x.kind === 'aggregate') found = true; return !found; }); return found; }
 export { exprKey };

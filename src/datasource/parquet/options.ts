@@ -113,8 +113,8 @@ const COLUMN_SETTINGS: Record<string, (o: Mutable<ColumnWriteOptions>, v: string
   bloom_filter_ndv: (o, v) => { o.bloomFilterNdv = parseSize(v); },
 };
 const FILE_SETTINGS: Record<string, (o: Mutable<ParquetWriteOptions>, v: string) => void> = {
-  encoding: COLUMN_SETTINGS.encoding!, dictionary_enabled: COLUMN_SETTINGS.dictionary_enabled!, compression: COLUMN_SETTINGS.compression!, bloom_filter_fpp: COLUMN_SETTINGS.bloom_filter_fpp!, bloom_filter_ndv: COLUMN_SETTINGS.bloom_filter_ndv!,
-  bloom_filter_on_write: COLUMN_SETTINGS.bloom_filter_enabled!,
+  encoding: COLUMN_SETTINGS['encoding']!, dictionary_enabled: COLUMN_SETTINGS['dictionary_enabled']!, compression: COLUMN_SETTINGS['compression']!, bloom_filter_fpp: COLUMN_SETTINGS['bloom_filter_fpp']!, bloom_filter_ndv: COLUMN_SETTINGS['bloom_filter_ndv']!,
+  bloom_filter_on_write: COLUMN_SETTINGS['bloom_filter_enabled']!,
   statistics_enabled: (o, v) => { const s = v.toLowerCase(); if (!isLevel(s)) throw configErr(`Invalid parquet statistics setting: ${v}. Expected one of: none, chunk, page`); o.statisticsEnabled = s; },
   data_pagesize_limit: (o, v) => { o.dataPageSizeLimit = parseSize(v); },
   write_batch_size: (o, v) => { o.writeBatchSize = parseSize(v); },

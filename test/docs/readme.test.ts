@@ -23,7 +23,7 @@ async function compiles(folder: string): Promise<void> {
   const at = join(dir, folder);
   symlinkSync(join(root, 'node_modules'), join(at, 'node_modules'));
   writeFileSync(join(at, 'package.json'), '{"type":"module"}');
-  writeFileSync(join(at, 'tsconfig.json'), JSON.stringify({ extends: join(root, 'tsconfig.json'), compilerOptions: { rootDir: '/', noEmit: true, rewriteRelativeImportExtensions: false, types: ['node'] }, include: ['*.ts'] }));
+  writeFileSync(join(at, 'tsconfig.json'), JSON.stringify({ extends: join(root, 'tsconfig.json'), compilerOptions: { rootDir: '/', noEmit: true, rewriteRelativeImportExtensions: false, noPropertyAccessFromIndexSignature: true, types: ['node'] }, include: ['*.ts'] }));
   const { stdout } = await run(join(root, 'node_modules', '.bin', 'tsc'), ['-p', at, '--pretty', 'false']).catch((e: { stdout: string }) => e);
   assert.equal(stdout, '');
 }
