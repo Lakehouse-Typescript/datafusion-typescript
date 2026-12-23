@@ -24,10 +24,10 @@ export const applyGuarantees = (e: Expr, g: Guarantees): Expr => (g.size === 0 ?
     case 'binary': {
       const range = (y: Expr): NullableInterval | null => known(y) ?? (y.kind === 'literal' ? NullableInterval.point(y.value) : null);
       const l = range(x.left), r = l && range(x.right), v = l && r && l.applyOperator(x.op, r);
-      return v?.isTrue ? boolLit(true) : v?.isFalse ? boolLit(false) : x;
+      return v?.equals(NullableInterval.TRUE) ? boolLit(true) : v?.equals(NullableInterval.FALSE) ? boolLit(false) : x;
     }
     case 'inList': {
-      const v = known(x.expr), list = v === null ? x.list : x.list.filter((y) => y.kind !== 'literal' || !v.contains(NullableInterval.point(y.value)).isFalse);
+      const v = known(x.expr), list = v === null ? x.list : x.list.filter((y) => y.kind !== 'literal' || !v.contains(NullableInterval.point(y.value)).equals(NullableInterval.FALSE));
       return list.length === x.list.length ? x : new InListExpr(x.expr, list, x.negated);
     }
     default: return x;

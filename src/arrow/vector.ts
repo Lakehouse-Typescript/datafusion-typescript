@@ -535,9 +535,9 @@ export function encodeAs(type: DT, v0: Vector): Vector {
   const seen = new Map<Raw, number>();
   for (let i = 0; i < n; i++) {
     if (!v.isValid(i)) continue;
-    const x = v.get(i);
-    let c = seen.get(x);
-    if (c === undefined) { c = first.length; seen.set(x, c); first.push(i); }
+    const x = v.get(i), key = Object.is(x, -0) ? '-0' : x;
+    let c = seen.get(key);
+    if (c === undefined) { c = first.length; seen.set(key, c); first.push(i); }
     codes[i] = c;
   }
   const dict = v.take(Int32Array.from(first)).withValidity(null);

@@ -1,9 +1,10 @@
 // Ported from Apache DataFusion (Apache-2.0).
 import { randomUUID } from 'node:crypto';
-import { DataType as D, type DataType, Field, isBinary, isString } from '../arrow/datatype.ts';
-import { stringCoercion } from '../arrow/coercion.ts';
+import { DataType as D, type DataType, Field, isBinary, isString, typeEquals } from '../arrow/datatype.ts';
+import { binaryToString, stringCoercion } from '../arrow/coercion.ts';
 import { EMPTY_BYTES, Scalar, Vector, allocNum, encodeAs, storageOf, type Datum, type Raw } from '../arrow/vector.ts';
-import { execErr, planErr } from '../util/errors.ts';
+import { LikeExpr, LiteralExpr, ScalarFnExpr, exprEquals, scalarText, type Expr } from '../logical/expr.ts';
+import { execErr, internalErr, planErr } from '../util/errors.ts';
 import { allScalar } from './kernels.ts';
 import { exactly, implicitly, native, sig, signature, type TypeSignature } from './signature.ts';
 import type { CallContext, FunctionDoc, ReturnArgs, ScalarFunction } from './types.ts';
@@ -130,6 +131,7 @@ export interface TextDef {
   readonly returnField?: (args: ReturnArgs) => Field;
   readonly bind: Bind;
   readonly check?: 'constants';
+  readonly simplify?: NonNullable<ScalarFunction['simplify']>;
   readonly doc: Omit<FunctionDoc, 'section'>;
 }
 /** Builds an immutable function that maps its first argument, prepared with the others. */
@@ -137,7 +139,7 @@ export function textFunction(name: string, d: TextDef): ScalarFunction {
   return {
     name, ...(d.aliases ? { aliases: d.aliases } : {}), signature: signature(d.types, 'immutable', d.names),
     returnType: (a) => d.returns(a.types), ...(d.returnField ? { returnField: d.returnField } : {}),
-    invoke: (args, ctx) => mapBound(args, ctx, d.bind, d.check),
+    invoke: (args, ctx) => mapBound(args, ctx, d.bind, d.check), ...(d.simplify ? { simplify: d.simplify } : {}),
     doc: { ...d.doc, section: STRING_SECTION },
   };
 }
@@ -265,6 +267,39 @@ function concatTypes(types: readonly DataType[]): DataType[] {
     : has('Utf8View') ? D.Utf8View : has('LargeUtf8') ? D.LargeUtf8 : D.Utf8;
   return types.map(() => t);
 }
+/** Joins neighbouring constants of a list with `sep` between them, and leaves out nulls. */
+function mergeConstants(args: readonly Expr[], sep: string, type: DataType): Expr[] {
+  const out: Expr[] = [];
+  let run: string | null = null;
+  const flush = (): void => { if (run !== null && (run !== '' || sep !== '')) out.push(new LiteralExpr(new Scalar(type, run))); run = null; };
+  for (const a of args) {
+    if (a.kind !== 'literal') { flush(); out.push(a); continue; }
+    if (!isString(a.value.type)) throw internalErr(`The scalar ${scalarText(a.value)} should be casted to string type during the type coercion.`);
+    if (!a.value.isNull) run = run === null ? (a.value.value as string) : run + sep + (a.value.value as string);
+  }
+  flush();
+  return out;
+}
+const sameArgs = (a: readonly Expr[], b: readonly Expr[]): boolean => a.length === b.length && a.every((x, i) => exprEquals(x, b[i]!));
+const constantTypes = (args: readonly Expr[]): DataType[] => args.flatMap((a) => (a.kind === 'literal' ? [a.value.type] : []));
+function simplerConcat(args: readonly Expr[]): Expr | null {
+  const types = constantTypes(args);
+  if (types.length === 0 || types.some(isBinary)) return null;
+  const merged = mergeConstants(args, '', concatTypes(types)[0]!);
+  return sameArgs(args, merged) ? null : new ScalarFnExpr(CONCAT, merged);
+}
+function simplerConcatWs(sep: Expr, args: readonly Expr[]): Expr | null {
+  if (sep.kind !== 'literal' || isBinary(sep.value.type)) {
+    const known = args.filter((a) => !(a.kind === 'literal' && a.value.isNull));
+    return known.length === args.length ? null : new ScalarFnExpr(CONCAT_WS, [sep, ...known]);
+  }
+  const { type, value } = sep.value;
+  if (!isString(type)) throw internalErr(`The scalar ${scalarText(sep.value)} should be casted to string type during the type coercion.`);
+  if (value === null) return new LiteralExpr(Scalar.null(type));
+  if (value === '') return simplerConcat(args) ?? new ScalarFnExpr(CONCAT, args);
+  const merged = mergeConstants(args, value as string, type);
+  return sameArgs(args, merged) ? null : new ScalarFnExpr(CONCAT_WS, [sep, ...merged]);
+}
 function joinBytes(parts: readonly Uint8Array[], sep: Uint8Array): Uint8Array {
   let n = sep.length * Math.max(0, parts.length - 1);
   for (const p of parts) n += p.length;
@@ -321,6 +356,22 @@ const overlay = (characters: string, position: Int, length: Int = charCount(char
 };
 const OVERLAY = (['Utf8View', 'Utf8', 'LargeUtf8'] as const).map((k) => D[k]);
 
+const CONCAT: ScalarFunction = {
+  name: 'concat', signature: signature(sig.userDefined),
+  coerceTypes(types) { if (types.length === 0) throw planErr('concat does not support zero arguments'); return concatTypes(types); },
+  returnType: (a) => a.types[0]!,
+  simplify: simplerConcat,
+  invoke: (args, ctx) => concatWith(new Scalar(ctx.returnType, storageOf(ctx.returnType) === 'bin' ? EMPTY_BYTES : ''), args, ctx),
+  doc: { description: 'Joins its arguments into one string. Nulls are skipped.', syntax: 'concat(str[, ..., str_n])', example: "concat('data', 'f', 'us', 'ion') = 'datafusion'", section: STRING_SECTION },
+};
+const CONCAT_WS: ScalarFunction = {
+  name: 'concat_ws', signature: signature(sig.userDefined),
+  coerceTypes(types) { if (types.length < 2) throw planErr(`concat_ws expects at least 2 arguments, got ${types.length}`); return concatTypes(types); },
+  returnType: (a) => a.types[0]!,
+  simplify: ([sep, ...args]) => simplerConcatWs(sep!, args),
+  invoke: ([sep, ...args], ctx) => concatWith(sep!, args, ctx),
+  doc: { description: 'Joins strings with a separator between them. Nulls are skipped, and a null separator gives null.', syntax: 'concat_ws(separator, str[, ..., str_n])', example: "concat_ws('_', 'data', 'fusion') = 'data_fusion'", section: STRING_SECTION },
+};
 export const stringFunctions: readonly ScalarFunction[] = [
   textFunction('ascii', {
     types: sig.coercible(STR_DICT), returns: (t) => mapLeaf(t[0]!, () => D.Int32), bind: () => (s: string) => s.codePointAt(0) ?? 0,
@@ -339,20 +390,8 @@ export const stringFunctions: readonly ScalarFunction[] = [
     }),
     doc: { description: 'Gives the character with the given Unicode code point.', syntax: 'chr(expression)', example: "chr(128640) = '🚀'", section: STRING_SECTION },
   },
-  {
-    name: 'concat', signature: signature(sig.userDefined),
-    coerceTypes(types) { if (types.length === 0) throw planErr('concat does not support zero arguments'); return concatTypes(types); },
-    returnType: (a) => a.types[0]!,
-    invoke: (args, ctx) => concatWith(new Scalar(ctx.returnType, storageOf(ctx.returnType) === 'bin' ? EMPTY_BYTES : ''), args, ctx),
-    doc: { description: 'Joins its arguments into one string. Nulls are skipped.', syntax: 'concat(str[, ..., str_n])', example: "concat('data', 'f', 'us', 'ion') = 'datafusion'", section: STRING_SECTION },
-  },
-  {
-    name: 'concat_ws', signature: signature(sig.userDefined),
-    coerceTypes(types) { if (types.length < 2) throw planErr(`concat_ws expects at least 2 arguments, got ${types.length}`); return concatTypes(types); },
-    returnType: (a) => a.types[0]!,
-    invoke: ([sep, ...args], ctx) => concatWith(sep!, args, ctx),
-    doc: { description: 'Joins strings with a separator between them. Nulls are skipped, and a null separator gives null.', syntax: 'concat_ws(separator, str[, ..., str_n])', example: "concat_ws('_', 'data', 'fusion') = 'data_fusion'", section: STRING_SECTION },
-  },
+  CONCAT,
+  CONCAT_WS,
   textFunction('contains', {
     types: sig.coercible(STR, STR), returns: bool, bind: (find: string) => (s: string) => s.includes(find),
     doc: { description: 'Tests whether a string contains another. Letter case matters.', syntax: 'contains(str, search_str)', example: "contains('the quick brown fox', 'row') = true" },
@@ -397,6 +436,13 @@ export const stringFunctions: readonly ScalarFunction[] = [
   }),
   textFunction('starts_with', {
     types: sig.coercible(STR, STR), returns: bool, bind: (find: string) => (s: string) => s.startsWith(find),
+    /** LIKE can be decided from the smallest and largest value of a column. */
+    simplify([s, find], info) {
+      if (find!.kind !== 'literal' || !isString(find!.value.type) || find!.value.isNull) return null;
+      const pattern = new LiteralExpr(Scalar.utf8(`${(find!.value.value as string).replace(/[\\%_]/g, '\\$&')}%`)), from = info.typeOf(s!);
+      const t = stringCoercion(from, D.Utf8) ?? binaryToString(from, D.Utf8);
+      return t === null ? null : new LikeExpr(typeEquals(from, t) ? s! : s!.cast(t), t.kind === 'Utf8' ? pattern : pattern.cast(t), false, null, false);
+    },
     doc: { description: 'Tests whether a string starts with another.', syntax: 'starts_with(str, substr)', example: "starts_with('datafusion', 'data') = true" },
   }),
   {

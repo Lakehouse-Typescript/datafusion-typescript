@@ -4,7 +4,7 @@ import { castVector, type CastOptions } from '../arrow/cast.ts';
 import { canCast, tryTypeUnionResolution, typeUnionResolution } from '../arrow/coercion.ts';
 import { cmpRaw, cmpStr } from '../arrow/compare.ts';
 import { DEFAULT_FORMAT } from '../arrow/display.ts';
-import { KeyTable, keyText } from '../arrow/intern.ts';
+import { KeyTable, exactText, hasNegZero, keyText, withoutNegZero } from '../arrow/intern.ts';
 import { addInterval } from '../arrow/arith.ts';
 import { Scalar, Vector, concat, elementField, isBig, storageOf, toVector, type Datum, type NumData, type Raw } from '../arrow/vector.ts';
 import { InListExpr, LiteralExpr, exprEquals, isVolatile } from '../logical/expr.ts';
@@ -49,11 +49,7 @@ function copyRow(l: Lists, i: number, out: Int32Array, at: number): number { for
 
 // ------------------------------------------------------------------------------------------------------------- equality
 
-/** Like `keyText`, but tells -0 from 0 as Arrow's own equality does. */
-export const exactText = (v: Raw): string =>
-  Object.is(v, -0) ? '-0,' : v instanceof Vector ? `[${v.length}:${Array.from(v, exactText).join('')}` : Array.isArray(v) ? `{${v.map(exactText).join('')}` : keyText(v);
 const texts = (v: Vector, key: (x: Raw) => string): string[] => { const out = new Array<string>(v.length); for (let i = 0; i < v.length; i++) out[i] = key(v.get(i)); return out; };
-function hasNegZero(v: Vector): boolean { const d = v.data as NumData; for (let i = 0; i < d.length; i++) if (d[i] === 0 && Object.is(d[i], -0)) return true; return false; }
 /** Marks elements equal to their row's needle. Must not refer to anything outside: every storage kind gets its own copy. */
 const matchLoop = perKey((src: ArrayLike<unknown>, ok: Uint8Array | null, want: ArrayLike<unknown>, wantOk: Uint8Array | null, step: number, start: Int32Array, end: Int32Array, float: boolean, out: Uint8Array): void => {
   let k = 0;
@@ -87,14 +83,6 @@ function matchesExactly(l: Lists, needle: Datum, op: string): Uint8Array {
   return out;
 }
 
-/** The same values with every -0 turned into 0. */
-function withoutNegZero(v: Vector): Vector {
-  if (v.codes !== null) { const d = withoutNegZero(v.dict!); return d === v.dict ? v : Vector.encoded(v.type, v.codes, d, v.validity); }
-  if (isFloat(v.type)) return hasNegZero(v) ? new Vector(v.type, v.length, (v.data as Float64Array).map((x) => x + 0), v.validity) : v;
-  if (v.children.length === 0 || v.type.kind === 'Union') return v;
-  const kids = v.children.map(withoutNegZero);
-  return kids.every((k, i) => k === v.children[i]) ? v : new Vector(v.type, v.length, v.data, v.validity, v.offsets, kids);
-}
 /** Values whose `KeyTable` ids agree exactly when Arrow's row format does: -0 differs from 0. */
 export function exactKeys(vs: Vector[]): Vector[] {
   const ps = vs.map((v) => v.plain());
@@ -250,6 +238,9 @@ const arrayRepeat = fn('array_repeat', ['list_repeat'], sig.coercible(exactly('A
   invoke: kernel(([e, c], n, ctx) => {
     const [v, step] = column(e!), count = reader(c!), offsets = new Int32Array(n + 1), valid = new Uint8Array(n), inner = isPlainList(v.type) ? lists(v, v.length) : null;
     let total = 0, leaves = 0;
+    for (let i = 0; i < n; i++) total += Math.max(0, Number(count(i)));
+    if (total > 18446744073709551615) throw execErr('array_repeat: total repeated values overflowed usize');
+    total = 0;
     for (let i = 0; i < n; i++) {
       const k = count(i) as number | bigint | null;
       if (k !== null) {

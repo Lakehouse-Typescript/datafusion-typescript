@@ -612,6 +612,8 @@ export class IpcFileReader {
     return guard(() => new IpcFileReader(source, FbTable.root(footer), size));
   }
   get numBatches(): number { return this.blocks.length; }
+  /** Where a batch begins in the file. */
+  offset(i: number): number { return this.blocks[i]![0]; }
 
   private async message([offset, meta, body]: [number, number, number], kind: number): Promise<{ header: FbTable | null; version: number; start: number; size: number }> {
     const { source } = this;

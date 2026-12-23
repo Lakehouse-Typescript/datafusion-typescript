@@ -3,6 +3,7 @@
  * that estimates agree. 64-bit words are pairs of 32-bit halves, which is much faster than bigints.
  * Ported from foldhash (Zlib license, Copyright (c) 2024 Orson Peters) and Apache DataFusion (Apache-2.0).
  */
+import type { UnionType } from '../../arrow/datatype.ts';
 import { Vector, storageOf, type NumData } from '../../arrow/vector.ts';
 import { f16ToBits } from '../../util/num.ts';
 import type { IntervalValue } from '../../util/time.ts';
@@ -181,6 +182,21 @@ export function hashColumn(v: Vector, lo: Int32Array, hi: Int32Array, rehash = f
       const cl = new Int32Array(n), ch = new Int32Array(n);
       v.children.forEach((c, k) => hashColumn(c, cl, ch, k > 0));
       for (let i = 0; i < n; i++) if (valid === null || valid[i] === 1) { combine(rehash ? lo[i]! : 0, rehash ? hi[i]! : 0, cl[i]!, ch[i]!); lo[i] = L; hi[i] = H; }
+      return;
+    }
+    case 'union': {
+      // Only the slot in use counts, not which member it belongs to.
+      const ids = v.data as Int8Array, members = (t as UnionType).fields.map(([id], k) => {
+        const m = v.children[k]!.length, cl = new Int32Array(m), ch = new Int32Array(m);
+        hashColumn(v.children[k]!, cl, ch);
+        return { id, cl, ch };
+      });
+      for (const { id, cl, ch } of members) for (let i = 0; i < n; i++) {
+        if (ids[i] !== id) continue;
+        const at = v.offsets === null ? i : v.offsets[i]!;
+        combine(rehash ? lo[i]! : 0, rehash ? hi[i]! : 0, cl[at]!, ch[at]!);
+        lo[i] = L; hi[i] = H;
+      }
       return;
     }
     case 'list': {

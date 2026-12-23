@@ -282,15 +282,6 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
     }, fail);
     case 'Time32': case 'Time64': { const ns = TICK_NS[t.unit]; return each(v, t, opts, (x) => { const r = parseTime(x as string); if (r !== null) return norm(r / ns); const i = parseInteger(x as string); return i === null || !fitsInt(t.kind === 'Time32' ? D.Int32 : D.Int64, i) ? undefined : i; }, fail); }
     case 'Timestamp': return each(v, t, opts, (x) => norm(textToTicks(x as string, t.unit, t.tz)), fail);
-    case 'Duration': return each(v, t, opts, (x) => {
-      const r = parseInteger(x as string);
-      if (r !== null) return fitsInt(D.Int64, r) ? r : undefined;
-      let iv: IntervalValue;
-      try { iv = parseInterval(x as string, t.unit); } catch { return undefined; }
-      if (iv.months !== 0) { if (opts.safe) return undefined; throw arrowErr('Compute error: Cannot convert interval containing non-zero months to duration'); }
-      const ns = BigInt(iv.days) * NS_PER_DAY + iv.nanos;
-      return ns > I64_MAX || ns < I64_MIN ? undefined : norm(ns / TICK_NS[t.unit]);
-    }, fail);
     case 'Interval': return each(v, t, opts, (x) => {
       const iv = parseInterval(x as string, t.unit === 'YearMonth' ? 'Year' : t.unit === 'DayTime' ? 'Day' : 'Month');
       if (t.unit === 'MonthDayNano') return iv;

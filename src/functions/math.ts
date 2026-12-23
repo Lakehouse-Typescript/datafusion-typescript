@@ -10,8 +10,9 @@ import { CastExpr, LiteralExpr, type Expr } from '../logical/expr.ts';
 import { I64_MAX, f16round, norm, pow10, pow10n } from '../util/num.ts';
 import { computeErr, execErr, notImpl, planErr } from '../util/errors.ts';
 import { cls, perKey } from '../util/specialize.ts';
+import { awayFromZero, constant, curveOrder, increasing, increasingInFirst, logOrder, stepOrder } from './ordering.ts';
 import { exactly, implicitly, native, sig, signature, type Signature } from './signature.ts';
-import type { CallContext, FunctionDoc, ReturnArgs, ScalarFunction } from './types.ts';
+import type { CallContext, FunctionDoc, Preimage, ReturnArgs, ScalarFunction, SimplifyInfo } from './types.ts';
 
 const doc = (description: string, syntax: string, example?: string): FunctionDoc => ({ description, syntax, section: 'Math Functions', ...(example ? { example } : {}) });
 
@@ -77,8 +78,9 @@ const roundAway = (v: number): number => { const t = Math.trunc(v), d = v - t; r
 const floatSig = signature(sig.uniform(1, D.Float64, D.Float32));
 const floatType = (a: ReturnArgs): DataType => (a.types[0]!.kind === 'Float32' ? D.Float32 : D.Float64);
 function unary(name: string, description: string, f: (x: number) => number, single: (x: number) => number = f): ScalarFunction {
+  const ordering = curveOrder(name);
   return {
-    name, signature: floatSig, returnType: floatType, doc: doc(description, `${name}(numeric_expression)`),
+    name, ...(ordering && { ordering }), strict: true, signature: floatSig, returnType: floatType, doc: doc(description, `${name}(numeric_expression)`),
     invoke: ([x], ctx) => (ctx.returnType.kind === 'Float32' ? each(name, x!, ctx.returnType, single) : each(name, x!, ctx.returnType, f)),
   };
 }
@@ -88,7 +90,7 @@ const DEG = 180 / Math.PI, RAD = Math.PI / 180, DEG32 = Math.fround(57.295779513
 const atanh = (x: number): number => 0.5 * Math.log1p((2 * x) / (1 - x));
 
 const sqrt: ScalarFunction = {
-  name: 'sqrt', signature: floatSig, returnType: floatType, doc: doc('Returns the square root of a number.', 'sqrt(numeric_expression)'),
+  name: 'sqrt', ordering: curveOrder('sqrt')!, strict: true, signature: floatSig, returnType: floatType, doc: doc('Returns the square root of a number.', 'sqrt(numeric_expression)'),
   invoke([x], ctx) {
     const d = x instanceof Vector ? x.plain() : x!;
     const fail = (): Error => execErr('cannot take square root of a negative number');
@@ -98,7 +100,7 @@ const sqrt: ScalarFunction = {
   },
 };
 const atan2: ScalarFunction = {
-  name: 'atan2', signature: signature(sig.uniform(2, D.Float64, D.Float32)), returnType: floatType,
+  name: 'atan2', strict: true, signature: signature(sig.uniform(2, D.Float64, D.Float32)), returnType: floatType,
   doc: doc('Returns the arc tangent or inverse tangent of `expression_y / expression_x`.', 'atan2(expression_y, expression_x)'),
   invoke: ([y, x], ctx) => each2('atan2', y!, x!, ctx.n, ctx.returnType, Math.atan2),
 };
@@ -106,7 +108,7 @@ const atan2: ScalarFunction = {
 // ----------------------------------------------------------------------------------------------- abs, ceil, floor
 
 const abs: ScalarFunction = {
-  name: 'abs', signature: signature(sig.numeric(1)), returnType: (a) => a.types[0]!,
+  name: 'abs', ordering: awayFromZero, strict: true, signature: signature(sig.numeric(1)), returnType: (a) => a.types[0]!,
   doc: doc('Returns the absolute value of a number.', 'abs(numeric_expression)', '> SELECT abs(-5);\n5'),
   invoke([x], ctx) {
     const t = ctx.returnType, d = x!;
@@ -132,14 +134,31 @@ const abs: ScalarFunction = {
 };
 
 const floorCeilSig = signature(sig.oneOf(sig.coercible(exactly('Decimal')), sig.uniform(1, D.Float64, D.Float32)));
-function floorCeilType({ types: [t] }: ReturnArgs): DataType {
+function floorCeilType({ types: [t] }: Pick<ReturnArgs, 'types'>): DataType {
   if (isNull(t!)) return D.Float64;
   return isDecimal(t!) && t.scale > 0 ? { kind: t.kind, precision: Math.min(Math.max(t.precision - t.scale + 1, 1), DECIMAL_MAX[t.kind]), scale: 0 } : t!;
+}
+/** `floor(x) = 3` holds for `3 <= x < 4`. */
+function floorPreimage([x]: readonly Expr[], constant: Expr, info: SimplifyInfo): Preimage | null {
+  if (constant.kind !== 'literal' || constant.value.isNull) return null;
+  const { type: t, value } = constant.value;
+  const range = (type: DataType, lower: Raw, upper: Raw): Preimage => ({ arg: x!, lower: new Scalar(type, lower), upper: new Scalar(type, upper) });
+  if (t.kind === 'Float32' || t.kind === 'Float64') {
+    const n = value as number, next = t.kind === 'Float32' ? Math.fround(n + 1) : n + 1;
+    return Number.isInteger(n) && next > n ? range(t, n, next) : null;
+  }
+  if (!isDecimal(t)) return null;
+  const to = info.typeOf(x!);
+  if (to.kind !== t.kind || !isDecimal(to) || to.scale < 0) return null;
+  const n = BigInt(value as number), unit = pow10(Math.abs(t.scale)), one = pow10(to.scale), max = pow10(to.precision) - 1n;
+  if (t.scale > 0 && n % unit !== 0n) return null;
+  const lower = (t.scale > 0 ? n / unit : n * unit) * one, upper = lower + one;
+  return one > max || lower > max || lower < -max || (to.kind === 'Decimal128' && upper >= 1n << 127n) ? null : range(to, norm(lower), norm(upper));
 }
 function floorCeil(name: 'floor' | 'ceil', description: string): ScalarFunction {
   const up = name === 'ceil', f = up ? Math.ceil : Math.floor;
   return {
-    name, signature: floorCeilSig, returnType: floorCeilType, doc: doc(description, `${name}(numeric_expression)`),
+    name, ordering: stepOrder((t) => floorCeilType({ types: [t] })), strict: true, signature: floorCeilSig, returnType: floorCeilType, doc: doc(description, `${name}(numeric_expression)`),
     invoke([x], ctx) {
       const d = x!, t = d.type, out = ctx.returnType;
       if (!isDecimal(t)) return each(name, d, out, f);
@@ -154,6 +173,7 @@ function floorCeil(name: 'floor' | 'ceil', description: string): ScalarFunction 
       const m = pow10(t.scale), src = v.big();
       return mapWide(out, v.length, v.validity, (i) => { const a = src[i]!, q = a / m, r = a % m; return up ? (r > 0n ? q + 1n : q) : r < 0n ? q - 1n : q; });
     },
+    ...(up ? {} : { preimage: floorPreimage }),
   };
 }
 
@@ -162,7 +182,7 @@ function floorCeil(name: 'floor' | 'ceil', description: string): ScalarFunction 
 const FACTORIALS: (number | bigint)[] = [1];
 for (let i = 1; i <= 20; i++) FACTORIALS.push(norm(BigInt(FACTORIALS[i - 1]!) * BigInt(i)));
 const factorial: ScalarFunction = {
-  name: 'factorial', signature: signature(sig.uniform(1, D.Int64)), returnType: () => D.Int64,
+  name: 'factorial', ordering: increasing, strict: true, signature: signature(sig.uniform(1, D.Int64)), returnType: () => D.Int64,
   doc: doc('Factorial of a non-negative integer. Errors if the argument is negative or the result overflows.', 'factorial(numeric_expression)'),
   invoke([x], ctx) {
     const f = (n: number | bigint): number | bigint => {
@@ -182,7 +202,7 @@ const absBig = (v: number | bigint): bigint => { const b = BigInt(v); return b <
 const nativeMax = (t: DataType): bigint => (isDecimal(t) ? decimalLimit(t) : I64_MAX);
 function divisorFn(name: 'gcd' | 'lcm', description: string, f: (a: number | bigint, b: number | bigint, max: bigint, decimal: boolean) => number | bigint): ScalarFunction {
   return {
-    name, signature: signature(sig.userDefined), returnType: (a) => a.types[0]!, doc: doc(description, `${name}(expression_x, expression_y)`),
+    name, strict: true, signature: signature(sig.userDefined), returnType: (a) => a.types[0]!, doc: doc(description, `${name}(expression_x, expression_y)`),
     coerceTypes(types) {
       if (types.length !== 2) throw execErr(`${name} function requires 2 arguments, got ${types.length}`);
       const [l, r] = types as [DataType, DataType];
@@ -216,7 +236,7 @@ const lcm = divisorFn('lcm', 'Returns the least common multiple of `expression_x
 const numericSig = signature(sig.coercible(exactly('Numeric')));
 function predicate(name: string, description: string, onFloat: (x: number) => boolean, onOther: ((x: number | bigint) => boolean) | null): ScalarFunction {
   return {
-    name, signature: numericSig, returnType: () => D.Boolean, doc: doc(description, `${name}(numeric_expression)`),
+    name, strict: true, signature: numericSig, returnType: () => D.Boolean, doc: doc(description, `${name}(numeric_expression)`),
     invoke([x], ctx) {
       const f = isFloat(x!.type) ? onFloat : (onOther ?? (() => false));
       if (x instanceof Scalar) return Scalar.bool(x.value === null ? null : f(x.value as number));
@@ -265,7 +285,7 @@ function logDecimal(v: number | bigint, scale: number, base: number, unsignedMax
   return Math.log(Number(v) / powi(10, scale)) / Math.log(base);
 }
 const log: ScalarFunction = {
-  name: 'log',
+  name: 'log', ordering: logOrder, strict: true,
   signature: signature(sig.oneOf(
     sig.coercible(exactly('Decimal')), sig.coercible(asFloat), sig.coercible(asFloat, exactly('Decimal')),
     sig.coercible(f16, f16), sig.coercible(f32, f32), sig.coercible(f64OfAny, f64OfAny))),
@@ -300,7 +320,7 @@ const isWhole = (s: Scalar, k: 0 | 1): boolean => {
   return Object.is(s.value, k);
 };
 const power: ScalarFunction = {
-  name: 'power', aliases: ['pow'], signature: signature(sig.coercible(f64OfAny, f64OfAny)), returnType: () => D.Float64,
+  name: 'power', aliases: ['pow'], strict: true, signature: signature(sig.coercible(f64OfAny, f64OfAny)), returnType: () => D.Float64,
   doc: doc('Returns a base expression raised to the power of an exponent.', 'power(base, exponent)'),
   invoke([b, e], ctx) {
     if (b instanceof Scalar && e instanceof Scalar) {
@@ -361,7 +381,7 @@ function roundDecimal(v: number | bigint, t: DecimalType, out: DecimalType, dp: 
   return norm(w);
 }
 const round: ScalarFunction = {
-  name: 'round',
+  name: 'round', ordering: increasingInFirst, strict: true,
   signature: signature(sig.oneOf(
     sig.coercible(exactly('Decimal'), places), sig.coercible(exactly('Decimal')), sig.coercible(exactly('Integer'), places), sig.coercible(exactly('Integer')),
     sig.coercible(exactly(native.Float32), places), sig.coercible(exactly(native.Float32)), sig.coercible(f64OfAny, places), sig.coercible(f64OfAny))),
@@ -419,7 +439,7 @@ const digits = implicitly(native.Int64, ['Integer'], native.Int64);
 /** Keeps the low 32 bits, as Rust's `as i32` does. */
 const toI32 = (v: number | bigint): number => (typeof v === 'number' && v === (v | 0) ? v : Number(BigInt.asIntN(32, BigInt(v))));
 const trunc: ScalarFunction = {
-  name: 'trunc',
+  name: 'trunc', ordering: increasingInFirst, strict: true,
   signature: signature(sig.oneOf(
     sig.coercible(exactly('Decimal'), digits), sig.coercible(exactly('Decimal')), sig.coercible(exactly(native.Float32), digits), sig.coercible(exactly(native.Float32)),
     sig.coercible(f64OfAny, digits), sig.coercible(f64OfAny))),
@@ -462,7 +482,7 @@ const trunc: ScalarFunction = {
 // ------------------------------------------------------------------------------------------------------- no arguments
 
 const nullary = (volatility: Signature['volatility']): Signature => signature(sig.nullary, volatility);
-const pi: ScalarFunction = { name: 'pi', signature: nullary('immutable'), returnType: () => D.Float64, invoke: () => Scalar.float64(Math.PI), doc: doc('Returns an approximate value of π.', 'pi()') };
+const pi: ScalarFunction = { name: 'pi', ordering: constant, signature: nullary('immutable'), returnType: () => D.Float64, invoke: () => Scalar.float64(Math.PI), doc: doc('Returns an approximate value of π.', 'pi()') };
 const random: ScalarFunction = {
   name: 'random', aliases: ['rand'], signature: nullary('volatile'), returnType: () => D.Float64,
   doc: doc('Returns a random float value in the range [0, 1). Each row gets its own value.', 'random()'),

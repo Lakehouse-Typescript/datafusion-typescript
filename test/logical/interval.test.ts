@@ -460,7 +460,13 @@ test('cardinality', () => {
 });
 
 test('negation', () => {
-  assert.equal(String(negateBounds(iv(D.Int32, null, 5))), '[-5, NULL]');
+  // The least integer stays as it is, so nothing is known about the result when it may occur.
+  const cases: [DataType, Raw, Raw, string][] = [
+    [D.Int32, -2, 1, '[-1, 2]'], [D.Int32, null, 5, '[NULL, NULL]'], [D.Int8, -128, 5, '[NULL, NULL]'], [D.Int8, -127, null, '[NULL, 127]'], [D.Int64, norm(-(2n ** 63n)), 0, '[NULL, NULL]'],
+    [D.Float64, null, 5, '[-5, NULL]'], [D.Float64, null, null, '[NULL, NULL]'], [D.Null, null, null, '[NULL, NULL]'],
+  ];
+  for (const [t, lo, hi, want] of cases) assert.equal(String(negateBounds(iv(t, lo, hi))), want, `${t.kind} ${lo}..${hi}`);
+  assert.throws(() => negateBounds(iv(D.Boolean, false, true)), /Can not run arithmetic negative on scalar value Boolean\(true\)/);
   assert.throws(() => negateBounds(iv(D.UInt32, 0, 5)), /Can not run arithmetic negative on scalar value UInt32\(5\)/);
 });
 

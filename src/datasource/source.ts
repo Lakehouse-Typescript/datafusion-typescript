@@ -1,5 +1,6 @@
 /* Where file formats read bytes from and write them to. */
-import { open, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { DataFusionError } from '../util/errors.ts';
 
 /** Random access to a file's bytes. */
@@ -13,6 +14,8 @@ export interface ByteSource {
 export interface ByteSink {
   write(chunk: Uint8Array): Promise<void> | void;
   close?(): Promise<void>;
+  /** Gives up. What was written so far must not appear as a file. */
+  abort?(): Promise<void>;
 }
 
 const outside = (offset: number, length: number, size: number): DataFusionError =>
@@ -120,3 +123,36 @@ export class FileSink implements ByteSink {
     try { await this.flush(); } finally { await this.handle.close(); }
   }
 }
+
+/** Writes a file that others see once it is closed. No handle stays open in between, so any number may be written together. */
+export class StagedFileSink implements ByteSink {
+  private static count = 0;
+  private readonly path: string;
+  private readonly staged: string;
+  private pending: Uint8Array[] = [];
+  private size = 0;
+  private started = false;
+  constructor(path: string) { this.path = path; this.staged = `${path}#${process.pid}${StagedFileSink.count++}`; }
+  async write(chunk: Uint8Array): Promise<void> {
+    if (chunk.length === 0) return;
+    this.pending.push(chunk);
+    this.size += chunk.length;
+    if (this.size >= 1 << 20) await this.flush();
+  }
+  private async flush(): Promise<void> {
+    const { pending, staged } = this;
+    this.pending = [];
+    this.size = 0;
+    if (!this.started) { try { await mkdir(dirname(staged), { recursive: true }); } catch (e) { throw io(e); } }
+    const f = await FileSink.create(staged, this.started ? 'a' : 'wx');
+    this.started = true;
+    try { for (const c of pending) await f.write(c); } finally { await f.close(); }
+  }
+  async close(): Promise<void> {
+    if (!this.started || this.size > 0) await this.flush();
+    try { await rename(this.staged, this.path); } catch (e) { await this.abort(); throw io(e); }
+  }
+  async abort(): Promise<void> { if (this.started) await rm(this.staged, { force: true }); }
+}
+/** Names of files that are still being written. */
+export const isStaged = (path: string): boolean => /#\d+$/.test(path);

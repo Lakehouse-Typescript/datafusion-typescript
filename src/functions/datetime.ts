@@ -1,19 +1,20 @@
 // Ported from Apache DataFusion (Apache-2.0).
-import { DataType as D, Field, isDecimal, isFloat, isInteger, isString, typeToString, unitPerSecond, type DataType, type IntervalUnit, type TimeUnit, type TimestampType } from '../arrow/datatype.ts';
+import { DataType as D, Field, isDecimal, isFloat, isInteger, isString, typeEquals, typeToString, unitPerSecond, type DataType, type IntervalUnit, type TimeUnit, type TimestampType } from '../arrow/datatype.ts';
 import { Scalar, Vector, allocBig, andValidity, isBig, type Datum, type NumData, type Raw, type WideData } from '../arrow/vector.ts';
 import { TICK_NS, mapWide, overDict } from '../arrow/arith.ts';
 import { castVector } from '../arrow/cast.ts';
 import { DEFAULT_FORMAT, formatter, type FormatOptions } from '../arrow/display.ts';
 import { LiteralExpr, type Expr } from '../logical/expr.ts';
-import { computeErr, arrowErr, execErr, internalErr, notImpl } from '../util/errors.ts';
+import { DataFusionError, computeErr, arrowErr, execErr, internalErr, notImpl } from '../util/errors.ts';
 import { I64_MAX, I64_MIN, MAX_SAFE, norm } from '../util/num.ts';
 import {
   DAY_SECONDS, IntervalValue, NANO_RANGE, NS_PER_DAY, NS_PER_SEC, daysFromCivil, daysInMonth, floorDivBig, getZone, localOffsets, parseDate, parseTimestamp, strptime, toNanos, validYmd,
   type ParsedParts, type ParsedTimestamp, type Zone,
 } from '../util/time.ts';
 import { mapRows, mapStrict } from './kernels.ts';
+import { dateBinOrder, dateTruncOrder, fromUnixtimeOrder, toTimestampOrder, toUnixtimeOrder } from './ordering.ts';
 import { TIMEZONE_WILDCARD, exactly, implicitly, native, sig, signature, type TypeSignature } from './signature.ts';
-import type { CallContext, FunctionDoc, FunctionSession, ReturnArgs, ScalarFunction, SimplifyInfo } from './types.ts';
+import type { CallContext, FunctionDoc, FunctionSession, Preimage, ReturnArgs, ScalarFunction, SimplifyInfo } from './types.ts';
 
 const doc = (description: string, syntax: string, example?: string): FunctionDoc => ({ description, syntax, section: 'Time and Date Functions', ...(example ? { example } : {}) });
 const UNITS: readonly TimeUnit[] = ['Nanosecond', 'Microsecond', 'Millisecond', 'Second'];
@@ -266,7 +267,33 @@ const date_part: ScalarFunction = {
     if (p === null) throw execErr('First argument of `DATE_PART` must be non-null scalar Utf8');
     return onColumn(value!, (v) => datePart(p, v));
   },
+  /** `date_part('year', x) = 2024` holds from the start of 2024 to the start of 2025. */
+  preimage([part, x], constant, info) {
+    if (PARTS.get(unquote(literalText(part!) ?? '').toLowerCase()) !== 'Year' || constant.kind !== 'literal' || constant.value.type.kind !== 'Int32' || constant.value.isNull) return null;
+    const t = info.typeOf(x!), year = constant.value.value as number;
+    if (t.kind !== 'Date32' && t.kind !== 'Date64' && t.kind !== 'Timestamp') return null;
+    const lower = startOfDay(daysFromCivil(year, 1, 1), t), upper = startOfDay(daysFromCivil(year + 1, 1, 1), t);
+    return lower === null || upper === null ? null : { arg: x!, lower, upper };
+  },
 };
+/** Text of a string literal. */
+const literalText = (e: Expr): string | null => (e.kind === 'literal' ? constantText(e.value) : null);
+/** The first instant of a day as a date or timestamp, or null when the type cannot hold it. */
+function startOfDay(day: number, t: DataType): Scalar | null {
+  if (!(day >= MIN_DAY && day <= MAX_DAY)) return null;
+  if (t.kind === 'Date32') return new Scalar(t, day);
+  if (t.kind === 'Date64') return new Scalar(t, day * DAY_SECONDS * 1e3);
+  const { unit, tz } = t as TimestampType, midnight = day * DAY_SECONDS;
+  let zone: Zone | null = null, sec = midnight;
+  if (tz !== null) try { zone = getZone(tz); } catch { /* counts as UTC */ }
+  if (zone !== null) {
+    const offsets = localOffsets(zone, midnight);
+    // When the clocks skip midnight, the day starts at the moment they do.
+    sec -= offsets.length > 0 ? Math.max(...offsets) : zone.offsetAtUtc(midnight - DAY_SECONDS);
+    if (offsets.length === 0 && sec + zone.offsetAtUtc(sec) < midnight) return null;
+  }
+  return unit === 'Nanosecond' && !fitsNanos(sec, 0) ? null : new Scalar(t, norm(BigInt(sec) * BigInt(unitPerSecond(unit))));
+}
 
 // ----------------------------------------------------------------------------------------------------------- date_trunc
 
@@ -345,7 +372,7 @@ function resolve(zone: Zone, local: number, offset: number): number {
 }
 
 const date_trunc: ScalarFunction = {
-  name: 'date_trunc', aliases: ['datetrunc'],
+  name: 'date_trunc', aliases: ['datetrunc'], ordering: dateTruncOrder,
   doc: doc('Truncates a timestamp or time to a precision: microsecond, millisecond, second, minute, hour, day, week, month, quarter or year. Timestamps with a time zone are truncated in local time.', 'date_trunc(precision, expression)', "SELECT date_trunc('month', now());"),
   signature: signature(sig.oneOf(
     sig.coercible(text, implicitly('Timestamp', [native.String, native.Date], native.Timestamp('Nanosecond'))), sig.coercible(text, exactly('Time')),
@@ -363,7 +390,50 @@ const date_trunc: ScalarFunction = {
     if (TRUNC_PARTS.indexOf(part) > 4) throw execErr(`date_trunc does not support '${name}' granularity for Time types. Valid values are: hour, minute, second, millisecond, microsecond`);
     return onColumn(value!, (v) => floorTicks(v, ticksIn(part, unitPerSecond((t as TimestampType).unit)), part));
   },
+  /** `date_trunc('month', x) = '2024-05-01'` holds from the start of May to the start of June. */
+  preimage([precision, x], constant, info) {
+    const part = PARTS.get(literalText(precision!)?.toLowerCase() ?? '');
+    if (part === undefined || !TRUNC_PARTS.includes(part) || constant.kind !== 'literal' || constant.value.isNull) return null;
+    const c = constant.value, at = BigInt(isTimeOfDay(c.type) || c.type.kind === 'Timestamp' ? (c.value as number) : 0);
+    if (x!.kind === 'cast' && !x!.safe && typeEquals(x!.type, NS) && typeEquals(c.type, NS)) {
+      const inner = info.typeOf(x!.expr), day = Number(at / NS_PER_DAY);
+      const next = (inner.kind === 'Date32' || inner.kind === 'Date64') && at % NS_PER_DAY === 0n && FIRST_DAY[part in SUBDAY ? 'Day' : part]!(day) === day ? nextDay(day, part) : null;
+      if (next !== null) return { arg: x!.expr, lower: startOfDay(day, inner)!, upper: startOfDay(next, inner)! };
+    }
+    const t = info.typeOf(x!);
+    if (!typeEquals(t, c.type) || !(t.kind === 'Timestamp' || t.kind === 'Time32' || t.kind === 'Time64')) return null;
+    const upper = t.kind === 'Timestamp' ? nextBucket(at, t, part) : nextTick(at, t.unit, part);
+    return upper === null ? null : { arg: x!, lower: c, upper: new Scalar(t, norm(upper)) };
+  },
 };
+const SUBDAY = { Microsecond: 1, Millisecond: 1, Second: 1, Minute: 1, Hour: 1 };
+const MONTHS_IN: Partial<Record<Part, number>> = { Month: 1, Quarter: 3, Year: 12 };
+/** First day of the next day, week, month, quarter or year. `day` is the first of one. */
+function nextDay(day: number, part: Part): number {
+  const months = MONTHS_IN[part], c = civil(day);
+  if (months === undefined) return day + (part === 'Week' ? 7 : 1);
+  const m = ((c >> 5) & 15) - 1 + months;
+  return daysFromCivil((c >> 9) + Math.floor(m / 12), (m % 12) + 1, 1);
+}
+/** Where the hour or shorter part that starts at `x` ends, or null when none starts there. */
+function nextTick(x: bigint, unit: TimeUnit, part: Part): bigint | null {
+  const step = BigInt(Math.max(1, Math.floor(ticksIn(part, unitPerSecond(unit)))));
+  return !(part in SUBDAY) || x % step !== 0n ? null : x + step;
+}
+/** Where the part that starts at the instant `x` ends, or null when none starts there or its length is not certain. */
+function nextBucket(x: bigint, t: TimestampType, part: Part): bigint | null {
+  const { tz } = t, tick = TICK_NS[t.unit], zoned = tz !== null && tz.toLowerCase() !== 'utc' && tz !== '+00:00';
+  if (zoned && !(part in SUBDAY)) return null;
+  const cut = (y: bigint): bigint => {
+    if (zoned && part === 'Minute') { const off = BigInt(zoneOf(t)!.offsetAtUtc(Number(floorDivBig(y * tick, NS_PER_SEC)))) * (NS_PER_SEC / tick), min = (60n * NS_PER_SEC) / tick; return floorDivBig(y + off, min) * min - off; }
+    return BigInt(truncateTimestamp(new Scalar(t, norm(y)).toVector(1), part).get(0) as number);
+  };
+  try {
+    if (!fits64(x * tick) || cut(x) !== x) return null;
+    const next = part in SUBDAY ? x + BigInt(Math.max(1, Math.floor(ticksIn(part, unitPerSecond(t.unit))))) : (BigInt(nextDay(Number((x * tick) / NS_PER_DAY), part)) * NS_PER_DAY) / tick;
+    return !fits64(next * tick) || cut(next - 1n) !== x || cut(next) !== next ? null : next;
+  } catch (e) { if (e instanceof DataFusionError) return null; throw e; }
+}
 
 // ------------------------------------------------------------------------------------------------------------- date_bin
 
@@ -418,7 +488,7 @@ function binMonths(v: Vector, stride: number, origin: bigint): Vector {
 }
 
 const date_bin: ScalarFunction = {
-  name: 'date_bin',
+  name: 'date_bin', ordering: dateBinOrder,
   doc: doc('Finds the start of the interval-wide bin that holds a timestamp or time. Bins are counted from the origin, by default 1970-01-01 (or midnight for times).', 'date_bin(interval, expression[, origin_timestamp])', "SELECT date_bin(INTERVAL '15 minutes', time) FROM t;"),
   signature: signature(sig.oneOf(...UNITS.flatMap((u) => {
     const mdn = D.Interval('MonthDayNano'), dt = D.Interval('DayTime'), out: TypeSignature[] = [], zones = [null, TIMEZONE_WILDCARD];
@@ -539,7 +609,7 @@ function toTimestamp(name: string, unit: TimeUnit, zone: string | null, descript
       return norm(ns);
     }, t);
   };
-  return { name, doc: doc(description, `${name}(expression[, ..., format_n])`, `SELECT ${name}('2023-01-31T09:26:56.123456789-05:00');`), signature: signature(sig.variadicAny), returnType: () => t, invoke };
+  return { name, ...(name !== 'to_timestamp' && { ordering: toTimestampOrder }), doc: doc(description, `${name}(expression[, ..., format_n])`, `SELECT ${name}('2023-01-31T09:26:56.123456789-05:00');`), signature: signature(sig.variadicAny), returnType: () => t, invoke };
 }
 
 const to_date: ScalarFunction = {
@@ -593,7 +663,7 @@ const to_time: ScalarFunction = {
 };
 
 const to_unixtime: ScalarFunction = {
-  name: 'to_unixtime',
+  name: 'to_unixtime', ordering: toUnixtimeOrder,
   doc: doc('Converts a value to whole seconds since 1970-01-01T00:00:00Z. Text may be followed by the Chrono formats to try.', 'to_unixtime(expression[, ..., format_n])', "SELECT to_unixtime('2020-09-08T12:00:00+00:00');"),
   signature: signature(sig.variadicAny),
   returnType: () => D.Int64,
@@ -615,7 +685,7 @@ const to_unixtime: ScalarFunction = {
 /** First and last second chrono can represent. */
 const MIN_SECOND = MIN_DAY * DAY_SECONDS, MAX_SECOND = MAX_DAY * DAY_SECONDS + 86399;
 const fromUnixtime = (sessionZone: string | null): ScalarFunction => ({
-  name: 'from_unixtime',
+  name: 'from_unixtime', ordering: fromUnixtimeOrder,
   doc: doc('Converts seconds since 1970-01-01T00:00:00Z to a timestamp, in the given time zone or the one of the session.', 'from_unixtime(expression[, timezone])', "SELECT from_unixtime(1599572549, 'America/New_York');"),
   signature: signature(sig.oneOf(sig.exact(D.Int64, D.Utf8), sig.exact(D.Int64))),
   returnType({ types, scalars }) {
@@ -789,7 +859,7 @@ function wallClock(s: FunctionSession): [number, number] {
 const constant = (f: Omit<ScalarFunction, 'signature' | 'invoke'>, value: (s: FunctionSession) => Raw): ScalarFunction => ({
   ...f, signature: signature(sig.nullary, 'stable'),
   invoke: (_, ctx) => new Scalar(ctx.returnType, value(ctx.session)),
-  simplify: (_: readonly Expr[], info: SimplifyInfo) => new LiteralExpr(new Scalar(f.returnType({ fields: [], types: [], scalars: [] }), value(info.session))),
+  simplify: (_: readonly Expr[], info: SimplifyInfo) => (info.keepNow ? null : new LiteralExpr(new Scalar(f.returnType({ fields: [], types: [], scalars: [] }), value(info.session)))),
 });
 const current_date = constant({
   name: 'current_date', aliases: ['today'],

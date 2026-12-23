@@ -1,9 +1,10 @@
 /* Turns logical expressions into physical ones. */
-import { DataType as D, Field, NO_META, Schema, typeEquals, typeToString } from '../arrow/datatype.ts';
+import { DataType as D, Field, NO_META, Schema, debugField, debugStr, typeEquals, typeToString } from '../arrow/datatype.ts';
 import { RecordBatch } from '../arrow/batch.ts';
 import { type Datum, Scalar, Vector } from '../arrow/vector.ts';
 import type { FunctionSession } from '../functions/types.ts';
-import { type Expr, type HigherOrderExpr, type SubqueryPlan, scalarDebug } from '../logical/expr.ts';
+import { type ColumnExpr, type Expr, type HigherOrderExpr, type SubqueryPlan, scalarDebug } from '../logical/expr.ts';
+import { refDebug } from '../logical/plan.ts';
 import { DFSchema } from '../logical/schema.ts';
 import { fieldOf } from '../logical/types.ts';
 import { execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
@@ -132,14 +133,15 @@ function negative(x: PhysicalExpr, s: Schema): PhysicalExpr {
   if (t.kind.startsWith('UInt') || !/^(Int|Float|Decimal|Interval|Timestamp)/.test(t.kind)) throw planErr(`Negation only supports numeric, interval and timestamp types`);
   return new Negative(x);
 }
+const debugColumn = (c: ColumnExpr): string => `Column { relation: ${c.relation === null ? 'None' : `Some(${refDebug(c.relation)})`}, name: ${debugStr(c.name)} }`;
 const debugExpr = (e: Expr): string => {
   switch (e.kind) {
-    case 'column': return `Column(Column { relation: ${e.relation === null ? 'None' : `Some(Bare { table: "${e.relation}" })`}, name: "${e.name}" })`;
+    case 'column': return `Column(${debugColumn(e)})`;
     case 'literal': return `Literal(${scalarDebug(e.value)}, None)`;
     case 'scalarSubquery': return 'ScalarSubquery(<subquery>)';
     case 'exists': return `Exists(Exists { subquery: <subquery>, negated: ${e.negated} })`;
     case 'inSubquery': return `InSubquery(InSubquery { expr: ${debugExpr(e.expr)}, subquery: <subquery>, negated: ${e.negated} })`;
-    case 'outerRef': return `OuterReferenceColumn(${JSON.stringify(e.field)}, Column { name: "${e.column.name}" })`;
+    case 'outerRef': return `OuterReferenceColumn(${debugField(e.field)}, ${debugColumn(e.column)})`;
     default: return String(e);
   }
 };

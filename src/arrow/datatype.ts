@@ -264,9 +264,9 @@ export const isNull = (t: DataType): boolean => t.kind === 'Null';
 export const valueType = (t: DataType): DataType => (t.kind === 'Dictionary' ? valueType(t.value) : t.kind === 'RunEndEncoded' ? valueType(t.values.type) : t);
 
 /** A field as Rust's `{:?}` prints it. */
+export const debugMeta = (m: Metadata): string => `{${Object.entries(m).map(([k, v]) => `${debugStr(k)}: ${debugStr(v)}`).join(', ')}}`;
 export function debugField(f: Field): string {
-  const meta = Object.entries(f.metadata);
-  return `Field { ${f.name === 'item' ? '' : `name: ${debugStr(f.name)}, `}data_type: ${debugType(f.type)}${f.nullable ? ', nullable: true' : ''}${meta.length === 0 ? '' : `, metadata: {${meta.map(([k, v]) => `${debugStr(k)}: ${debugStr(v)}`).join(', ')}}`} }`;
+  return `Field { ${f.name === 'item' ? '' : `name: ${debugStr(f.name)}, `}data_type: ${debugType(f.type)}${f.nullable ? ', nullable: true' : ''}${Object.keys(f.metadata).length === 0 ? '' : `, metadata: ${debugMeta(f.metadata)}`} }`;
 }
 /** A type as Rust's `{:?}` prints it, which some of arrow's messages use. */
 export function debugType(t: DataType): string {

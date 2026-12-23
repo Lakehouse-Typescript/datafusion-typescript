@@ -33,6 +33,8 @@ export function arrowSize(v: Vector): number {
 }
 /** A slice shares the memory of the whole. */
 export function sizeAs(slice: Vector, whole: Vector): void { known.set(slice, arrowSize(whole)); }
+/** A column that was made with room for `rows` values. */
+export function sizeFor(v: Vector, rows: number): void { known.set(v, 96 + rows * (widthOf(v.type) ?? 8)); }
 function measure(v: Vector): number {
   const { type: t, length: n } = v, nulls = v.nullCount > 0 ? block(n / 8) : 0, width = widthOf(t);
   if (width !== null) return 96 + room(n) * width + nulls;

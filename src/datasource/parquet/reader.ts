@@ -238,11 +238,11 @@ function normalise(ranges: readonly RowRange[], numRows: number, limit: number):
   return out;
 }
 
-/** Opens a Parquet file: reads its metadata and works out its Arrow schema. */
-export async function openParquet(source: ByteSource, options: OpenOptions = {}): Promise<ParquetFile> {
+/** Reads the metadata at the end of a file, and says how many bytes it takes up. */
+export async function readMetadata(source: ByteSource, sizeHint = 512 * 1024): Promise<{ readonly meta: FileMeta; readonly length: number }> {
   const { size } = source;
   if (size < FOOTER) throw parquetErr(size === 0 ? 'Invalid Parquet file. Corrupt footer' : `Invalid Parquet file. Size is smaller than footer`);
-  const want = Math.min(size, Math.max(FOOTER, options.metadataSizeHint ?? 512 * 1024));
+  const want = Math.min(size, Math.max(FOOTER, sizeHint));
   let tail = await source.read(size - want, want);
   const f = tail.subarray(tail.length - FOOTER), magic = String.fromCharCode(...f.subarray(4));
   if (magic === 'PARE') throw nyiErr('Encrypted Parquet files are not supported');
@@ -250,7 +250,12 @@ export async function openParquet(source: ByteSource, options: OpenOptions = {})
   const length = (f[0]! | (f[1]! << 8) | (f[2]! << 16) | (f[3]! << 24)) >>> 0;
   if (length + FOOTER > size) throw parquetErr(`Invalid Parquet file. Reported metadata length of ${length} + ${FOOTER} byte footer, but file is only ${size} bytes`);
   if (length + FOOTER > want) tail = await source.read(size - length - FOOTER, length + FOOTER);
-  const meta = tail.subarray(tail.length - FOOTER - length, tail.length - FOOTER);
-  try { return new ParquetFile(source, readFileMeta(meta), options); }
+  try { return { meta: readFileMeta(tail.subarray(tail.length - FOOTER - length, tail.length - FOOTER)), length }; }
+  catch (e) { throw e instanceof DataFusionError ? e : parquetErr(`Invalid Parquet file. ${(e as Error).message}`); }
+}
+/** Opens a Parquet file: reads its metadata and works out its Arrow schema. */
+export async function openParquet(source: ByteSource, options: OpenOptions = {}): Promise<ParquetFile> {
+  const { meta } = await readMetadata(source, options.metadataSizeHint);
+  try { return new ParquetFile(source, meta, options); }
   catch (e) { throw e instanceof DataFusionError ? e : parquetErr(`Invalid Parquet file. ${(e as Error).message}`); }
 }

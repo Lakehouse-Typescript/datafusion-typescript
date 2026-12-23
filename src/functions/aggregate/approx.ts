@@ -172,7 +172,7 @@ export const approxDistinct: AggregateFunction = {
     const t = a.argTypes[0]!, kind = storageOf(valueType(t));
     if (t.kind === 'Null') return none;
     if (isSmall(t)) return new SmallDistinct(t);
-    if (kind === 'f16' || kind === 'f32' || kind === 'f64' || kind === 'union') throw notImpl(`Support for 'approx_distinct' for data type ${typeToString(t)} is not implemented`);
+    if (kind === 'f16' || kind === 'f32' || kind === 'f64') throw notImpl(`Support for 'approx_distinct' for data type ${typeToString(t)} is not implemented`);
     return new Sketches();
   },
   stateTypes: (a) => [a.argTypes[0]!.kind === 'Null' ? D.Null : isSmall(a.argTypes[0]!) ? D.List(a.argTypes[0]!) : D.Binary],

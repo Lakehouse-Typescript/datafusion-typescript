@@ -112,7 +112,7 @@ export function compressedSink(sink: ByteSink, kind: Compression, level?: number
   if (kind === 'uncompressed') return sink;
   const e = encoder(kind, level);
   const pass = async (out: Uint8Array[]): Promise<void> => { for (const x of out) if (x.length > 0) await sink.write(x); };
-  return { write: async (c) => { await pass(await e.write(c)); }, close: async () => { try { await pass(await e.finish()); } finally { await sink.close?.(); } } };
+  return { write: async (c) => { await pass(await e.write(c)); }, close: async () => { try { await pass(await e.finish()); } finally { await sink.close?.(); } }, abort: async () => { await sink.abort?.(); } };
 }
 
 /** Reads a source, or a range of it, from start to end. */

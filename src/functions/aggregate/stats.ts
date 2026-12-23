@@ -128,6 +128,7 @@ const one = (name: string, aliases: string[], less: 0 | 1, root: boolean, sectio
   signature: signature(sig.exact(D.Float64)),
   returnType: () => D.Float64,
   create(a) { if (root) noDistinct(a, 'stddev_pop'); return new Variance(less, root); },
+  rejectsDistinct: root,
   stateTypes: () => [D.UInt64, D.Float64, D.Float64],
   doc: doc(section, text, `${name}(expression)`),
 });
@@ -137,6 +138,7 @@ const pair = (name: string, aliases: string[], x: 0 | 1, result: PairResult, tex
   returnType: () => (result === null ? D.UInt64 : D.Float64),
   ...(result === null ? { returnField: () => new Field(name, D.UInt64, false), emptyValue: () => Scalar.uint64(0) } : {}),
   create(a) { noDistinct(a, name); return new Pairs(result, x); },
+  rejectsDistinct: true,
   stateTypes: () => [D.UInt64, D.Float64, D.Float64, D.Float64, D.Float64, D.Float64],
   doc: doc('Statistical', text, x === 1 ? `${name}(expression_y, expression_x)` : `${name}(expression1, expression2)`),
 });

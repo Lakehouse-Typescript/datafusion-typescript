@@ -3,7 +3,8 @@ import { DataType as D, Field, mapKeyField, mapValueField, typeToString, type Da
 import { Scalar, Vector, toVector, type Datum } from '../arrow/vector.ts';
 import { scalarText } from '../logical/expr.ts';
 import { arrowErr, execErr, planErr } from '../util/errors.ts';
-import { exactKeys, exactText, fromLists, idsOf, matches } from './array.ts';
+import { exactText } from '../arrow/intern.ts';
+import { exactKeys, fromLists, idsOf, matches } from './array.ts';
 import { checkCount, countAll, kernel, lists, type Lists } from './array-math.ts';
 import { sig, signature, type TypeSignature } from './signature.ts';
 import type { ScalarFunction } from './types.ts';

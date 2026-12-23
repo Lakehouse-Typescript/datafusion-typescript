@@ -1,0 +1,157 @@
+/* Finding the rows of a join's build side by key. */
+import { type DataType, DataType as D } from '../arrow/datatype.ts';
+import { KeyTable } from '../arrow/intern.ts';
+import { type NumData, Vector, andValidity, storageOf } from '../arrow/vector.ts';
+import type { KeySet } from '../physical/expr.ts';
+import { cls, perKey } from '../util/specialize.ts';
+
+/** Where the search for matches of a batch goes on. `at`: position within the rows of a repeated key, -1 for its first. */
+export interface Cursor { row: number; at: number }
+
+interface Extent { readonly low: number; readonly span: number }
+const extentOf = perKey((d: NumData, valid: Uint8Array | null): { low: number; high: number } => {
+  let low = Infinity, high = -Infinity;
+  if (valid === null) for (let i = 0; i < d.length; i++) { const x = d[i]!; if (x < low) low = x; if (x > high) high = x; }
+  else for (let i = 0; i < d.length; i++) if (valid[i] !== 0) { const x = d[i]!; if (x < low) low = x; if (x > high) high = x; }
+  return { low, high };
+});
+const offsets = perKey((d: NumData, valid: Uint8Array | null, low: number, span: number, out: Int32Array): void => {
+  if (valid === null) for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = x >= 0 && x < span ? x : -1; }
+  else for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = valid[i] !== 0 && x >= 0 && x < span ? x : -1; }
+});
+const lookUp = perKey((d: NumData, valid: Uint8Array | null, low: number, span: number, groups: Int32Array, out: Int32Array): void => {
+  if (valid === null) for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = x >= 0 && x < span ? groups[x]! - 1 : -1; }
+  else for (let i = 0; i < out.length; i++) { const x = d[i]! - low; out[i] = valid[i] !== 0 && x >= 0 && x < span ? groups[x]! - 1 : -1; }
+});
+const isWhole = (t: DataType): boolean => { const s = storageOf(t); return s === 'wide' || s === 'bool' || (s.length <= 3 && (s[0] === 'i' || s[0] === 'u')); };
+/** Numbers whose offsets from the smallest one can be used as positions; null for anything else. */
+const asWhole = (v: Vector): Vector | null => { const p = v.plain(); return isWhole(p.type) && ArrayBuffer.isView(p.data) && !(p.data instanceof BigInt64Array) && !(p.data instanceof BigUint64Array) ? p : null; };
+
+/**
+ * Build rows by key. Every key has a group: the row itself while no key occurs twice, and otherwise a number whose rows
+ * are listed together, in their old order. A few whole numbers close to each other are looked up by position, other keys
+ * by hash.
+ */
+export class JoinTable implements KeySet {
+  /** Whether no key occurs twice: groups are rows then. */
+  readonly isUnique: boolean;
+  /** How many different keys there are, without those that cannot match. */
+  readonly distinct: number;
+  /** Group of each build row, -1 where its key cannot match. Null if that is the row's own number. */
+  readonly groupOf: Int32Array | null;
+  private readonly extent: Extent | null;
+  private readonly hash: KeyTable | null;
+  /** Group + 1 for each position or hashed key, 0 for none. Null if they are the same. */
+  private readonly groups: Int32Array | null;
+  /** The rows of group `g` are `rows[start[g]]` up to `rows[start[g + 1] - 1]`. */
+  private readonly start: Int32Array | null;
+  private readonly rows: Int32Array | null;
+
+  constructor(keys: readonly Vector[], n: number, nullsMatch: boolean) {
+    let usable: Uint8Array | null = null;
+    if (!nullsMatch) for (const k of keys) usable = andValidity(usable, k.validBytes());
+    const whole = keys.length === 1 && (usable !== null || keys[0]!.nullCount === 0) ? asWhole(keys[0]!) : null;
+    let extent: Extent | null = null;
+    if (whole !== null && n > 0) {
+      const { low, high } = extentOf(cls(whole.data))(whole.data as NumData, usable), span = high - low + 1;
+      if (span > 0 && span <= Math.max(1 << 16, n * 8)) extent = { low, span };
+    }
+    this.extent = extent;
+    this.hash = extent === null ? new KeyTable(keys.map((k) => k.type), false) : null;
+    let slots: Int32Array;
+    if (extent !== null) offsets(cls(whole!.data))(whole!.data as NumData, usable, extent.low, extent.span, (slots = new Int32Array(n)));
+    else {
+      slots = this.hash!.intern(keys, n);
+      if (usable !== null) for (let i = 0; i < n; i++) if (usable[i] === 0) slots[i] = -1;
+    }
+    const count = extent?.span ?? this.hash!.size;
+    if (extent === null && count === n && usable === null) {
+      this.isUnique = true; this.distinct = n; this.groupOf = this.groups = this.start = this.rows = null;
+      return;
+    }
+    const groups = new Int32Array(count);
+    let distinct = 0, used = 0;
+    for (let i = 0; i < n; i++) { const s = slots[i]!; if (s >= 0) { used++; if (groups[s] === 0) { distinct++; groups[s] = i + 1; } } }
+    this.distinct = distinct;
+    this.isUnique = distinct === used;
+    this.groups = groups;
+    if (this.isUnique) {
+      if (used === n) this.groupOf = null;
+      else { for (let i = 0; i < n; i++) if (slots[i]! >= 0) slots[i] = i; this.groupOf = slots; }
+      this.start = this.rows = null;
+      return;
+    }
+    // Number the groups in the order in which they appear, so that rows of neighbouring groups are close to each other.
+    const start = new Int32Array(distinct + 1), rows = new Int32Array(used);
+    groups.fill(0);
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const s = slots[i]!;
+      if (s < 0) continue;
+      let g = groups[s]!;
+      if (g === 0) g = groups[s] = ++next;
+      start[g]!++;
+      slots[i] = g - 1;
+    }
+    for (let g = 1; g <= distinct; g++) start[g]! += start[g - 1]!;
+    // `start[g]` moves to the end of the group while its rows are filled in from the back.
+    for (let g = 0; g < distinct; g++) start[g] = start[g + 1]!;
+    for (let i = n - 1; i >= 0; i--) { const g = slots[i]!; if (g >= 0) rows[--start[g]!] = i; }
+    this.groupOf = slots;
+    this.start = start;
+    this.rows = rows;
+  }
+
+  /** The group of each key, -1 for keys that no build row has. */
+  find(keys: readonly Vector[], n: number): Int32Array {
+    const { extent, groups } = this, out = new Int32Array(n);
+    if (extent !== null) {
+      const v = asWhole(keys[0]!);
+      if (v !== null) lookUp(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, groups!, out);
+      else {
+        const p = keys[0]!.plain();
+        for (let i = 0; i < n; i++) { const raw = p.get(i), x = raw === null ? -1 : Number(raw) - extent.low; out[i] = x >= 0 && x < extent.span ? groups![x]! - 1 : -1; }
+      }
+      return out;
+    }
+    const slots = this.hash!.find(keys, n);
+    if (groups === null) return slots;
+    for (let i = 0; i < n; i++) { const s = slots[i]!; out[i] = s < 0 ? -1 : groups[s]! - 1; }
+    return out;
+  }
+  contains(keys: readonly Vector[], n: number): Vector {
+    const g = this.find(keys, n), out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = g[i]! >= 0 ? 1 : 0;
+    return new Vector(D.Boolean, n, out);
+  }
+  /** How many build rows a group has. */
+  size(group: number): number { return this.start === null ? 1 : this.start[group + 1]! - this.start[group]!; }
+
+  /**
+   * Writes pairs of a build row (`li`) and a probe row (`ri`) with the same key, by probe row and then by build row, until
+   * the arrays are full. Moves `c` to where the next call goes on, which is `found.length` when there is nothing left.
+   */
+  pairs(found: Int32Array, c: Cursor, li: Int32Array, ri: Int32Array): number {
+    const { start, rows } = this, limit = li.length, n = found.length;
+    let m = 0, i = c.row;
+    if (start === null) {
+      const end = Math.min(n, i + limit);
+      for (; i < end; i++) { const g = found[i]!; li[m] = g; ri[m] = i; m += g >= 0 ? 1 : 0; }
+      c.row = end;
+      return m;
+    }
+    for (let at = c.at; i < n; i++) {
+      const g = found[i]!;
+      if (g < 0) continue;
+      const end = start[g + 1]!, from = at < 0 ? start[g]! : at, to = Math.min(end, from + limit - m);
+      for (let k = from; k < to; k++) { li[m] = rows![k]!; ri[m++] = i; }
+      if (m === limit) {
+        if (to < end) { c.row = i; c.at = to; } else { c.row = i + 1; c.at = -1; }
+        return m;
+      }
+      at = -1;
+    }
+    c.row = n; c.at = -1;
+    return m;
+  }
+}

@@ -14,6 +14,8 @@ export interface ScanRequest {
   readonly filters: readonly Expr[];
   /** Enough rows; more are allowed. */
   readonly limit: number | null;
+  /** Rows to leave out first. Only set for tables with `supportsSkip`, which must then do so exactly. */
+  readonly skip?: number;
 }
 /** A table that queries can read, and perhaps change. Implement `schema` and `scan` to add a data source. */
 export interface TableProvider {
@@ -26,6 +28,8 @@ export interface TableProvider {
   readonly logicalPlan?: LogicalPlan;
   columnDefault?(column: string): Expr | null;
   supportsFilters?(filters: readonly Expr[]): FilterSupport[];
+  /** Set when `scan` can leave out the first rows itself. */
+  readonly supportsSkip?: boolean;
   scan(session: SessionState, request: ScanRequest): Promise<ExecutionPlan>;
   insertInto?(session: SessionState, input: ExecutionPlan, op: 'append' | 'overwrite' | 'replace'): Promise<ExecutionPlan>;
   deleteFrom?(session: SessionState, filters: readonly Expr[]): Promise<ExecutionPlan>;

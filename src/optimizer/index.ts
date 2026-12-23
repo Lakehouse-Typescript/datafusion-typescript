@@ -4,6 +4,7 @@ import { Config } from '../session/config.ts';
 import type { SessionState } from '../session/state.ts';
 import { analyze } from './analyzer.ts';
 import { createContext } from './context.ts';
+import { resolveLambdaVariables } from './lambda-variables.ts';
 import { optimize } from './optimizer.ts';
 import { analyzerRules, optimizerRules } from './rules.ts';
 import { typeCoercion } from './type-coercion.ts';
@@ -18,7 +19,7 @@ export interface OptimizeOptions {
 }
 /** Resolves the types of a plan, as every plan needs before it can run. */
 export function analyzePlan(plan: LogicalPlan, state: SessionState, { observe }: OptimizeOptions = {}): LogicalPlan {
-  return analyze(plan, analyzerRules, createContext(state), observe && ((rule, p) => observe('analyze', rule, p)));
+  return analyze(plan, analyzerRules, createContext(state), observe && ((rule, p) => { if (rule !== resolveLambdaVariables.name) observe('analyze', rule, p); }));
 }
 /** Makes a plan ready to run and as cheap as possible. */
 export function optimizePlan(plan: LogicalPlan, state: SessionState, options: OptimizeOptions = {}): LogicalPlan {

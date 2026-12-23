@@ -1,8 +1,10 @@
 // Ported from Apache DataFusion (Apache-2.0).
-import { DataType as D, Field, isBinary, isString, type DataType } from '../arrow/datatype.ts';
+import { DataType as D, Field, isBinary, isString, typeEquals, type DataType } from '../arrow/datatype.ts';
+import { regexCoercion } from '../arrow/coercion.ts';
 import { Scalar, Vector, type Datum } from '../arrow/vector.ts';
+import { BinaryExpr } from '../logical/expr.ts';
 import { execErr, planErr } from '../util/errors.ts';
-import { RegexError, compileRegex, forEachMatch, regexIsMatch, regexReplacer } from '../util/regex.ts';
+import { RegexError, compileRegex, forEachMatch, isCostlyRegex, regexIsMatch, regexReplacer } from '../util/regex.ts';
 import { allScalar } from './kernels.ts';
 import { sig, signature, type TypeSignature } from './signature.ts';
 import { STR, astral, cells, charCount, charIndex, mapBound, mapLeaf, type Int } from './string.ts';
@@ -125,6 +127,14 @@ export const regexpFunctions: readonly ScalarFunction[] = [
     name: 'regexp_like', signature: signature(sig.oneOf(sig.coercible(STR, STR), sig.coercible(STR, STR, STR))),
     returnType: (a) => (a.types[0]!.kind === 'Null' ? D.Null : D.Boolean),
     invoke: (args, ctx) => mapBound(plainFlags('regexp_like', args), ctx, like),
+    /** The operators know faster ways for simple patterns. */
+    simplify([s, pattern, flags], info) {
+      const f = flags === undefined ? '' : flags.kind === 'literal' && flags.value.type.kind === 'Utf8' ? flags.value.value : null, op = f === '' ? '~' : f === 'i' ? '~*' : null;
+      if (op === null) return null;
+      const a = info.typeOf(s!), b = info.typeOf(pattern!), t = regexCoercion(a, b);
+      return t === null ? null : new BinaryExpr(typeEquals(a, t) ? s! : s!.cast(t), op, typeEquals(b, t) ? pattern! : pattern!.cast(t));
+    },
+    keepCall: ([s, pattern, flags]) => !s!.isNull && typeof pattern!.value === 'string' && !(typeof flags?.value === 'string' && flags.value.includes('g')) && isCostlyRegex(pattern!.value, (flags?.value as string | null | undefined) ?? ''),
     doc: doc('Tests whether a regular expression matches somewhere in a string.', 'regexp_like(str, regexp[, flags])', "regexp_like('Köln', '[a-zA-Z]ö[a-zA-Z]{2}') = true"),
   },
   {

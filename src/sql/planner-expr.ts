@@ -669,8 +669,8 @@ function decimalLiteral(text: string, negative: boolean): Expr {
 
 // ---- window frames ----
 function windowFrame(f: FrameSpec): WindowFrame {
-  if (f.start.k === 'following' && f.start.value === null) throw planErr('Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING');
-  if (f.end !== null && f.end.k === 'preceding' && f.end.value === null) throw planErr('Invalid window frame: end bound cannot be UNBOUNDED PRECEDING');
+  if (f.start.k === 'following') { if (f.start.value === null) throw planErr('Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING'); }
+  else if (f.end !== null && f.end.k === 'preceding' && f.end.value === null) throw planErr('Invalid window frame: end bound cannot be UNBOUNDED PRECEDING');
   const bound = (b: FrameBound): Bound => (b.k === 'current' ? { kind: 'current' } : { kind: b.k, value: b.value === null ? Scalar.uint64(null) : offset(b.value, f.units) });
   return new WindowFrame(f.units, bound(f.start), f.end === null ? { kind: 'current' } : bound(f.end));
 }

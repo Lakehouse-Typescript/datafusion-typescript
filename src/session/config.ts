@@ -11,9 +11,10 @@ export type SettingKey = SettingName | `datafusion.${SettingName}`;
 
 const GROUPS: Record<string, string> = { catalog: 'CatalogOptions', execution: 'ExecutionOptions', optimizer: 'OptimizerOptions', sql_parser: 'SqlParserOptions', explain: 'ExplainOptions', format: 'FormatOptions', spark: 'SparkOptions' };
 const known = (k: string): k is SettingName => Object.hasOwn(SETTINGS, k);
-const external = (why: string, value: string, type: string): DataFusionError => new DataFusionError('EXTERNAL', why).context(`Error parsing '${value}' as ${type}`);
-const LIMITS: Record<string, readonly [bigint, bigint]> = { usize: [0n, (1n << 64n) - 1n], u64: [0n, (1n << 64n) - 1n], i32: [-(1n << 31n), (1n << 31n) - 1n], i64: [-(1n << 63n), (1n << 63n) - 1n], u8: [0n, 255n] };
-function int(s: string, type: keyof typeof LIMITS): bigint {
+export const external = (why: string, value: string, type: string): DataFusionError => new DataFusionError('EXTERNAL', why).context(`Error parsing '${value}' as ${type}`);
+const LIMITS: Record<string, readonly [bigint, bigint]> = { usize: [0n, (1n << 64n) - 1n], u64: [0n, (1n << 64n) - 1n], u32: [0n, (1n << 32n) - 1n], i32: [-(1n << 31n), (1n << 31n) - 1n], i64: [-(1n << 63n), (1n << 63n) - 1n], u8: [0n, 255n] };
+/** Reads an integer the way Rust does. */
+export function int(s: string, type: keyof typeof LIMITS): bigint {
   const [lo, hi] = LIMITS[type]!;
   if (s === '') throw external('cannot parse integer from empty string', s, type);
   if (!(lo < 0n ? /^[+-]?\d+$/ : /^\+?\d+$/).test(s)) throw external('invalid digit found in string', s, type);
@@ -144,10 +145,12 @@ export class Config {
       for (const k of DYNAMIC) this.values.set(k, value);
       return;
     }
-    try {
-      const k = this.find(key.slice(11), false);
-      this.values.set(k, check(k, SETTINGS[k][0], value));
-    } catch (e) { throw e instanceof DataFusionError ? e.context(`Error setting config ${key}`) : e; }
+    try { this.assign(key.slice(11), value); } catch (e) { throw e instanceof DataFusionError ? e.context(`Error setting config ${key}`) : e; }
+  }
+  /** Sets a value by the name without `datafusion.`. Errors do not say which setting it was. */
+  assign(name: string, value: string): void {
+    const k = this.find(name, false);
+    this.values.set(k, check(k, SETTINGS[k][0], value));
   }
   reset(key: string): void {
     if (key.startsWith('datafusion.runtime.')) {

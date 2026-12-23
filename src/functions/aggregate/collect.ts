@@ -177,6 +177,7 @@ export const nthValue: AggregateFunction = {
   },
   stateTypes: (a) => [D.List(a.returnField.type)],
   orderSensitive: true,
+  rejectsDistinct: true,
   doc: doc('Statistical', 'Returns the nth value in a group of values.', 'nth_value(expression, n ORDER BY expression)'),
 };
 
@@ -187,11 +188,14 @@ export class Fraction {
   private readonly fn: string;
   private readonly descending: boolean;
   private readonly fixed: number | null;
+  /** Rows are looked at one by one instead of a batch at a time. This decides which values an error names. */
+  private readonly byRow: boolean;
   private seen: Float64Array = new Float64Array(0);
   constructor(a: AggregateArgs, position: number, fn: string) {
     const s = a.scalars[position];
     this.fn = fn;
     this.descending = a.orderBy[0]?.descending === true;
+    this.byRow = fn === 'PERCENTILE_CONT' && a.grouped === true && !a.distinct;
     this.fixed = s ? this.check(s) : null;
   }
   private check(s: Scalar): number {
@@ -205,19 +209,33 @@ export class Fraction {
   /** Reads the fractions of a batch of rows. */
   read(v: Vector | undefined, groups: Int32Array, numGroups: number): void {
     if (this.fixed !== null) return;
-    const seen = (this.seen = fitWith(this.seen, numGroups, NaN));
-    for (let i = 0; i < v!.length; i++) {
-      const p = v!.get(i) as number | null, g = groups[i]!, was = seen[g]!;
-      if (p === null) continue;
-      if (p !== p && (numGroups === 1 || this.fn !== 'PERCENTILE_CONT')) throw execErr('Percentile value must be between 0.0 and 1.0 inclusive, NaN is invalid');
-      if (was === p) continue;
-      if (was === was) {
-        const swap = p < was && !(numGroups > 1 && this.fn === 'PERCENTILE_CONT');
-        throw execErr(`Percentile value for '${this.fn}' must be constant across the aggregation, found differing values ${rustFloat(swap ? p : was)} and ${rustFloat(swap ? was : p)}`);
-      }
-      try { seen[g] = this.range(p); } catch (e) { throw execErr((e as Error).message); }
+    const seen = (this.seen = fitWith(this.seen, numGroups, NaN)), p = v!.plain(), d = p.data as Float64Array, valid = p.validity;
+    if (this.byRow) {
+      for (let i = 0; i < d.length; i++) if (valid === null || valid[i] === 1) this.settle(groups[i]!, d[i]!, false);
+      return;
+    }
+    const lo = new Float64Array(numGroups).fill(Infinity), hi = new Float64Array(numGroups).fill(-Infinity), odd = new Uint8Array(numGroups);
+    for (let i = 0; i < d.length; i++) {
+      if (valid !== null && valid[i] === 0) continue;
+      const g = numGroups === 1 ? 0 : groups[i]!, x = d[i]!;
+      if (x !== x) odd[g] = 1;
+      if (x < lo[g]!) lo[g] = x;
+      if (x > hi[g]!) hi[g] = x;
+    }
+    for (let g = 0; g < numGroups; g++) {
+      if (odd[g] === 1) throw execErr('Percentile value must be between 0.0 and 1.0 inclusive, NaN is invalid');
+      if (lo[g] === Infinity && hi[g] === -Infinity) continue;
+      if (lo[g] !== hi[g]) throw this.differ(lo[g]!, hi[g]!);
+      if (seen[g] !== lo[g]) this.settle(g, lo[g]!, true);
     }
   }
+  private settle(g: number, p: number, newFirst: boolean): void {
+    const was = this.seen[g]!;
+    if (was === p) return;
+    if (was === was) throw newFirst ? this.differ(p, was) : this.differ(was, p);
+    try { this.seen[g] = this.range(p); } catch (e) { throw execErr((e as Error).message); }
+  }
+  private differ(a: number, b: number): Error { return execErr(`Percentile value for '${this.fn}' must be constant across the aggregation, found differing values ${rustFloat(a)} and ${rustFloat(b)}`); }
   get(g: number): number {
     const p = this.fixed ?? (g < this.seen.length ? this.seen[g]! : NaN);
     if (p !== p) throw execErr(`Percentile value for '${this.fn}' could not be determined: no non-null percentile value was seen`);

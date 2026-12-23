@@ -1,8 +1,10 @@
 import type { DataType, Field } from '../arrow/datatype.ts';
 import type { Datum, Scalar, Vector } from '../arrow/vector.ts';
 import type { SortOptions } from '../arrow/sort.ts';
+import type { FunctionOrder } from '../physical/order.ts';
 import type { Signature } from './signature.ts';
-import type { AggregateExpr, Expr, WindowExpr } from '../logical/expr.ts';
+import type { Operator } from '../arrow/coercion.ts';
+import type { AggregateExpr, Expr, LiteralExpr, WindowExpr } from '../logical/expr.ts';
 
 /** What a function may read from the session it runs in. */
 export interface FunctionSession {
@@ -26,6 +28,12 @@ export interface CallContext {
   readonly session: FunctionSession;
 }
 
+/**
+ * Where an expression should be computed: a literal, a column, a cheap value that shrinks the data and belongs next to
+ * the scan (`leaf`, such as one field of a struct), or anything else, which stays where it is written.
+ */
+export type Placement = 'literal' | 'column' | 'leaf' | 'keep';
+
 /** A function of one row, called on whole columns at a time. */
 export interface ScalarFunction {
   readonly name: string;
@@ -42,15 +50,34 @@ export interface ScalarFunction {
    * otherwise a Vector of `ctx.n` rows (a Scalar is accepted and stands for every row).
    */
   invoke(args: readonly Datum[], ctx: CallContext): Datum;
+  /** For functions whose results have to be awaited, such as calls to a service. The engine then uses this instead of `invoke`. */
+  invokeAsync?(args: readonly Datum[], ctx: CallContext): Promise<Datum>;
   /** Rewrites a call at planning time, for example `coalesce` into CASE. Return null to keep the call. */
   simplify?(args: readonly Expr[], info: SimplifyInfo): Expr | null;
-  /** Set when arguments must not be evaluated eagerly for every row (CASE-like functions). */
-  readonly shortCircuits?: boolean;
+  /** The values of an argument for which a call gives exactly `constant`, if they are one range. */
+  preimage?(args: readonly Expr[], constant: Expr, info: SimplifyInfo): Preimage | null;
+  /** Whether planning should not compute a call with these constants: it is costly, or `simplify` gives something that says more. */
+  keepCall?(args: readonly Scalar[]): boolean;
+  /** Set when arguments must not be evaluated eagerly for every row (CASE-like functions). `afterFirst` still evaluates the first one. */
+  readonly shortCircuits?: boolean | 'afterFirst';
+  /** What is known about the order and range of the results. */
+  readonly ordering?: FunctionOrder;
+  /** The result is null whenever an argument is null. */
+  readonly strict?: boolean;
   /** Name of the result column, when it is not `name(arg,arg)`. */
   schemaName?(args: readonly Expr[]): string;
+  /** Where a call should be computed, given the same about its arguments. The default is `keep`. */
+  placement?(args: readonly Placement[]): Placement;
+  /**
+   * For functions that build structs: which argument each field holds. An argument that is not a literal is null in
+   * `scalars`. Null when the fields are not known.
+   */
+  structFields?(scalars: readonly (Scalar | null)[]): readonly { readonly name: string; readonly arg: number }[] | null;
   readonly doc?: FunctionDoc;
 }
-export interface SimplifyInfo { readonly session: FunctionSession; typeOf(e: Expr): DataType; nullable(e: Expr): boolean }
+/** Values of an argument from `lower` up to but not including `upper`. */
+export interface Preimage { readonly arg: Expr; readonly lower: Scalar; readonly upper: Scalar }
+export interface SimplifyInfo { readonly session: FunctionSession; /** Set when `now()` must stay a call. */ readonly keepNow?: boolean; field?(e: Expr): Field; typeOf(e: Expr): DataType; nullable(e: Expr): boolean }
 export interface FunctionDoc { readonly description: string; readonly syntax: string; readonly example?: string; readonly section?: string }
 
 /** The lambda argument of a higher-order function. */
@@ -93,6 +120,10 @@ export interface AggregateArgs {
   readonly orderBy: readonly SortOptions[];
   readonly orderByTypes: readonly DataType[];
   readonly session: FunctionSession;
+  /** There is a GROUP BY. Some functions treat ties or bad arguments a little differently then. */
+  readonly grouped?: boolean;
+  /** Rows given to `update` are known to arrive in ORDER BY order, within each group. */
+  readonly presorted?: boolean;
 }
 /** Keeps the running state of an aggregate for every group. */
 export interface Accumulator {
@@ -127,6 +158,8 @@ export interface AggregateFunction {
   readonly orderSensitive?: boolean;
   /** DISTINCT changes nothing (min, max, bit_and). */
   readonly ignoresDistinct?: boolean;
+  /** DISTINCT is not implemented (stddev, corr, nth_value). */
+  readonly rejectsDistinct?: boolean;
   /** Written as `f(x) WITHIN GROUP (ORDER BY y)`; the ordered expression is passed as the first argument. */
   readonly withinGroup?: boolean;
   /** Whether IGNORE NULLS / RESPECT NULLS is allowed. */
@@ -138,6 +171,8 @@ export interface AggregateFunction {
   windowSchemaName?(e: WindowExpr): string;
   /** Rewrites a call at planning time. Return null to keep it. */
   simplify?(e: AggregateExpr, info: SimplifyInfo): Expr | null;
+  /** Rewrites a call on `arg op constant` so that it aggregates `arg` alone, which other calls also do. Return null to keep it. */
+  splitConstant?(e: AggregateExpr, arg: Expr, op: Operator, constant: LiteralExpr): Expr | null;
   readonly doc?: FunctionDoc;
 }
 
@@ -146,7 +181,10 @@ export interface WindowArgs {
   readonly scalars: readonly (Scalar | null)[];
   readonly returnField: Field;
   readonly ignoreNulls: boolean;
+  /** Rows arrive in the opposite of the order that was asked for. */
+  readonly reversed: boolean;
 }
+/** One partition whose rows are all there, in window order. */
 export interface WindowPartition {
   readonly n: number;
   readonly args: readonly Vector[];
@@ -156,14 +194,58 @@ export interface WindowPartition {
   /** Frame bounds per row, end exclusive. Computed on first use. */
   frame(): { start: Int32Array; end: Int32Array };
 }
+/**
+ * Consecutive rows, by partition and then in window order. Rows that nothing needs any more are dropped from the front,
+ * so that positions of earlier rows can be negative. Arrays have one entry per row.
+ */
+export interface WindowRows {
+  readonly n: number;
+  readonly args: readonly Vector[];
+  /** Rows before this one belong to partitions that are complete. */
+  readonly closed: number;
+  /** Where each row's partition starts and ends (exclusive). The end is `n` as long as more rows can follow. */
+  readonly partStart: Int32Array;
+  readonly partEnd: Int32Array;
+  /** The same for its peers. */
+  readonly peerStart: Int32Array;
+  readonly peerEnd: Int32Array;
+  /** Number of peer groups before the row's own in its partition. */
+  readonly peerIndex: Int32Array;
+  /** Bounds of each row's frame. Known for the rows that are being answered. */
+  readonly frameStart: Int32Array;
+  readonly frameEnd: Int32Array;
+  /** Every frame starts with its partition. */
+  readonly anchored: boolean;
+}
+/** Answers rows as they come. Whatever it remembers must follow `shift`. */
+export interface WindowEvaluator {
+  /** Results of rows `from` to `to` (exclusive), which follow those of the call before. */
+  evaluate(rows: WindowRows, from: number, to: number): Vector;
+  /** Rows before this one can be answered now. All of them if it is left out. */
+  ready?(rows: WindowRows): number;
+  /** First row still needed after the rows before `next` were answered, besides the frames of later rows. The default is `next`. */
+  needs?(rows: WindowRows, next: number): number;
+  /** The first `count` rows were dropped. */
+  shift?(count: number): void;
+}
 export interface WindowFunction {
   readonly name: string;
   readonly aliases?: readonly string[];
   readonly signature: Signature;
   coerceTypes?(types: readonly DataType[]): DataType[];
   returnField(args: readonly Field[], name: string): Field;
-  /** Results for one partition whose rows are already in window order. */
-  evaluate(p: WindowPartition, args: WindowArgs): Vector;
+  /** Checks constant arguments and returns what computes the results. `perPartition` is the simple way to write one. */
+  create(args: WindowArgs): WindowEvaluator;
+  /** Can answer rows before their partition is complete. */
+  readonly streams?: boolean;
+  /** The results depend on the frame. */
+  readonly usesFrame?: boolean;
+  /** Results never go down within a partition. */
+  readonly rises?: boolean;
+  /** The function that gives the same results for rows in opposite order when `reversed` is set. */
+  reverse?(): WindowFunction;
+  /** How many rows after the current one it can look at, or null if there is no such number. Null is the default. */
+  lookahead?(scalars: readonly (Scalar | null)[]): number | null;
   readonly nullTreatment?: boolean;
   readonly doc?: FunctionDoc;
 }

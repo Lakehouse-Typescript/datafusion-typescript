@@ -1,0 +1,81 @@
+/* Runs statements and queries for a session. */
+import { RecordBatch } from '../arrow/batch.ts';
+import type { TableProvider } from '../catalog/provider.ts';
+import { createExternalTable } from '../datasource/external.ts';
+import { collectPartition, mergePartitions } from '../exec/batches.ts';
+import type { PlanStage } from '../exec/explain.ts';
+import type { Expr } from '../logical/expr.ts';
+import { type CreateExternalTable, EmptyRelation, Explain, type LogicalPlan } from '../logical/plan.ts';
+import { DFSchema } from '../logical/schema.ts';
+import { createContext } from '../optimizer/context.ts';
+import { analyzePlan, coerceTypes, optimizePlan } from '../optimizer/index.ts';
+import { simplifyExpr } from '../optimizer/simplify/index.ts';
+import { type ExecutionPlan, TaskContext } from '../physical/plan.ts';
+import { type ExplainedStages, PhysicalPlanner } from '../physical/planner.ts';
+import type { Statement } from '../sql/ast.ts';
+import { DataFusionError, notImpl, planErr } from '../util/errors.ts';
+import { type StatementHost, runDdl, runStatement } from './ddl.ts';
+import type { SessionState } from './state.ts';
+
+export interface RunOptions { readonly signal?: AbortSignal | null }
+export class Engine implements StatementHost {
+  readonly state: SessionState;
+  constructor(state: SessionState) { this.state = state; }
+
+  parseOne(sql: string): Statement {
+    const all = this.state.parse(sql);
+    if (all.length > 1) throw notImpl('The context currently only supports a single SQL statement');
+    if (all.length === 0) throw planErr('No SQL statements were provided in the query string');
+    return all[0]!;
+  }
+  /** Runs what a statement does to the session, if anything. The plan it returns gives the rows of the result. */
+  async begin(p: LogicalPlan): Promise<LogicalPlan> {
+    if (p.kind === 'ddl') return (await runDdl(this, p)) ? new EmptyRelation(false) : p;
+    return p.kind === 'statement' ? runStatement(this, p) ?? p : p;
+  }
+  /** Plans a statement and runs `begin` for it. */
+  async sql(statement: string | Statement): Promise<LogicalPlan> { return this.begin(await this.state.plan(typeof statement === 'string' ? this.parseOne(statement) : statement)); }
+
+  optimize(p: LogicalPlan, options: { readonly keepNow?: boolean } = {}): LogicalPlan { return p.kind === 'explain' ? this.explained(p).plan : optimizePlan(p, this.state, options); }
+  coerce(p: LogicalPlan): LogicalPlan { return coerceTypes(p, this.state); }
+  constant(e: Expr): Expr { return simplifyExpr(e, DFSchema.empty(), createContext(this.state)); }
+  externalTable(op: CreateExternalTable): Promise<TableProvider> { return createExternalTable(op, this.state); }
+
+  /** Optimizes the plan of an EXPLAIN and takes notes. */
+  private explained(e: Explain): { readonly plan: Explain; readonly notes: ExplainedStages } {
+    const stages: PlanStage[] = [{ name: 'initial_logical_plan', text: e.plan.toString() }];
+    const add = (name: string, p: LogicalPlan): void => { stages.push({ name, text: p.toString() }); };
+    const wants = e.verbose && e.format === 'indent', observe = wants ? (_: unknown, rule: string, p: LogicalPlan): void => add(`logical_plan after ${rule}`, p) : undefined;
+    let plan = e.plan;
+    try {
+      const analyzed = analyzePlan(plan, this.state, observe && { observe });
+      add('analyzed_logical_plan', analyzed);
+      plan = optimizePlan(analyzed, this.state, { analyzed: true, ...(observe && { observe }) });
+    } catch (x) {
+      if (!(x instanceof DataFusionError) || x.wrapped === null) throw x;
+      stages.push({ name: `logical_plan after ${x.wrapped.by}`, text: x.wrapped.error.message });
+      return { plan: e, notes: { stages, failed: true } };
+    }
+    return { plan: new Explain(plan, e.verbose, e.format, e.statistics), notes: { stages, failed: false } };
+  }
+  /** The operators that a plan runs as. */
+  async physical(p: LogicalPlan): Promise<ExecutionPlan> {
+    const planner = new PhysicalPlanner(this.state);
+    if (p.kind !== 'explain') return planner.create(optimizePlan(p, this.state));
+    const { plan, notes } = this.explained(p);
+    return planner.create(plan, notes);
+  }
+
+  private context({ signal = null }: RunOptions): TaskContext { return new TaskContext(this.state, this.state.functionSession(), { signal }); }
+  /** Rows of a plan as they are produced. Leaving the loop stops the query. */
+  async *stream(p: ExecutionPlan, options: RunOptions = {}): AsyncGenerator<RecordBatch, void, undefined> {
+    const ctx = this.context(options);
+    try { yield* mergePartitions(p, ctx); } finally { ctx.end(); }
+  }
+  /** All rows, by partition. */
+  async partitions(p: ExecutionPlan, options: RunOptions = {}): Promise<RecordBatch[][]> {
+    const ctx = this.context(options);
+    try { return await Promise.all(Array.from({ length: p.partitioning.count }, (_, i) => collectPartition(p, i, ctx))); } finally { ctx.end(); }
+  }
+  async collect(p: LogicalPlan): Promise<RecordBatch[][]> { return this.partitions(await this.physical(p)); }
+}

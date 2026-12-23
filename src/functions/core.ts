@@ -48,8 +48,8 @@ function namedType(name: string, s: Scalar | null | undefined): DataType {
 function typeNamed(text: string): DataType {
   try { return parseDataType(text); } catch (e) { throw execErr((e as Error).message); }
 }
-/** `e` cast to `t`, or `e` itself when it already has that type. */
-const castTo = (e: Expr, t: DataType, info: SimplifyInfo, safe: boolean, nullable = true): Expr => (typeEquals(info.typeOf(e), t) ? e : new CastExpr(e, new Field('', t, nullable), safe));
+/** `e` cast to `t`, or `e` itself when it already has that type. A type given by name also takes an extension type off. */
+const castTo = (e: Expr, t: DataType, info: SimplifyInfo, safe: boolean, nullable = true, byName = false): Expr => (typeEquals(info.typeOf(e), t) && !(byName && info.field !== undefined && 'ARROW:extension:name' in info.field(e).metadata) ? e : new CastExpr(e, new Field('', t, nullable), safe));
 
 function convert(d: Datum, t: DataType, safe: boolean): Datum {
   if (!typeEquals(d.type, t) && !canCast(d.type, t)) throw notImpl(`Unsupported ${safe ? 'TRY_CAST' : 'CAST'} from ${typeToString(d.type)} to ${typeToString(t)}`);
@@ -63,11 +63,12 @@ function castByName(name: string, safe: boolean, d: FunctionDoc): ScalarFunction
     returnType: (a) => namedType(name, a.scalars[1]),
     returnField: (a) => { need(name, 2, a.scalars); return new Field(name, namedType(name, a.scalars[1]), safe || a.fields.some((f) => f.nullable)); },
     invoke: (args, ctx) => convert(args[0]!, ctx.returnType, safe),
+    keepCall: () => true,
     simplify(args, info) {
       need(name, 2, args);
       const [e, t] = args as [Expr, Expr], text = t.kind === 'literal' ? constantText(t.value) : null;
       if (text === null) throw execErr(`${name} requires its second argument to be a constant string, got ${t}`);
-      return castTo(e, typeNamed(text), info, safe);
+      return castTo(e, typeNamed(text), info, safe, true, true);
     },
   };
 }
@@ -78,6 +79,7 @@ function castLike(name: string, safe: boolean, d: FunctionDoc): ScalarFunction {
     returnType: (a) => a.types[1]!,
     returnField: (a) => { need(name, 2, a.fields); const t = a.types[1]!; return new Field(name, t, safe || a.fields[0]!.nullable || isNull(t)); },
     invoke: (args, ctx) => convert(args[0]!, ctx.returnType, safe),
+    keepCall: () => true,
     simplify(args, info) {
       need(name, 2, args);
       const [e, like] = args as [Expr, Expr], t = info.typeOf(like);
@@ -196,13 +198,14 @@ const coalesce: ScalarFunction = {
   returnField: coalesceField,
   invoke: firstNonNull,
   simplify: coalesceToCase,
-  shortCircuits: true,
+  shortCircuits: 'afterFirst',
   doc: doc(CONDITIONAL, 'Returns the first argument that is not null, or null when all are.', 'coalesce(expression1[, ..., expression_n])', "coalesce(NULL, NULL, 'datafusion')"),
 };
 
 const NVL_TYPES: readonly DataType[] = [D.Boolean, D.UInt8, D.UInt16, D.UInt32, D.UInt64, D.Int8, D.Int16, D.Int32, D.Int64, D.Float32, D.Float64, D.Utf8View, D.Utf8, D.LargeUtf8];
 const nvl: ScalarFunction = {
   ...coalesce,
+  shortCircuits: true,
   name: 'nvl',
   aliases: ['ifnull'],
   coerceTypes(types) {
@@ -223,6 +226,7 @@ const nvl2: ScalarFunction = {
   },
   returnType: (a) => a.types[1]!,
   returnField: (a) => new Field('nvl2', a.types[1]!, a.fields[1]!.nullable || a.fields[2]!.nullable, mergedMetadata(a.fields.slice(1, 3))),
+  keepCall: () => true,
   invoke(args, ctx) {
     const [tested, yes, no] = args as [Datum, Datum, Datum];
     if (tested instanceof Scalar) return tested.isNull ? no : yes;
@@ -336,6 +340,7 @@ const struct: ScalarFunction = {
   returnType: structType,
   returnField: (a) => new Field('struct', structType(a), false),
   invoke: makeStruct,
+  structFields: (args) => args.map((_, arg) => ({ name: `c${arg}`, arg })),
   doc: doc(STRUCT, 'Makes a struct from the arguments. The fields are named `c0`, `c1` and so on.', 'struct(expression1[, ..., expression_n])', 'struct(a, b)'),
 };
 const namedStructType = (a: ReturnArgs): DataType => {
@@ -356,6 +361,18 @@ const namedStruct: ScalarFunction = {
   returnType: namedStructType,
   returnField: (a) => new Field('named_struct', namedStructType(a), false),
   invoke: (args, ctx) => makeStruct(args.filter((_, i) => i % 2 === 1), ctx),
+  structFields(args) {
+    if (args.length === 0 || args.length % 2 !== 0) return null;
+    const out: { name: string; arg: number }[] = [], names = new Set<unknown>();
+    for (let i = 0; i < args.length; i += 2) {
+      const k = args[i]!;
+      // A repeated name always means its first occurrence, so later ones have no field of their own.
+      if (k === null || k.type.kind !== 'Utf8' || k.value === null || names.has(k.value)) return null;
+      names.add(k.value);
+      out.push({ name: k.value as string, arg: i + 1 });
+    }
+    return out;
+  },
   doc: doc(STRUCT, 'Makes a struct from pairs of field names and values.', 'named_struct(expression1_name, expression1_input[, ..., expression_n_name, expression_n_input])', "named_struct('field_a', a, 'field_b', b)"),
 };
 
@@ -426,7 +443,7 @@ function constructorArgument(base: Expr, key: Expr | undefined): Expr | null {
   }
   return found;
 }
-const getField: ScalarFunction = {
+export const getField: ScalarFunction = {
   name: 'get_field',
   signature: signature(sig.userDefined),
   coerceTypes: (types) => { atLeast2(types); return [...types]; },
@@ -454,6 +471,7 @@ const getField: ScalarFunction = {
     if (v !== null) return path.length === 1 ? v : new ScalarFnExpr(getField, [v, ...path.slice(1)]);
     return nested ? new ScalarFnExpr(getField, [base, ...path]) : null;
   },
+  placement: ([base, ...keys]) => ((base === 'column' || base === 'leaf') && keys.every((k) => k === 'literal') ? 'leaf' : 'keep'),
   doc: doc(OTHER, 'Returns the value of a struct field or map key. Several names reach into nested values. `struct_column[\'field\']` does the same.', 'get_field(expression, field_name[, field_name2, ...])', "get_field(my_struct, 'field_a')"),
 };
 
@@ -521,7 +539,7 @@ const version: ScalarFunction = {
 };
 /** Functions that only a file scan can answer. A plan replaces the call with a column of the scan. */
 function fromScan(name: string, t: DataType, d: FunctionDoc): ScalarFunction {
-  return { name, doc: d, signature: signature(sig.nullary, 'volatile'), returnType: () => t, invoke: () => { throw execErr(`${name}() is source dependent and cannot be evaluated directly`); } };
+  return { name, doc: d, signature: signature(sig.nullary, 'volatile'), returnType: () => t, placement: () => 'leaf', invoke: () => { throw execErr(`${name}() is source dependent and cannot be evaluated directly`); } };
 }
 
 export const coreFunctions: readonly ScalarFunction[] = [

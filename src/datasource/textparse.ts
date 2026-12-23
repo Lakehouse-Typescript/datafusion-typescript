@@ -1,33 +1,13 @@
 /* Turning ranges of bytes into numbers, strings and timestamps without going through intermediate strings. */
 import { Buffer, isAscii } from 'node:buffer';
-import { DataType as D, debugStr, intWidth, typeToString, unitPerSecond, type DataType, type DecimalType, type Field, type TimestampType } from '../arrow/datatype.ts';
+import { DataType as D, debugStr, debugType, intWidth, typeToString, unitPerSecond, type DataType, type DecimalType, type TimestampType } from '../arrow/datatype.ts';
 import { Vector, allocBig, allocNum, storageOf, type NumData } from '../arrow/vector.ts';
 import { fitsInt } from '../arrow/cast.ts';
 import { MAX_SAFE, f16round, norm, parseDecimal, parseFloatStrict, parseInteger, pow10n } from '../util/num.ts';
 import { daysFromCivil, formatDate, formatOffset, formatTime, getZone, parseDate, parseTime, parseTimestamp } from '../util/time.ts';
 import { arrowErr, type DataFusionError } from '../util/errors.ts';
 
-/** A type as Rust's `{:?}` prints it, which some of arrow's messages use. */
-export function debugType(t: DataType): string {
-  const field = (f: Field): string => {
-    const meta = Object.entries(f.metadata);
-    return `Field { ${f.name === 'item' ? '' : `name: ${debugStr(f.name)}, `}data_type: ${debugType(f.type)}${f.nullable ? ', nullable: true' : ''}${meta.length === 0 ? '' : `, metadata: {${meta.map(([k, v]) => `${debugStr(k)}: ${debugStr(v)}`).join(', ')}}`} }`;
-  };
-  switch (t.kind) {
-    case 'Timestamp': return `Timestamp(${t.unit}, ${t.tz === null ? 'None' : `Some(${debugStr(t.tz)})`})`;
-    case 'Time32': case 'Time64': case 'Duration': case 'Interval': return `${t.kind}(${t.unit})`;
-    case 'FixedSizeBinary': return `FixedSizeBinary(${t.size})`;
-    case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return `${t.kind}(${t.precision}, ${t.scale})`;
-    case 'List': case 'LargeList': case 'ListView': case 'LargeListView': return `${t.kind}(${field(t.item)})`;
-    case 'FixedSizeList': return `FixedSizeList(${field(t.item)}, ${t.size})`;
-    case 'Struct': return `Struct([${t.fields.map(field).join(', ')}])`;
-    case 'Map': return `Map(${field(t.entries)}, ${t.sorted})`;
-    case 'Union': return `Union([${t.fields.map(([id, f]) => `(${id}, ${field(f)})`).join(', ')}], ${t.mode})`;
-    case 'Dictionary': return `Dictionary(${debugType(t.key)}, ${debugType(t.value)})`;
-    case 'RunEndEncoded': return `RunEndEncoded(${field(t.runEnds)}, ${field(t.values)})`;
-    default: return t.kind;
-  }
-}
+export { debugType };
 
 /** A view of `b` with Node's string methods. */
 export const asBuffer = (b: Uint8Array): Buffer => Buffer.from(b.buffer, b.byteOffset, b.byteLength);

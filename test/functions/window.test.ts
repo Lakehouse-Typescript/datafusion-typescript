@@ -4,6 +4,7 @@ import { DataType as D, Field, typeEquals, typeToString, type DataType } from '.
 import { Scalar, Vector } from '../../src/arrow/vector.ts';
 import { castVector } from '../../src/arrow/cast.ts';
 import { verifyArguments } from '../../src/functions/signature.ts';
+import type { WindowRows } from '../../src/functions/types.ts';
 import { windowFunctions } from '../../src/functions/window.ts';
 import { oracle, python } from '../support/oracle.ts';
 
@@ -17,6 +18,8 @@ const T: Record<string, [DataType, (string | null)[]]> = {
 const column = (c: string): Vector => T[c]![0].kind === 'Null' ? Vector.nulls(D.Null, K.length) : castVector(Vector.from(D.Utf8, T[c]![1]), T[c]![0]);
 const literal = (x: string): Scalar => (x === 'NULL' ? Scalar.fromVector(Vector.nulls(D.Null, 1), 0) : x.startsWith("'") ? Scalar.fromVector(Vector.from(D.Utf8, [x.slice(1, -1)]), 0) : x.includes('.') ? Scalar.float64(Number(x)) : Scalar.int64(Number(x)));
 
+const NO_ROWS = new Int32Array(0);
+const onePartition = (n: number): WindowRows => ({ n, args: [], closed: n, partStart: new Int32Array(n), partEnd: new Int32Array(n).fill(n), peerStart: NO_ROWS, peerEnd: NO_ROWS, peerIndex: NO_ROWS, frameStart: NO_ROWS, frameEnd: NO_ROWS, anchored: false });
 /** A frame of rows relative to the current one, or the default: everything up to the last peer. */
 type Frame = [preceding: number, following: number];
 function run(call: string, frame?: Frame): [string, (string | null)[]] {
@@ -27,7 +30,8 @@ function run(call: string, frame?: Frame): [string, (string | null)[]] {
   const scalars = typed.map((v, i) => (items[i] instanceof Scalar ? Scalar.fromVector(v, 0) : null)), returnField = f.returnField(fields, 'r');
   const peerStart = Int32Array.from(K, (k) => K.indexOf(k)), peerEnd = Int32Array.from(K, (k) => K.lastIndexOf(k) + 1), within = (x: number): number => Math.min(n, Math.max(0, x));
   const start = Int32Array.from(K, (_, i) => (frame ? within(i - frame[0]) : 0)), end = frame ? Int32Array.from(K, (_, i) => Math.max(start[i]!, within(i + frame[1] + 1))) : peerEnd;
-  const v = f.evaluate({ n, args: typed.map((x, i) => scalars[i]?.toVector(n) ?? x), peerStart, peerEnd, frame: () => ({ start, end }) }, { argFields: fields, scalars, returnField, ignoreNulls: !!ignore });
+  const args = typed.map((x, i) => scalars[i]?.toVector(n) ?? x), evaluator = f.create({ argFields: fields, scalars, returnField, ignoreNulls: !!ignore, reversed: false });
+  const v = evaluator.evaluate({ ...onePartition(n), args, peerStart, peerEnd, peerIndex: Int32Array.from(K, (k) => [...new Set(K)].indexOf(k)), frameStart: start, frameEnd: end, anchored: frame === undefined }, 0, n);
   assert.ok(typeEquals(v.type, returnField.type) && v.length === n, call);
   assert.equal(returnField.name, 'r');
   return [typeToString(v.type), [...castVector(v, D.Utf8)] as (string | null)[]];
@@ -88,7 +92,7 @@ test('nullability and metadata of the result', () => {
 
 test('ntile on more rows than buckets and the reverse', () => {
   const f = windowFunctions.find((x) => x.name === 'ntile')!, returnField = f.returnField([], 'r');
-  const tiles = (n: number, k: number): unknown[] => [...f.evaluate({ n, args: [], peerStart: new Int32Array(n), peerEnd: new Int32Array(n), frame: () => assert.fail() }, { argFields: [new Field('n', D.Int64)], scalars: [Scalar.int64(k)], returnField, ignoreNulls: false })];
+  const tiles = (n: number, k: number): unknown[] => [...f.create({ argFields: [new Field('n', D.Int64)], scalars: [Scalar.int64(k)], returnField, ignoreNulls: false, reversed: false }).evaluate(onePartition(n), 0, n)];
   assert.deepEqual(tiles(10, 4), [1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
   assert.deepEqual(tiles(3, 5), [1, 2, 3]);
   assert.deepEqual(tiles(4, 2), [1, 1, 2, 2]);

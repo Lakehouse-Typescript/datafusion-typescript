@@ -47,7 +47,7 @@ export function canCast(from: DataType, to: DataType): boolean {
   if (t === 'Boolean') return isInteger(to) || isFloat(to) || isString(to);
   if (t === 'FixedSizeBinary') return isBinary(to) && u !== 'FixedSizeBinary';
   if (isBinary(from)) return isBinary(to) ? !(t === 'BinaryView' && u === 'FixedSizeBinary') : isString(to);
-  if (isString(from)) return u !== 'FixedSizeBinary' && u !== 'Null';
+  if (isString(from)) return u !== 'FixedSizeBinary' && u !== 'Null' && u !== 'Duration';
   if (isString(to)) return true;
   if (isBinary(to)) return (u === 'Binary' || u === 'LargeBinary') && isInteger(from);
   const zoned = (x: string): boolean => x === 'Timestamp' || x === 'Duration';

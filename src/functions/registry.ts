@@ -10,6 +10,7 @@ import { higherOrderFunctions } from './higher-order.ts';
 import { mapFunctions } from './map.ts';
 import { mathFunctions } from './math.ts';
 import { regexpFunctions } from './regexp.ts';
+import { seriesFunctions } from './series.ts';
 import { stringFunctions } from './string.ts';
 import type { AggregateFunction, FunctionSession, HigherOrderFunction, ScalarFunction, WindowFunction } from './types.ts';
 import { unicodeFunctions } from './unicode.ts';
@@ -56,6 +57,6 @@ export class FunctionRegistry {
     this.aggregate = new FunctionTable(from?.aggregate ?? aggregateFunctions);
     this.window = new FunctionTable(from?.window ?? windowFunctions);
     this.higherOrder = new FunctionTable(from?.higherOrder ?? higherOrderFunctions);
-    this.table = new FunctionTable(from?.table ?? []);
+    this.table = new FunctionTable(from?.table ?? seriesFunctions);
   }
 }

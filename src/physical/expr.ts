@@ -1,20 +1,22 @@
 /* Expressions bound to column positions, evaluated a batch at a time. */
-import { DataType as D, type DataType, Field, type Metadata, NO_META, Schema, isFloat, isInteger, isList, metaEquals, typeEquals, typeEquivalent, typeToString } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, Field, type Metadata, NO_META, Schema, isFloat, isInteger, isList, isNested, metaEquals, typeEquals, typeEquivalent, typeToString } from '../arrow/datatype.ts';
 import { RecordBatch } from '../arrow/batch.ts';
 import { arith, negate, bitwise } from '../arrow/arith.ts';
 import { cast } from '../arrow/cast.ts';
 import { type Operator, binarySignature, canCast, castsStructs, nestedCastProblem } from '../arrow/coercion.ts';
-import { and, compare, distinctFrom, isNullMask, not, or, spread } from '../arrow/compare.ts';
+import { and, compare, distinctFrom, identical, isNullMask, not, or, spread } from '../arrow/compare.ts';
 import { keyText } from '../arrow/intern.ts';
 import { concatElements, like, regexMatch } from '../arrow/like.ts';
 import { type Datum, type Raw, Scalar, Vector, concat, maskToIndices, storageOf, toVector } from '../arrow/vector.ts';
-import type { CallContext, FieldOrLambda, FunctionSession, HigherOrderFunction, LambdaArg, ScalarFunction } from '../functions/types.ts';
+import { verifyArguments } from '../functions/signature.ts';
+import type { CallContext, FieldOrLambda, FunctionSession, HigherOrderFunction, LambdaArg, Placement, ScalarFunction } from '../functions/types.ts';
 import { objectId, precedence, scalarDebug, scalarText } from '../logical/expr.ts';
-import { execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
+import { arrowErr, execErr, internalErr, notImpl, planErr } from '../util/errors.ts';
+import type { KeyRangeBitmap } from './key-range.ts';
 
 export type PhysicalExpr =
   | Column | Literal | Binary | Not | Negative | IsNull | Like | SimilarPattern | InList | Case | Cast | ScalarCall | HigherOrderCall
-  | Lambda | LambdaVariable | SubqueryValue | DynamicFilter | NoOp | UnknownColumn | AsyncCall;
+  | Lambda | LambdaVariable | SubqueryValue | DynamicFilter | HashLookup | KeyRoute | NoOp | UnknownColumn | AsyncCall;
 
 const NONE: readonly PhysicalExpr[] = Object.freeze([]);
 /** What every physical expression can do. */
@@ -92,6 +94,8 @@ export class Column extends PhysicalExprBase {
   sql(): string { return this.name; }
   protected makeKey(): string { return `c${this.index}${lit(this.name)}`; }
 }
+/** Text that is equal exactly for the same value of the same type. */
+export const scalarKey = (v: Scalar): string => typeToString(v.type) + (v.type.kind.startsWith('Float') && Object.is(v.value, -0) ? '-0' : scalarDebug(v));
 export class Literal extends PhysicalExprBase {
   readonly kind = 'literal';
   readonly value: Scalar;
@@ -103,7 +107,7 @@ export class Literal extends PhysicalExprBase {
   protected resolve(): Field { return new Field('lit', this.value.type, this.value.isNull, this.metadata); }
   toString(): string { return scalarText(this.value); }
   sql(): string { return this.toString(); }
-  protected makeKey(): string { return `l${lit(typeToString(this.value.type) + (this.value.type.kind.startsWith('Float') && Object.is(this.value.value, -0) ? '-0' : scalarDebug(this.value)))}${metaKey(this.metadata)}`; }
+  protected makeKey(): string { return `l${lit(scalarKey(this.value))}${metaKey(this.metadata)}`; }
 }
 export const TRUE = new Literal(Scalar.bool(true)), FALSE = new Literal(Scalar.bool(false));
 
@@ -139,9 +143,8 @@ export class Binary extends PhysicalExprBase {
     const r = this.right.evaluate(b);
     switch (op) {
       case '+': case '-': case '*': case '/': case '%': return arith(op, l, r, n, this.checked);
-      case '=': case '!=': case '<': case '<=': case '>': case '>=': return compare(op, l, r, n);
-      case 'IS DISTINCT FROM': return distinctFrom(l, r, n, false);
-      case 'IS NOT DISTINCT FROM': return distinctFrom(l, r, n, true);
+      case '=': case '!=': case '<': case '<=': case '>': case '>=': comparable(l.type, op, r.type); return compare(op, l, r, n);
+      case 'IS DISTINCT FROM': case 'IS NOT DISTINCT FROM': comparable(l.type, op, r.type); return distinctFrom(l, r, n, op === 'IS NOT DISTINCT FROM');
       case '~~': return like(l, r, n, false, false);
       case '~~*': return like(l, r, n, false, true);
       case '!~~': return like(l, r, n, true, false);
@@ -202,6 +205,11 @@ export class Binary extends PhysicalExprBase {
   }
 }
 const OP_NAMES: Partial<Record<Operator, string>> = { '@>': 'AtArrow', '<@': 'ArrowAt', '->': 'Arrow', '->>': 'LongArrow', '#>': 'HashArrow', '#>>': 'HashLongArrow', '@@': 'AtAt', '#-': 'HashMinus', '@?': 'AtQuestion', '?': 'Question', '?&': 'QuestionAnd', '?|': 'QuestionPipe', DIV: 'IntegerDivide', ':': 'Colon' };
+/** Refuses values of different types, such as decimals with another scale. */
+function comparable(l: DataType, op: Operator, r: DataType): void {
+  const a = l.kind === 'Dictionary' ? l.value : l, b = r.kind === 'Dictionary' ? r.value : r;
+  if (!typeEquals(a, b) && !isNested(a) && a.kind !== 'Null' && b.kind !== 'Null') throw arrowErr(`Invalid argument error: Invalid comparison operation: ${typeToString(a)} ${op} ${typeToString(b)}`);
+}
 function indicesOf(d: Uint8Array, want: 0 | 1, count: number): Int32Array {
   const out = new Int32Array(count);
   for (let i = 0, k = 0; i < d.length; i++) if (d[i] === want) out[k++] = i;
@@ -475,7 +483,7 @@ export class Case extends PhysicalExprBase {
     for (let i = 0; i < this.branches.length && (open > 0 || i === 0); i++) {
       const [w, t] = this.branches[i]!;
       let m = w.evaluate(left);
-      if (operand !== null) m = m.type.kind === 'Null' || operand.type.kind === 'Null' ? Scalar.bool(null) : compare('=', m, operand, open);
+      if (operand !== null) m = m.type.kind === 'Null' || operand.type.kind === 'Null' ? Scalar.bool(null) : identical(m, operand, open);
       if (m.type.kind !== 'Boolean' && m.type.kind !== 'Null') throw internalErr('WHEN expression did not return a BooleanArray');
       if (m instanceof Scalar) {
         if (m.value !== true) continue;
@@ -529,6 +537,8 @@ function assemble(parts: readonly { rows: Int32Array | null; value: Datum }[], t
   return concat(vs, type).take(idx, covered < n);
 }
 /** `CASE x WHEN 1 THEN 'a' WHEN 2 THEN 'b' …` with constants only: one lookup per row. */
+/** Key of a value, where -0.0 is not 0.0. */
+const exact = (v: Raw): Raw => (Object.is(v, -0) ? '-0' : v);
 class CaseLookup {
   private readonly at: Map<Raw, number>;
   private readonly values: Vector;
@@ -539,7 +549,7 @@ class CaseLookup {
     if (storageOf(type) === 'code') return null;
     for (const [w, t] of c.branches) {
       if (w.kind !== 'literal' || t.kind !== 'literal') return null;
-      const v = w.value.value;
+      const v = exact(w.value.value);
       if (v !== null && typeof v === 'object') return null;
       if (v !== null && !at.has(v)) at.set(v, out.length);
       out.push(t.value.value);
@@ -549,7 +559,7 @@ class CaseLookup {
     return new CaseLookup(at, Vector.from(type, out), out.length - 1);
   }
   evaluate(d: Datum, n: number): Datum {
-    const at = this.at, miss = this.miss, find = (v: Raw): number => (v === null ? miss : at.get(v) ?? miss);
+    const at = this.at, miss = this.miss, find = (v: Raw): number => (v === null ? miss : at.get(exact(v)) ?? miss);
     if (d instanceof Scalar) return Scalar.fromVector(this.values, find(d.value));
     const v = d.codes !== null ? d.dict! : d, m = v.length, per = new Int32Array(m);
     for (let i = 0; i < m; i++) per[i] = find(v.get(i));
@@ -614,17 +624,19 @@ export class ScalarCall extends PhysicalExprBase {
   constructor(func: ScalarFunction, args: readonly PhysicalExpr[], returnField: Field, session: FunctionSession) { super(); this.func = func; this.args = args; this.returnField = returnField; this.session = session; }
   static of(func: ScalarFunction, args: readonly PhysicalExpr[], s: Schema, session: FunctionSession): ScalarCall {
     const fields = args.map((a) => a.field(s)), ra = { fields, types: fields.map((f) => f.type), scalars: args.map((a) => (a.kind === 'literal' ? a.value : null)) };
+    verifyArguments(func, fields);
     return new ScalarCall(func, args, func.returnField ? func.returnField(ra) : new Field(func.name, func.returnType(ra), true), session);
   }
   get name(): string { return this.func.name; }
   children(): readonly PhysicalExpr[] { return this.args; }
   withChildren(c: readonly PhysicalExpr[]): PhysicalExpr { return new ScalarCall(this.func, c, this.returnField, this.session); }
   protected resolve(): Field { return this.returnField; }
-  evaluate(b: RecordBatch): Datum {
+  private prepare(b: RecordBatch): { args: Datum[]; ctx: CallContext } {
     if (this.forSchema !== b.schema) { this.argFields = this.args.map((a) => a.field(b.schema)); this.forSchema = b.schema; }
-    const args = this.args.map((a) => a.evaluate(b)), n = b.numRows;
-    return checkRows(this.func.invoke(args, { n, returnField: this.returnField, returnType: this.returnField.type, argFields: this.argFields!, session: this.session }), args, n, `UDF ${this.name}`);
+    return { args: this.args.map((a) => a.evaluate(b)), ctx: { n: b.numRows, returnField: this.returnField, returnType: this.returnField.type, argFields: this.argFields!, session: this.session } };
   }
+  evaluate(b: RecordBatch): Datum { const { args, ctx } = this.prepare(b); return checkRows(this.func.invoke(args, ctx), args, ctx.n, `UDF ${this.name}`); }
+  async evaluateAsync(b: RecordBatch): Promise<Datum> { const { args, ctx } = this.prepare(b); return checkRows(await this.func.invokeAsync!(args, ctx), args, ctx.n, `UDF ${this.name}`); }
   toString(): string { return `${this.name}(${this.args.join(', ')})`; }
   sql(): string { return `${this.name}(${this.args.map((a) => a.sql()).join(', ')})`; }
   protected makeKey(): string { return `f${objectId(this.func)}${fieldKey(this.returnField)}(${keysOf(this.args)})`; }
@@ -776,6 +788,42 @@ export class DynamicFilter extends PhysicalExprBase {
   sql(): string { return `DynamicFilter [ ${this.cell.generation === 1 ? 'empty' : this.current.sql()} ]`; }
   protected makeKey(): string { return `dyn${objectId(this.cell)}(${keysOf(this.children())})`; }
 }
+/** Keys gathered by a hash join. */
+export interface KeySet {
+  /** For each row whether its key is there, as booleans without nulls. */
+  contains(keys: readonly Vector[], n: number): Vector;
+}
+/** Whether a row's key is among those of a join's build side. */
+export class HashLookup extends PhysicalExprBase {
+  readonly kind = 'hashLookup';
+  readonly keys: readonly PhysicalExpr[];
+  readonly set: KeySet;
+  /** Where the keys lie, if there is one integer key. */
+  readonly bitmap: KeyRangeBitmap | null;
+  constructor(keys: readonly PhysicalExpr[], set: KeySet, bitmap: KeyRangeBitmap | null = null) { super(); this.keys = keys; this.set = set; this.bitmap = bitmap; }
+  children(): readonly PhysicalExpr[] { return this.keys; }
+  withChildren(c: readonly PhysicalExpr[]): PhysicalExpr { return new HashLookup(c, this.set, this.bitmap); }
+  evaluate(b: RecordBatch): Datum { return this.set.contains(this.keys.map((k) => k.column(b)), b.numRows); }
+  protected resolve(): Field { return bool(this, false); }
+  toString(): string { return 'hash_lookup'; }
+  sql(): string { return 'hash_lookup'; }
+  protected makeKey(): string { return `lookup${objectId(this.set)}(${keysOf(this.keys)})`; }
+}
+/** The number of the partition that a row belongs to, by its key. */
+export class KeyRoute extends PhysicalExprBase {
+  readonly kind = 'keyRoute';
+  readonly keys: readonly PhysicalExpr[];
+  readonly route: (keys: readonly Vector[], n: number) => Int32Array;
+  readonly text: string;
+  constructor(keys: readonly PhysicalExpr[], route: (keys: readonly Vector[], n: number) => Int32Array, text: string) { super(); this.keys = keys; this.route = route; this.text = text; }
+  children(): readonly PhysicalExpr[] { return this.keys; }
+  withChildren(c: readonly PhysicalExpr[]): PhysicalExpr { return new KeyRoute(c, this.route, this.text); }
+  evaluate(b: RecordBatch): Datum { return new Vector(D.UInt64, b.numRows, Float64Array.from(this.route(this.keys.map((k) => k.column(b)), b.numRows))); }
+  protected resolve(): Field { return new Field(this.text, D.UInt64, false); }
+  toString(): string { return this.text; }
+  sql(): string { return this.text; }
+  protected makeKey(): string { return `route${objectId(this.route)}(${keysOf(this.keys)})`; }
+}
 export class NoOp extends PhysicalExprBase {
   readonly kind = 'noop';
   children(): readonly PhysicalExpr[] { return NONE; }
@@ -836,8 +884,10 @@ export function columnsOf(e: PhysicalExpr): Column[] {
 }
 /** Moves every column to another position; `to` maps old to new. */
 export const reindex = (e: PhysicalExpr, to: (i: number) => number): PhysicalExpr => mapUp(e, (x) => { if (x.kind !== 'column') return x; const i = to(x.index); return i === x.index ? x : new Column(x.name, i); });
-const isVolatileNode = (e: PhysicalExpr): boolean => (e.kind === 'call' && e.func.signature.volatility === 'volatile') || (e.kind === 'higherOrder' && e.func.volatility === 'volatile');
+export const isVolatileNode = (e: PhysicalExpr): boolean => (e.kind === 'call' && e.func.signature.volatility === 'volatile') || (e.kind === 'higherOrder' && e.func.volatility === 'volatile');
 export const isVolatile = (e: PhysicalExpr): boolean => some(e, isVolatileNode);
+/** Where an expression is best computed: `leaf` ones as close to the data as possible. */
+export function placementOf(e: PhysicalExpr): Placement { return e.kind === 'column' || e.kind === 'literal' ? e.kind : e.kind === 'call' ? (e.func.placement?.(e.args.map(placementOf)) ?? 'keep') : 'keep'; }
 export const isTrue = (e: PhysicalExpr): boolean => e.kind === 'literal' && e.value.value === true;
 
 // ---- which truth values a predicate can take, given that one expression is null ----

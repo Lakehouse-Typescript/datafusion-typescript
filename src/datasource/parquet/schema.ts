@@ -1,6 +1,6 @@
 /* Ported from Apache Arrow parquet-rs (Apache-2.0). Maps Parquet schemas to Arrow schemas and back. */
 import {
-  DataType, Field, Schema, typeEquals, typeToString, valueType, type DataType as DT, type ListType, type Metadata, type StructType, type TimeUnit,
+  DataType, Field, Schema, isList, typeEquals, typeToString, valueType, type DataType as DT, type ListType, type Metadata, type StructType, type TimeUnit,
 } from '../../arrow/datatype.ts';
 import { decodeArrowSchema } from './flatbuf.ts';
 import {
@@ -223,6 +223,8 @@ export interface SchemaOptions {
   readonly skipMetadata?: boolean;
   /** Ignore the Arrow schema the writer embedded. */
   readonly skipArrowSchema?: boolean;
+  /** A table the file belongs to. Its strings and binaries are read with the types the table has for them. */
+  readonly table?: Schema | null;
 }
 const INT96_UNIT: Record<string, TimeUnit> = { s: 'Second', ms: 'Millisecond', us: 'Microsecond', ns: 'Nanosecond' };
 
@@ -265,6 +267,8 @@ export function arrowSchemaOf(meta: FileMeta, o: SchemaOptions = {}): { schema: 
     const to = DataType.Timestamp(unit, o.coerceInt96Tz ?? null);
     nodes = nodes.map((n) => mapLeaves(n, (l) => { const t = l.field.type; return l.leaf!.physical === 'INT96' && t.kind === 'Timestamp' && t.unit === 'Nanosecond' && t.tz === null ? to : t; }));
   }
+  const { table } = o;
+  if (table) nodes = nodes.map((n) => { const f = table.field(n.field.name); return f === undefined ? n : likeTable(n, f.type); });
   nodes = nodes.map((n) => {
     let f = n.field;
     if (o.skipMetadata !== false) f = f.withMetadata(Object.fromEntries(Object.entries(f.metadata).filter(([k]) => k === 'ARROW:extension:name' || k === 'ARROW:extension:metadata')));
@@ -273,6 +277,26 @@ export function arrowSchemaOf(meta: FileMeta, o: SchemaOptions = {}): { schema: 
     return f === n.field ? n : { ...n, field: f };
   });
   return { schema: new Schema(nodes.map((n) => n.field), o.skipMetadata !== false ? undefined : metadata), nodes };
+}
+const isBinary = (t: DT): boolean => t.kind === 'Binary' || t.kind === 'LargeBinary' || t.kind === 'BinaryView';
+/** How to read values of a type for a table that has another type for them. Only what takes no conversion. */
+function textLike(want: DT, t: DT, binaryAsString: boolean): DT {
+  switch (want.kind) {
+    case 'Utf8': case 'LargeUtf8': return binaryAsString && isBinary(t) ? want : t;
+    case 'Utf8View': return t.kind === 'Utf8' || t.kind === 'LargeUtf8' || (binaryAsString && isBinary(t)) ? want : t;
+    case 'BinaryView': return isBinary(t) ? want : t;
+    default: return t;
+  }
+}
+function likeTable(n: ArrowNode, want: DT, binaryAsString = true): ArrowNode {
+  if (n.leaf !== null) { const t = textLike(want, n.field.type, binaryAsString); return t === n.field.type ? n : { ...n, field: n.field.withType(t) }; }
+  const t = n.field.type;
+  let kids: readonly ArrowNode[];
+  if (t.kind === 'Struct' && want.kind === 'Struct') kids = n.children.map((c) => { const f = want.fields.find((x) => x.name === c.field.name); return f === undefined ? c : likeTable(c, f.type, binaryAsString); });
+  else if (t.kind === 'Map' && want.kind === 'Map' && want.entries.type.kind === 'Struct') { const { fields } = want.entries.type; kids = n.children.map((c, i) => likeTable(c, fields[i]!.type, false)); }
+  else if (isList(t) && isList(want) && t.kind === want.kind) kids = n.children.map((c) => likeTable(c, want.item.type, binaryAsString));
+  else return n;
+  return kids.every((k, i) => k === n.children[i]) ? n : withChildren(n, kids);
 }
 const asString = (t: DT): DT =>
   t.kind === 'Binary' ? DataType.Utf8 : t.kind === 'LargeBinary' ? DataType.LargeUtf8 : t.kind === 'BinaryView' ? DataType.Utf8View : t.kind === 'Dictionary' ? DataType.Dictionary(t.key, asString(t.value)) : t;

@@ -1,7 +1,8 @@
 /* count, sum and avg. Ported from Apache DataFusion (Apache-2.0). */
-import { DataType as D, type DataType, type DecimalType, DECIMAL_MAX, Field, isDecimal, typeToString } from '../../arrow/datatype.ts';
+import { DataType as D, type DataType, type DecimalType, DECIMAL_MAX, Field, isDecimal, isFloat, isInteger, typeToString } from '../../arrow/datatype.ts';
 import { Scalar, Vector, type Raw, type WideData } from '../../arrow/vector.ts';
 import { decimalLimit } from '../../arrow/arith.ts';
+import { AggregateExpr } from '../../logical/expr.ts';
 import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { execErr, notImpl } from '../../util/errors.ts';
@@ -250,6 +251,11 @@ export const sum: AggregateFunction = {
     throw notImpl(`Sum not supported for ${a.returnField.name}: ${typeToString(t)}`);
   },
   stateTypes: (a) => [a.returnField.type],
+  /** `sum(x + 1)` is `sum(x) + 1 * count(x)`. */
+  splitConstant(e, arg, op, constant) {
+    const t = constant.value.type;
+    return op !== '+' || !(isInteger(t) || isFloat(t)) ? null : e.with({ args: [arg] }).add(constant.mul(new AggregateExpr(count, [arg]).cast(t)));
+  },
   doc: doc('General', 'Returns the sum of all values in the specified column.', 'sum(expression)'),
 };
 

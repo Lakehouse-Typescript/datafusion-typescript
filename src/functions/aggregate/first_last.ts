@@ -43,6 +43,8 @@ class Edge implements Accumulator {
   private readonly args: AggregateArgs;
   private readonly last: boolean;
   private readonly skipNulls: boolean;
+  /** Of rows with equal ORDER BY values in a batch, the last one wins. */
+  private readonly lateTies: boolean;
   private readonly kept: Kept;
   /** The kept row's ORDER BY values, per column and group. */
   private readonly keys: Raw[][];
@@ -51,6 +53,7 @@ class Edge implements Accumulator {
   private readonly compare: ((g: number, cols: readonly Vector[], i: number) => number) | null;
   constructor(args: AggregateArgs, last: boolean, skipNulls: boolean) {
     this.args = args; this.last = last; this.skipNulls = skipNulls;
+    this.lateTies = last && (args.grouped !== true || UNGROUPED.has(args.argTypes[0]!.kind));
     this.kept = new Kept(args.argTypes[0]!);
     this.keys = args.orderBy.map(() => []);
     const types = args.orderByTypes.map(valueType);
@@ -61,13 +64,13 @@ class Edge implements Accumulator {
   }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number, orderBy: readonly Vector[] = []): void {
     const v = args[0]!;
-    this.offer(v, orderBy, this.skipNulls && v.nullCount > 0 ? v.validBytes() : null, groups, numGroups);
+    this.offer(v, orderBy, this.skipNulls && v.nullCount > 0 ? v.validBytes() : null, groups, numGroups, this.args.presorted === true);
   }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.offer(state[0]!, state.slice(1, -1), state[state.length - 1]!.plain().data as Uint8Array, groups, numGroups);
   }
-  private offer(v: Vector, order: readonly Vector[], usable: Uint8Array | null, groups: Int32Array, numGroups: number): void {
-    const { kept, last } = this, n = v.length, rows: number[] = [], base = kept.total;
+  private offer(v: Vector, order: readonly Vector[], usable: Uint8Array | null, groups: Int32Array, numGroups: number, sorted = false): void {
+    const { kept, last, lateTies } = this, n = v.length, rows: number[] = [], base = kept.total;
     kept.resize(numGroups);
     const at = kept.at;
     if (order.length === 0) {
@@ -83,19 +86,20 @@ class Edge implements Accumulator {
       }
     } else {
       // The best row of this batch first, then against the row kept so far.
-      const cmp = batchOrder(order, this.args.orderBy), best = (this.best = fit(this.best, numGroups)), touched: number[] = [];
+      const cmp = sorted ? null : batchOrder(order, this.args.orderBy), best = (this.best = fit(this.best, numGroups)), touched: number[] = [];
       for (let i = 0; i < n; i++) {
         if (usable !== null && usable[i] === 0) continue;
         const g = numGroups === 1 ? 0 : groups[i]!, b = best[g]!;
+        if (cmp === null && !last && at[g] !== 0) continue;
         if (b === 0) { best[g] = i + 1; touched.push(g); continue; }
+        if (cmp === null) { if (last) best[g] = i + 1; continue; }
         const c = cmp(b - 1, i);
-        // Without groups the last of equal rows wins, as in DataFusion.
-        if (last ? c < 0 || (c === 0 && numGroups === 1) : c > 0) best[g] = i + 1;
+        if (last ? c < 0 || (c === 0 && lateTies) : c > 0) best[g] = i + 1;
       }
       for (const g of touched) {
         const i = best[g]! - 1;
         best[g] = 0;
-        if (at[g] !== 0) { const c = this.compare!(g, order, i); if (last ? c >= 0 : c <= 0) continue; }
+        if (cmp !== null && at[g] !== 0) { const c = this.compare!(g, order, i); if (last ? c >= 0 : c <= 0) continue; }
         rows.push(i);
         at[g] = base + rows.length;
         for (let k = 0; k < order.length; k++) this.keys[k]![g] = order[k]!.get(i);
@@ -111,6 +115,8 @@ class Edge implements Accumulator {
   }
   byteSize(): number { return this.kept.byteSize(); }
 }
+/** Types for which DataFusion has no form of these functions that handles many groups at once. */
+const UNGROUPED: ReadonlySet<DataType['kind']> = new Set<DataType['kind']>(['Null', 'Boolean', 'Interval', 'Duration', 'FixedSizeBinary', 'Union', 'Dictionary', 'RunEndEncoded']);
 function compareKey(t: DataType, o: SortOptions, a: Raw, b: Raw): number {
   if (a === null || b === null) return a === b ? 0 : (a === null) === o.nullsFirst ? -1 : 1;
   return o.descending ? -cmpRaw(t, a, b) : cmpRaw(t, a, b);

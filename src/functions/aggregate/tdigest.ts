@@ -260,6 +260,7 @@ export const approxPercentileCont: AggregateFunction = {
   create: (a) => create(a, false),
   stateTypes,
   withinGroup: true,
+  rejectsDistinct: true,
   doc: doc('Approximate', 'Returns the approximate percentile of input values using the t-digest algorithm.', 'approx_percentile_cont(percentile [, centroids]) WITHIN GROUP (ORDER BY expression)'),
 };
 export const approxPercentileContWithWeight: AggregateFunction = {
@@ -279,6 +280,7 @@ export const approxPercentileContWithWeight: AggregateFunction = {
   },
   stateTypes,
   withinGroup: true,
+  rejectsDistinct: true,
   doc: doc('Approximate', 'Returns the weighted approximate percentile of input values using the t-digest algorithm.',
     'approx_percentile_cont_with_weight(weight, percentile [, centroids]) WITHIN GROUP (ORDER BY expression)'),
 };
@@ -291,5 +293,6 @@ export const approxMedian: AggregateFunction = {
     return isNull(a.argTypes[0]!) ? new NullResult(a.argTypes[0]!) : new Digests(a, 100, null);
   },
   stateTypes: (a) => (isNull(a.argTypes[0]!) ? [D.Null] : stateTypes()),
+  rejectsDistinct: true,
   doc: doc('Approximate', 'Returns the approximate median (50th percentile) of input values. It is an alias of `approx_percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.', 'approx_median(expression)'),
 };

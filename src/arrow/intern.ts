@@ -1,5 +1,5 @@
-import { type DataType, valueType } from './datatype.ts';
-import { Vector, type Raw, type WideData, UnionValue, storageOf, isBig, concat } from './vector.ts';
+import { type DataType, isFloat, valueType } from './datatype.ts';
+import { Vector, type NumData, type Raw, type WideData, UnionValue, storageOf, isBig, concat } from './vector.ts';
 import { IntervalValue } from '../util/time.ts';
 
 const f64 = new Float64Array(1), i32 = new Int32Array(f64.buffer);
@@ -27,6 +27,20 @@ export function keyText(v: Raw): string {
   }
 }
 
+/** Like `keyText`, but tells -0 from 0 as Arrow's own equality does. */
+export const exactText = (v: Raw): string =>
+  Object.is(v, -0) ? '-0,' : v instanceof Vector ? `[${v.length}:${Array.from(v, exactText).join('')}` : Array.isArray(v) ? `{${v.map(exactText).join('')}` : keyText(v);
+/** Whether a column of floats has a -0. */
+export function hasNegZero(v: Vector): boolean { const d = v.data as NumData; for (let i = 0; i < d.length; i++) if (d[i] === 0 && Object.is(d[i], -0)) return true; return false; }
+/** The same values with every -0 turned into 0. */
+export function withoutNegZero(v: Vector): Vector {
+  if (v.codes !== null) { const d = withoutNegZero(v.dict!); return d === v.dict ? v : Vector.encoded(v.type, v.codes, d, v.validity); }
+  if (isFloat(valueType(v.type))) return hasNegZero(v) ? new Vector(v.type, v.length, (v.data as Float64Array).map((x) => x + 0), v.validity) : v;
+  if (v.children.length === 0 || v.type.kind === 'Union') return v;
+  const kids = v.children.map(withoutNegZero);
+  return kids.every((k, i) => k === v.children[i]) ? v : new Vector(v.type, v.length, v.data, v.validity, v.offsets, kids);
+}
+
 /** The rows where the ids from `from` up to `to` appear first. Ids are given out in the order of rows. */
 function firstRows(ids: Int32Array, from: number, to: number): Int32Array {
   const out = new Int32Array(to - from);
@@ -48,15 +62,19 @@ class ColumnTable {
   private used = 0;
   private readonly map = new Map<string | bigint, number>();
   nullId = -1;
+  private minusZeroId = -1;
   private readonly parts: Vector[] = [];
   private lastDict: Vector | null = null;
   private lastIds = new Int32Array(0);
   /** Whether to hold on to one row of each value, for `values()`. */
   private readonly keeps: boolean;
+  /** Whether -0 differs from 0. Otherwise both are kept as 0. */
+  private readonly exact: boolean;
 
-  constructor(type: DataType, keeps: boolean) {
+  constructor(type: DataType, keeps: boolean, exact: boolean) {
     this.type = type;
     this.keeps = keeps;
+    this.exact = exact;
     const s = storageOf(valueType(type));
     this.mode = s === 'str' ? 'str' : s === 'list' || s === 'struct' || s === 'union' || s === 'bin' || s === 'interval' ? 'key' : 'num';
   }
@@ -81,7 +99,7 @@ class ColumnTable {
     }
     const out = new Int32Array(n), before = this.size;
     this.fill(v, n, insert, out);
-    if (this.keeps && this.size > before) this.parts.push(v.take(firstRows(out, before, this.size)));
+    if (this.keeps && this.size > before) { const rows = v.take(firstRows(out, before, this.size)); this.parts.push(this.exact ? rows : withoutNegZero(rows)); }
     return out;
   }
 
@@ -110,6 +128,10 @@ class ColumnTable {
     if (this.mode === 'num' && storageOf(v.type) !== 'null') {
       if (storageOf(v.type) === 'wide' && isBig(v.data)) return this.fillBig(v, n, insert, valid, out);
       const d = v.data as Float64Array;
+      if (this.exact && isFloat(valueType(v.type)) && hasNegZero(v)) {
+        for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? this.nullSlot(insert) : Object.is(d[i], -0) ? this.minusZeroSlot(insert) : this.one(d[i]!, insert);
+        return;
+      }
       let dense = this.dense;
       for (let i = 0; i < n; i++) {
         if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
@@ -129,7 +151,7 @@ class ColumnTable {
       }
       return;
     }
-    const map = this.map;
+    const map = this.map, text = this.exact ? exactText : keyText;
     if (this.mode === 'str' && storageOf(v.type) === 'str') {
       const d = v.data as string[];
       for (let i = 0; i < n; i++) {
@@ -144,7 +166,7 @@ class ColumnTable {
     for (let i = 0; i < n; i++) {
       const raw = v.get(i);
       if (raw === null) { out[i] = this.nullSlot(insert); continue; }
-      const x = keyText(raw);
+      const x = text(raw);
       let id = map.get(x);
       if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); } else id = -1; }
       out[i] = id;
@@ -154,23 +176,29 @@ class ColumnTable {
     if (this.nullId < 0 && insert) this.nullId = this.size++;
     return this.nullId;
   }
+  private minusZeroSlot(insert: boolean): number {
+    if (this.minusZeroId < 0 && insert) this.minusZeroId = this.size++;
+    return this.minusZeroId;
+  }
+  /** The id of one number. */
+  private one(x: number, insert: boolean): number {
+    if (x >= 0 && x < DENSE && (x | 0) === x) {
+      if (x < this.dense.length && this.dense[x] !== 0) return this.dense[x]! - 1;
+      if (!insert) return -1;
+      if (x >= this.dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, this.dense.length * 2, x + 1))); g.set(this.dense); this.dense = g; }
+      this.dense[x] = this.size + 1;
+      return this.size++;
+    }
+    const id = this.number(x, insert);
+    if (id === this.size) this.size++;
+    return id;
+  }
   private fillBig(v: Vector, n: number, insert: boolean, valid: Uint8Array | null, out: Int32Array): void {
     const d = v.data as WideData, map = this.map;
     for (let i = 0; i < n; i++) {
       if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
       const b = d[i] as bigint;
-      if (b <= 9007199254740991n && b >= -9007199254740991n) {
-        const x = Number(b);
-        let id: number;
-        if (x >= 0 && x < DENSE) {
-          if (x < this.dense.length && this.dense[x] !== 0) { out[i] = this.dense[x]! - 1; continue; }
-          if (!insert) { out[i] = -1; continue; }
-          if (x >= this.dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, this.dense.length * 2, x + 1))); g.set(this.dense); this.dense = g; }
-          id = this.size; this.dense[x] = ++this.size;
-        } else { id = this.number(x, insert); if (id === this.size) this.size++; }
-        out[i] = id;
-        continue;
-      }
+      if (b <= 9007199254740991n && b >= -9007199254740991n) { out[i] = this.one(Number(b), insert); continue; }
       let id = map.get(b);
       if (id === undefined) { if (insert) { id = this.size++; map.set(b, id); } else id = -1; }
       out[i] = id;
@@ -255,10 +283,13 @@ export class KeyTable {
   private readonly pairs: PairTable[];
   private readonly types: readonly DataType[];
   private rows = 0;
-  /** Without `keeps` the table takes less time and memory, but `keys()` is not available. */
-  constructor(types: readonly DataType[], keeps = true) {
+  /**
+   * Without `keeps` the table takes less time and memory, but `keys()` is not available. With `exact` -0 and 0 are two
+   * values, otherwise they are one, 0.
+   */
+  constructor(types: readonly DataType[], keeps = true, exact = false) {
     this.types = types;
-    this.cols = types.map((t) => new ColumnTable(t, keeps));
+    this.cols = types.map((t) => new ColumnTable(t, keeps, exact));
     this.pairs = types.slice(1).map(() => new PairTable());
   }
   get size(): number { return this.cols.length === 0 ? Math.min(1, this.rows) : this.cols.length === 1 ? this.cols[0]!.size : this.pairs[this.pairs.length - 1]!.size; }

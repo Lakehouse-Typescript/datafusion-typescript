@@ -1,15 +1,22 @@
 import type { Field } from '../arrow/datatype.ts';
 import type { Scalar } from '../arrow/vector.ts';
 import { type CatalogProvider, MemoryCatalog, MemorySchema, type SchemaProvider } from '../catalog/catalog.ts';
+import { INFORMATION_SCHEMA, InformationSchema } from '../catalog/information-schema.ts';
 import type { TableProvider } from '../catalog/provider.ts';
+import { type FileStore, LOCAL } from '../datasource/store.ts';
+import { datetimeFunctions, datetimeFunctionsFor } from '../functions/datetime.ts';
 import { FunctionRegistry } from '../functions/registry.ts';
-import type { FunctionSession } from '../functions/types.ts';
+import type { FunctionSession, ScalarFunction } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
-import { TableRef } from '../logical/schema.ts';
+import { DFSchema, TableRef } from '../logical/schema.ts';
+import { createContext } from '../optimizer/context.ts';
+import { simplifyExpr } from '../optimizer/simplify/index.ts';
+import { Coercer } from '../optimizer/type-coercion.ts';
 import type { Statement } from '../sql/ast.ts';
 import { GENERIC, dialectOf } from '../sql/dialect.ts';
 import { Parser } from '../sql/parser.ts';
+import type { StatisticsProvider } from '../physical/statistics.ts';
 import { StatementPlanner } from '../sql/planner-stmt.ts';
 import { tableNames } from '../sql/resolve.ts';
 import type { PlanSource } from '../sql/scope.ts';
@@ -26,8 +33,14 @@ export class SessionState {
   readonly config: Config;
   readonly catalogs = new Map<string, CatalogProvider>();
   readonly functions: FunctionRegistry;
+  /** Where the files of a URL are, by its scheme and host. */
+  readonly stores = new Map<string, FileStore>([['file://', LOCAL]]);
   readonly prepared = new Map<string, { readonly fields: readonly Field[]; readonly plan: LogicalPlan }>();
+  /** Asked for the statistics of an operator before the operator itself; the first answer counts. */
+  readonly statistics: StatisticsProvider[] = [];
   readonly variables: { user: VariableProvider | null; system: VariableProvider | null } = { user: null, system: null };
+  /** The functions whose result type contains the session time zone, and the zone they were made for. */
+  private zoned: { readonly zone: string | null; readonly functions: readonly ScalarFunction[] } = { zone: null, functions: datetimeFunctions };
   constructor(config: Config = new Config(), functions: FunctionRegistry = new FunctionRegistry()) {
     this.config = config;
     this.functions = functions;
@@ -45,7 +58,9 @@ export class SessionState {
     return c;
   }
   schema(r: TableRef): SchemaProvider {
-    const { catalog, schema } = this.resolve(r), s = this.catalog(catalog!).schema(schema!);
+    const { catalog, schema } = this.resolve(r), c = this.catalog(catalog!);
+    if (schema === INFORMATION_SCHEMA && this.config.bool('catalog.information_schema')) return new InformationSchema(this, this.config.bool('catalog.partition_information_schema') ? catalog : null);
+    const s = c.schema(schema!);
     if (s === undefined) throw planErr(`failed to resolve schema: ${schema}`);
     return s;
   }
@@ -65,11 +80,20 @@ export class SessionState {
     const d = dialectOf(this.config.get('sql_parser.dialect')!) ?? GENERIC;
     return new Parser(sql, d, this.config.num('sql_parser.recursion_limit')).statements();
   }
+  /** Makes the date and time functions follow the session time zone, except those a user replaced. */
+  private followTimeZone(): void {
+    const zone = this.config.get('execution.time_zone'), old = this.zoned, { scalar } = this.functions;
+    if (zone === old.zone) return;
+    const functions = datetimeFunctionsFor(zone);
+    functions.forEach((f, i) => { if (scalar.get(f.name) === old.functions[i]) scalar.add(f); });
+    this.zoned = { zone, functions };
+  }
   /** Plans a statement without optimizing it. */
   async plan(s: Statement): Promise<LogicalPlan> {
+    this.followTimeZone();
     const tables = new Map<string, TableProvider>();
     const source = new SessionSource(this, tables), planner = new StatementPlanner(source);
-    for (const n of tableNames(s)) {
+    for (const n of tableNames(s, (i) => planner.ident(i))) {
       if (n.length > 3) continue;
       const r = this.resolve(planner.tableRef(n)), k = r.toString();
       if (tables.has(k)) continue;
@@ -91,7 +115,8 @@ class SessionSource implements PlanSource {
   tableFunction(name: string, args: readonly Expr[]): TableProvider {
     const f = this.state.functions.table.get(name);
     if (f === undefined) throw planErr(`table function '${name}' not found`);
-    return f.call(args, this.state.functionSession());
+    const s = DFSchema.empty(), ctx = createContext(this.state), coercer = new Coercer(s, this.state.config.get('execution.time_zone'));
+    return f.call(args.map((a) => simplifyExpr(coercer.expr(a), s, ctx)), ctx.session);
   }
   scalar(name: string): ReturnType<PlanSource['scalar']> { return this.state.functions.scalar.get(name); }
   higherOrder(name: string): ReturnType<PlanSource['higherOrder']> { return this.state.functions.higherOrder.get(name); }
