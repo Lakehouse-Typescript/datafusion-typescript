@@ -1,4 +1,5 @@
 import type { Field } from '../arrow/datatype.ts';
+import type { Scalar } from '../arrow/vector.ts';
 import { type CatalogProvider, MemoryCatalog, MemorySchema, type SchemaProvider } from '../catalog/catalog.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { FunctionRegistry } from '../functions/registry.ts';
@@ -16,7 +17,7 @@ import { planErr } from '../util/errors.ts';
 import { Config } from './config.ts';
 
 /** `@name` and `@@name` values in SQL. */
-export interface VariableProvider { type(names: readonly string[]): Field | null; value(names: readonly string[]): unknown }
+export interface VariableProvider { type(names: readonly string[]): Field | null; value(names: readonly string[]): Scalar }
 let sessions = 0;
 
 /** Everything a session knows: settings, catalogs, functions and prepared statements. */
@@ -53,6 +54,11 @@ export class SessionState {
     let s: SchemaProvider;
     try { s = this.schema(r); } catch { return null; }
     return (await s.table(r.table)) ?? null;
+  }
+  /** Value of `@name` or `@@name`, or null without a provider for it. */
+  variable(names: readonly string[]): Scalar | null {
+    const p = names[0]?.startsWith('@@') ? this.variables.system : this.variables.user;
+    return p === null ? null : p.value(names);
   }
   functionSession(): FunctionSession { return { now: BigInt(Date.now()) * 1_000_000n, timeZone: this.config.get('execution.time_zone'), get: (k) => this.config.get(k) }; }
   parse(sql: string): Statement[] {
