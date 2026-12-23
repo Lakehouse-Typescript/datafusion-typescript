@@ -195,7 +195,7 @@ class Exchange {
   }
 }
 /** How long the steps for one input take, for EXPLAIN ANALYZE. */
-class Clock {
+export class Clock {
   private readonly fetch: Metric;
   private readonly split: Metric;
   private readonly sends: readonly Metric[];
@@ -272,7 +272,7 @@ export class RepartitionExec extends ExecutionPlan {
       // Under a limit, batches are put together before they are paid for.
       if (store !== null) { yield* lanes[0]!; return; }
       const ready = new Coalescer(schema, ctx.batchSize);
-      for await (const b of lanes[0]!) { ready.push(b); yield* ready.drain(); }
+      for await (const b of lanes[0]!) { ready.push(b); if (input.isUnbounded) ready.finish(); yield* ready.drain(); }
       ready.finish();
       yield* ready.drain();
     } finally { store?.memory.close(); }
@@ -304,6 +304,7 @@ export class RepartitionExec extends ExecutionPlan {
       const send = async (o: number, b: RecordBatch): Promise<void> => {
         if (joined === null) { await x.pay(lane(o), i, b); return; }
         joined[o]!.push(b);
+        if (input.isUnbounded) joined[o]!.finish();
         for (const full of joined[o]!.drain()) await x.pay(o, i, full);
       };
       void (async () => {

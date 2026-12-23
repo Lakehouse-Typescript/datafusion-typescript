@@ -14,6 +14,8 @@ export class KeyRangeBitmap {
   /** Bucket `(key - offset) >> shift` is set if it holds a key. */
   readonly shift: number;
   readonly bits: Uint8Array;
+  /** What has not been added to `bits` yet. */
+  private parts: readonly KeyRangePart[] | null = null;
   private constructor(offset: number, span: number, shift: number, bits: Uint8Array) { this.offset = offset; this.span = span; this.shift = shift; this.bits = bits; }
   private static empty(min: Scalar, max: Scalar): KeyRangeBitmap | null {
     const lo = small(min), hi = small(max);
@@ -26,8 +28,18 @@ export class KeyRangeBitmap {
   private bucket(key: number): number { return Math.min(Math.floor((key - this.offset) / 2 ** this.shift), this.bits.length - 1); }
   private get isFull(): boolean { return this.bits.indexOf(0) < 0 || this.bits.indexOf(0) > this.bucket(this.offset + this.span); }
   private add(keys: Vector): void {
-    const v = keys.plain(), valid = v.validBytes(), d = v.data as ArrayLike<number | bigint>;
-    for (let i = 0; i < v.length; i++) if (valid === null || valid[i] !== 0) this.bits[this.bucket(Number(d[i]!))] = 1;
+    const v = keys.plain(), valid = v.validBytes(), d = v.data as ArrayLike<number | bigint>, { bits, offset } = this, scale = 2 ** -this.shift, top = bits.length - 1;
+    for (let i = 0; i < v.length; i++) if (valid === null || valid[i] !== 0) bits[Math.min(Math.floor((Number(d[i]!) - offset) * scale), top)] = 1;
+  }
+  /** Adds the keys of a part. Its buckets are not larger than those here, so each of them lies in one or two. */
+  private addAll(p: KeyRangeBitmap): void {
+    const { bits } = this, from = p.bits, width = 2 ** p.shift, scale = 2 ** -this.shift, top = bits.length - 1, start = p.offset - this.offset, last = start + p.span;
+    for (let i = 0; i < from.length; i++) {
+      if (from[i] === 0) continue;
+      const lo = start + i * width;
+      bits[Math.min(Math.floor(lo * scale), top)] = 1;
+      bits[Math.min(Math.floor(Math.min(lo + width - 1, last) * scale), top)] = 1;
+    }
   }
   private addRange(lo: number, hi: number): void { if (lo <= hi) this.bits.fill(1, this.bucket(Math.max(lo, this.offset)), this.bucket(Math.min(hi, this.offset + this.span)) + 1); }
   /** Null if the keys are too close together for the bitmap to say more than their range. */
@@ -38,35 +50,41 @@ export class KeyRangeBitmap {
     b.add(keys);
     return b.isFull ? null : b;
   }
-  static union(min: Scalar, max: Scalar, parts: readonly KeyRangePart[]): KeyRangeBitmap | null {
+  /** All parts together. They are only added up if somebody wants to see how many buckets are set. */
+  static union(min: Scalar, max: Scalar, parts: readonly KeyRangePart[], shown = false): KeyRangeBitmap | null {
     const b = KeyRangeBitmap.empty(min, max);
-    if (b === null) return null;
-    for (const p of parts) {
-      if (p instanceof KeyRangeBitmap) {
-        const width = 2 ** p.shift, last = p.offset + p.span;
-        for (let i = p.bits.indexOf(1); i >= 0; i = p.bits.indexOf(1, i + 1)) { const lo = p.offset + i * width; b.addRange(lo, Math.min(lo + width - 1, last)); }
-      } else if ('keys' in p) {
-        if (!isInteger(p.keys.type)) return null;
-        b.add(p.keys);
-      } else {
-        const lo = small(p.min), hi = small(p.max);
-        if (lo === null || hi === null) return null;
-        b.addRange(lo, hi);
-      }
-      if (b.isFull) return null;
-    }
-    return b;
+    if (b === null || !parts.every((p) => p instanceof KeyRangeBitmap || ('keys' in p ? isInteger(p.keys.type) : small(p.min) !== null && small(p.max) !== null))) return null;
+    b.parts = parts;
+    if (shown) b.addUp();
+    return shown && b.isFull ? null : b;
   }
   mayContainRange(lo: number | bigint, hi: number | bigint): boolean {
-    const { offset, span, bits } = this, a = Number(lo) - offset, z = Number(hi) - offset;
+    const { offset, span, bits, parts } = this, a = Number(lo) - offset, z = Number(hi) - offset;
     if (z < 0 || a > span) return false;
-    const i = bits.indexOf(1, this.bucket(offset + Math.max(a, 0)));
-    return i >= 0 && i <= this.bucket(offset + Math.min(z, span));
+    const first = this.bucket(offset + Math.max(a, 0)), last = this.bucket(offset + Math.min(z, span));
+    if (parts === null) { const i = bits.indexOf(1, first); return i >= 0 && i <= last; }
+    // Asking the parts about the whole of these buckets gives the same answer, and they need not be added up for a few ranges.
+    const width = 2 ** this.shift, from = offset + first * width, to = Math.max(offset + (last + 1) * width - 1, last === bits.length - 1 ? offset + span : -Infinity);
+    return parts.some((p) => {
+      if (p instanceof KeyRangeBitmap) return p.mayContainRange(from, to);
+      if (!('keys' in p)) return small(p.min)! <= to && small(p.max)! >= from;
+      for (const k of p.keys) if (k !== null && Number(k) >= from && Number(k) <= to) return true;
+      return false;
+    });
   }
   /** The same for a column of lower and one of upper ends; null where one is missing. */
   mayContainRanges(min: Vector, max: Vector): Vector {
     return Vector.from(D.Boolean, Array.from({ length: min.length }, (_, i) => { const lo = min.get(i), hi = max.get(i); return typeof lo === 'string' || typeof hi === 'string' || lo === null || hi === null ? null : this.mayContainRange(lo as number | bigint, hi as number | bigint); }));
   }
+  private addUp(): void {
+    for (const p of this.parts ?? []) if (p instanceof KeyRangeBitmap) this.addAll(p); else if ('keys' in p) this.add(p.keys); else this.addRange(small(p.min)!, small(p.max)!);
+    this.parts = null;
+  }
   /** How many buckets are set, and how many there are. */
-  get fill(): readonly [number, number] { let n = 0; for (const b of this.bits) n += b; return [n, this.bits.length]; }
+  get fill(): readonly [number, number] {
+    this.addUp();
+    let n = 0;
+    for (const b of this.bits) n += b;
+    return [n, this.bits.length];
+  }
 }

@@ -124,9 +124,12 @@ function shortHash(s: string): number {
   return h ^ (h >>> 13);
 }
 
-const DENSE = 1 << 21, DENSEST = 1 << 27;
-/** Numbers below this are looked up directly in a table of `size` values. */
-const directly = (size: number): number => (size < DENSE >> 4 ? DENSE : Math.min(DENSEST, size * 16));
+const DENSE = 1 << 21, DENSER = 1 << 23, DENSEST = 1 << 27;
+/**
+ * Numbers below this are looked up directly in a table of `size` values. A table of moderate size may be rather empty: when
+ * keys are divided by their hash, each part has only few of a range, and in no order.
+ */
+const directly = (size: number): number => (size < 1 << 14 ? DENSE : Math.min(DENSEST, Math.max(size * 16, Math.min(DENSER, size * 128))));
 /** Gives each distinct value of a column a small integer: the first new value gets 0, the next 1, and so on. Null is a value too. */
 class ColumnTable {
   readonly type: DataType;
@@ -141,8 +144,6 @@ class ColumnTable {
   private keys = new Float64Array(0);
   private slots = new Int32Array(0);
   private used = 0;
-  /** The smallest of these numbers that could have been looked up directly if there had been more of them. */
-  private low = Infinity;
   /** How many values are expected. */
   private expected = 0;
   private readonly map = new Map<string | bigint, number>();
@@ -273,26 +274,34 @@ class ColumnTable {
     if (this.minusZeroId < 0 && insert) this.minusZeroId = this.size++;
     return this.minusZeroId;
   }
-  /** The id of one number. */
+  /** The id of one number. Whole numbers below the length of `dense` are only looked up there. */
   private one(x: number, insert: boolean): number {
     if (x >= 0 && x < DENSEST && (x | 0) === x) {
-      const { dense, size } = this;
-      if (x < dense.length && dense[x] !== 0) return dense[x]! - 1;
-      const most = directly(size);
-      // The table grows by a half at least. Keys in between are hashed, or else it would be copied again for every few of them.
-      if (x < dense.length || (x < most && (most === DENSE || most >= dense.length * 1.5))) {
-        // It may have come when there were fewer values.
-        if (x >= this.low) { const id = this.number(x, false); if (id >= 0) return id; }
-        if (!insert) return -1;
-        if (x >= dense.length) { const g = new Int32Array(Math.min(most, Math.max(256, dense.length * 2, x + 1))); g.set(dense); this.dense = g; }
-        this.dense[x] = size + 1;
-        return this.size++;
+      if (insert && x >= this.dense.length) this.widen(x);
+      const { dense } = this;
+      if (x < dense.length) {
+        const c = dense[x]!;
+        if (c !== 0 || !insert) return c - 1;
+        return (dense[x] = ++this.size) - 1;
       }
-      if (insert && x < this.low) this.low = x;
     }
     const id = this.number(x, insert);
     if (id === this.size) this.size++;
     return id;
+  }
+  /** Lets `dense` reach up to `x` if there are enough values for that. */
+  private widen(x: number): void {
+    const { dense, slots, keys } = this, most = directly(this.size);
+    // It grows by a half at least, or else it would be copied again for every few numbers.
+    if (x >= most || (most !== DENSE && most < dense.length * 1.5)) return;
+    const more = (this.dense = new Int32Array(Math.min(most, Math.max(256, dense.length * 2, x + 1))));
+    more.set(dense);
+    if (this.used === 0) return;
+    // Numbers that came when there were fewer values.
+    for (let i = 0; 4 * i < slots.length; i++) {
+      const id = slots[4 * i + 2]!, k = keys[2 * i]!;
+      if (id !== 0 && k >= dense.length && k < more.length && (k | 0) === k) more[k] = id;
+    }
   }
   private fillBig(v: Vector, n: number, insert: boolean, valid: Uint8Array | null, out: Int32Array): void {
     const d = v.data as WideData, map = this.map;

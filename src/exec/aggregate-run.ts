@@ -2,7 +2,7 @@
 /* Computing aggregates, for one partition or, where that is the same, for all of them at once. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { cmpRaw } from '../arrow/compare.ts';
-import { Schema, valueType } from '../arrow/datatype.ts';
+import { Schema, hasFloat, isFloat, valueType } from '../arrow/datatype.ts';
 import { hashRows } from '../arrow/intern.ts';
 import { batchSize, room, sizeExact, sizeFor, widthOf } from '../arrow/size.ts';
 import { Scalar, type Vector } from '../arrow/vector.ts';
@@ -209,8 +209,9 @@ async function* hashed(plan: AggregateExec, input: Batches, partition: number, c
       bounds?.tighten(groups);
       if (limit !== null && groups.size >= limit.limit && spills?.any !== true) break;
       if (probe?.isPointless(b.numRows, groups.size) === true) { skipping = true; break; }
-      if (limited && !memory.tryResize(size(groups))) {
-        if (groupBy.isGlobal) memory.mustResize(size(groups));
+      // A single group cannot go anywhere, so without memory for it the query fails.
+      if (limited && groupBy.isGlobal) memory.mustResize(size(groups));
+      else if (limited && !memory.tryResize(size(groups))) {
         const state = groups.result(true, spills?.schema);
         groups = fresh();
         groups.keys.most = 0;
@@ -290,13 +291,23 @@ class Bounds {
 }
 const boundsFor = (plan: AggregateExec, ctx: TaskContext): Bounds | null => (plan.dynamicFilters().length > 0 && ctx.config.bool('optimizer.enable_aggregate_dynamic_filter_pushdown') ? ctx.shared(plan, () => new Bounds(plan)) : null);
 
+/**
+ * What a plan does with sorted rows. Sorting puts -0.0 before 0.0, but they are one group: rows that are equal in a float and
+ * in what the input is sorted by after it need not be next to each other, so only the keys up to the first float tell runs apart.
+ */
+function sortedStep(plan: AggregateExec): Step {
+  const step = stepOf(plan), { clustering, groupBy, from } = step, types = groupBy.inputs.map((e) => e.typeOf(from));
+  if (!types.some(hasFloat)) return step;
+  const order = typeof clustering === 'string' ? plan.input.equivalence.longestPermutation(groupBy.inputs).indices : clustering, i = order.findIndex((k) => hasFloat(types[k]!)), end = i < 0 ? -1 : isFloat(valueType(types[order[i]!]!)) ? i + 1 : i;
+  return i < 0 || end === order.length ? step : { ...step, clustering: order.slice(0, end) };
+}
 /** For input in which rows of a group are next to each other, or at least those that agree on some of the keys. */
 async function* clustered(plan: AggregateExec, input: Batches, partition: number, ctx: TaskContext, memory: MemoryReservation): Batches {
   const { mode, clustering } = plan, timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null;
   if (mode === 'PartialReduce') throw internalErr('PartialReduce aggregation must use GroupClusteringMode::None');
   const spills = memory.limited && !returnsState(mode) && clustering !== 'full' ? spillsFor(plan, partition, ctx, timers) : null;
   try {
-    yield* inRuns(stepOf(plan), input, callsOf(plan), ctx, timers, memory, spills);
+    yield* inRuns(sortedStep(plan), input, callsOf(plan), ctx, timers, memory, spills);
     if (spills?.any === true) yield* replay(plan, spills, partition, ctx, timers);
   } finally { memory.close(); await spills?.remove(); }
 }

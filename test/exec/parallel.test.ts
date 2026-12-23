@@ -10,17 +10,20 @@ import type { Worker } from 'node:worker_threads';
 import { promisify } from 'node:util';
 import { RecordBatch } from '../../src/arrow/batch.ts';
 import { DataType, Field, Schema } from '../../src/arrow/datatype.ts';
-import { Vector, seriesOf } from '../../src/arrow/vector.ts';
+import { Scalar, Vector, seriesOf } from '../../src/arrow/vector.ts';
 import { Decoder, Encoder } from '../../src/exec/parallel/codec.ts';
+import { MemoryReservation } from '../../src/exec/memory.ts';
+import { SharedMemoryPool } from '../../src/exec/parallel/memory.ts';
 import { Pool } from '../../src/exec/parallel/pool.ts';
-import { DataFusionError, SessionContext, type SessionOptions, udf } from '../../src/index.ts';
+import { KeyRangeBitmap, type KeyRangePart } from '../../src/physical/key-range.ts';
+import { DataFusionError, SessionContext, type SessionOptions, defineTable, udf } from '../../src/index.ts';
 
 const THREADS = 3, folder = mkdtempSync(join(tmpdir(), 'parallel-')), spills = mkdtempSync(join(tmpdir(), 'parallel-spill-')), run = promisify(execFile);
 const open: SessionContext[] = [];
 /** A session with the tables of the tests. Without a limit on size, so that every query that can goes to the workers. */
 async function session(threads: number, settings: SessionOptions['settings'] = {}): Promise<SessionContext> {
   const ctx = new SessionContext({ threads, settings: { 'execution.target_partitions': 4, 'runtime.temp_directory': spills, ...settings } });
-  if (threads > 1) ctx.state.parallel = { threads, smallest: 0 };
+  if (threads > 1) ctx.state.parallel = { threads, smallest: 0, memory: 0 };
   for (const t of ['facts', 'items', 'few', 'ranges']) await ctx.sql(`CREATE EXTERNAL TABLE ${t} STORED AS PARQUET LOCATION '${folder}/${t}/'`);
   open.push(ctx);
   return ctx;
@@ -137,6 +140,24 @@ test('a dictionary that grows is sent once, whatever version a batch has', () =>
   assert.deepEqual(there.decode(there.receive(new Encoder(schema, false).encode(both))).columns.map((c) => [...c]), both.columns.map((c) => [...c]));
 });
 
+test('ranges of keys on all threads answer as if they had been added up', () => {
+  const at = (x: number): Scalar => new Scalar(DataType.Int64, x), part = (keys: number[]): KeyRangePart => {
+    const v = Vector.from(DataType.Int64, keys.map(BigInt));
+    return KeyRangeBitmap.of(v, at(Math.min(...keys)), at(Math.max(...keys)), keys.length) ?? { keys: v };
+  };
+  for (const step of [1, 37, 9001, 1e7]) {
+    const parts = [part([5, 60, 61, 900].map((x) => x * step)), part([-70, 3, 200, 777].map((x) => x * step)), { min: at(400 * step), max: at(410 * step) }, { keys: Vector.from(DataType.Int64, [BigInt(650 * step), null]) }];
+    const asks = KeyRangeBitmap.union(at(-70 * step), at(900 * step), parts)!, added = KeyRangeBitmap.union(at(-70 * step), at(900 * step), parts, true)!, found = new Set<boolean>();
+    for (let lo = -80 * step; lo < 910 * step; lo += step * 0.75) for (const width of [0, 1, step, 40 * step]) {
+      const from = Math.floor(lo), answer = added.mayContainRange(from, from + width);
+      assert.equal(asks.mayContainRange(from, from + width), answer, `${from} to ${from + width}`);
+      found.add(answer);
+    }
+    assert.equal(found.size, 2);
+    assert.deepEqual(asks.fill, added.fill);
+  }
+});
+
 test('sender and receiver forget the same dictionaries', () => {
   const schema = new Schema([new Field('a', DataType.Utf8), new Field('b', DataType.LargeUtf8), new Field('c', DataType.Utf8)]), n = 50, codes = Int32Array.from({ length: n }, (_, i) => i % 10);
   const dict = (type: DataType, k: number): Vector => Vector.ofSeries(type, Array.from({ length: 10 }, (_, i) => `${k}/${i}`), all[k]!);
@@ -178,6 +199,29 @@ test('a signal stops a query, and so does closing the session', async () => {
   await idle();
   await same('SELECT count(*) FROM facts');
 });
+test('workers stop when a query is aborted while nobody reads its rows', async () => {
+  // Far more rows than fit into the queues between the threads, so that the workers wait for a reader.
+  const sql = 'SELECT f.id, n.name, f.s FROM facts f CROSS JOIN few n', isRunning = (): boolean => (Reflect.get(Pool.get(THREADS), 'running') as ReadonlyMap<number, unknown>).size > 0;
+  const stop = new AbortController(), ctx = await session(THREADS);
+  for (const [c, options, end, error] of [[many, { signal: stop.signal }, () => { stop.abort(new Error('enough')); }, /enough/], [ctx, {}, () => ctx.close(), /closed/]] as const) {
+    const count = Pool.count, rows = c.sql(sql).batches(options), first = await rows.next();
+    assert.ok(first.done !== true && first.value.numRows > 0);
+    assert.equal(Pool.count, count + 1);
+    await sleep(50);
+    assert.ok(isRunning());
+    const closing = end();
+    // Nobody has asked for more yet.
+    await idle();
+    await closing;
+    await assert.rejects(rows.next(), error);
+  }
+  // The same without a signal: leaving the generator is enough.
+  const left = many.sql(sql).batches();
+  await left.next();
+  await left.return();
+  await idle();
+  await same('SELECT count(*) FROM facts');
+});
 test('what a worker cannot have stays on the thread of the session', async () => {
   const ctx = await session(THREADS), seen: number[] = [];
   ctx.register(udf({ name: 'twice', args: [DataType.Int64], returns: DataType.Int64, run: (x) => { seen.push(1); return Number(x) * 2; } }));
@@ -185,7 +229,13 @@ test('what a worker cannot have stays on the thread of the session', async () =>
   assert.equal((await ctx.sql('SELECT twice(id) AS t FROM facts WHERE k = 17').collect()).reduce((n, b) => n + b.numRows, 0) > 0, true);
   assert.equal(Pool.count, count);
   assert.ok(seen.length > 0);
-  // Rows in memory are read there, and the rest still runs on workers.
+  // A table written in TypeScript is read there, and the rest still runs on workers.
+  ctx.register('made', defineTable({ schema: { k: DataType.Int64 }, *scan() { seen.push(2); for (let k = 1; k <= 100; k++) yield { k }; } }));
+  count = Pool.count;
+  assert.deepEqual(texts(await ctx.sql('SELECT count(*), min(s) FROM made JOIN facts ON made.k = facts.k').collect()), texts(await one.sql('SELECT count(*), min(s) FROM facts WHERE k BETWEEN 1 AND 100').collect()));
+  assert.equal(Pool.count, count + 1);
+  assert.equal(seen.at(-1), 2);
+  // The same for rows in memory.
   await ctx.sql('CREATE TABLE mine AS SELECT value AS k FROM generate_series(1, 100)');
   count = Pool.count;
   assert.deepEqual(texts(await ctx.sql('SELECT count(*) FROM mine JOIN facts ON mine.k = facts.k').collect()), texts(await one.sql('SELECT count(*) FROM facts WHERE k BETWEEN 1 AND 100').collect()));
@@ -206,6 +256,34 @@ test('with little memory rows go to disk, and nothing is left there', async () =
   assert.equal(tight.state.memory.reserved, 0);
   for (let i = 0; i < 100 && readdirSync(spills).length > 0; i++) await sleep(20);
   assert.deepEqual(readdirSync(spills), []);
+});
+test('threads share a memory limit', async () => {
+  const mine = new SharedMemoryPool(10_000), other = new SharedMemoryPool(10_000, mine.used, 0), a = new MemoryReservation(mine, 'a'), b = new MemoryReservation(other, 'b');
+  assert.ok(a.tryGrow(6000));
+  assert.ok(!b.tryGrow(5000));
+  assert.throws(() => { b.mustGrow(5000); }, /Failed to allocate additional 4.9 KB for b .* greedy\(used: 6.0 KB, pool_size: 9.8 KB\)/);
+  assert.ok(b.tryGrow(3000));
+  assert.ok(!a.tryGrow(1500));
+  b.close();
+  assert.ok(a.tryGrow(4000));
+  // What a thread had that has died goes to the others.
+  a.shrink(9000);
+  b.tryGrow(1);
+  const dead = new MemoryReservation(other, 'c');
+  assert.ok(dead.tryGrow(8000) && !a.tryGrow(5000));
+  mine.forget(1);
+  assert.ok(a.tryGrow(8000));
+  // With less than each thread needs to do anything at all, one thread does it.
+  const small = new SessionContext({ threads: 2, settings: { 'runtime.memory_limit': '20M' } });
+  open.push(small);
+  small.state.parallel = { ...small.state.parallel, smallest: 0 };
+  await small.sql(`CREATE EXTERNAL TABLE facts STORED AS PARQUET LOCATION '${folder}/facts/'`);
+  const count = Pool.count;
+  await small.sql('SELECT count(DISTINCT k) FROM facts').collect();
+  assert.equal(Pool.count, count);
+  small.set('runtime.memory_limit', '40M');
+  await small.sql('SELECT count(DISTINCT k) FROM facts').collect();
+  assert.equal(Pool.count, count + 1);
 });
 test('EXPLAIN shows the plan as ever, and EXPLAIN ANALYZE counts the rows of all threads', async () => {
   const sql = 'SELECT g, count(*) FROM facts WHERE k < 1000 GROUP BY g', plan = async (c: SessionContext, what: string): Promise<string> => texts(await c.sql(`${what} ${sql}`).collect()).join('\n');
@@ -232,7 +310,7 @@ test('the number of threads', () => {
 async function program(from: string, text: string): Promise<string> {
   const index = pathToFileURL(join(import.meta.dirname, '../..', from)).href;
   return (await run(process.execPath, ['--input-type=module', '-e', `import { SessionContext } from ${JSON.stringify(index)};
-    const ctx = new SessionContext({ threads: 2 }); ctx.state.parallel = { threads: 2, smallest: 0 };
+    const ctx = new SessionContext({ threads: 2 }); ctx.state.parallel = { threads: 2, smallest: 0, memory: 0 };
     await ctx.sql("CREATE EXTERNAL TABLE facts STORED AS PARQUET LOCATION '${folder}/facts/'");
     const { workers } = await import(${JSON.stringify(new URL('.', index).href)} + 'exec/parallel/pool${from.endsWith('.ts') ? '.ts' : '.js'}').then(({ Pool }) => ({ workers: () => Pool.count }));
     ${text}`], { timeout: 60_000 })).stdout.trim();

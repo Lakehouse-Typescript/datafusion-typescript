@@ -86,6 +86,39 @@ Arrow's layout (`src/arrow/size.ts`), so that a limit has the same effect as in 
 - Files are Arrow streams in one folder per query, which is deleted when the query ends, fails or is abandoned.
 - `state.pool` can be set to a pool that several sessions share.
 
+## Worker threads
+
+With `threads: N`, `distribute` (`src/exec/parallel/distribute.ts`) gives a plan to N workers. All of them get the whole plan, and each
+runs its own partitions of every operator: partition `i` belongs to worker `i % N`. The thread of the session runs the root.
+`EXPLAIN` shows the plan as it was before.
+
+- **Which queries.** Those that read at least `state.parallel.smallest` values, rows times columns by the statistics of the files.
+  Others stay on the thread of the session, as do unbounded ones, those with functions that are not built in, and those limited by
+  a memory pool other than the greedy one. Tables in memory and sources of classes that workers do not know are read on the
+  thread of the session, and their rows go to the workers. A recursive query runs on one thread.
+- **Placing** (`place.ts`). `Placer` puts an `ExchangeExec` wherever rows change threads: for `RepartitionExec`, for operators that bring
+  partitions together, and as a copy for everyone where a join collects its left side. Operators whose partitions share more
+  than rows form a crew: its threads `gather` the bounds and keys for dynamic filters, or `collect` which rows of the left side have
+  found a partner. A new operator that keeps state for all its partitions with `ctx.shared` has to be placed on one thread,
+  or exchange that state through `ctx.peers`.
+- **Sending a plan** (`ship.ts`, `classes.ts`). Objects go by class name and fields, built-in functions by name. A class that is part of
+  plans must be in the list in `classes.ts`; without it the query stays on the thread of the session. Large arrays are shared
+  between the threads.
+- **Sending rows** (`codec.ts`, `link.ts`). The numbers of a batch are copied into one `ArrayBuffer` that changes hands, or a shared one for
+  several readers; texts are joined to one string per column. Dictionaries are told apart by `seriesOf`, and each reader gets every entry
+  once: a longer version sends only what is new. Threads talk to each other directly. A sender waits when a reader has not read
+  its last four batches; copies are not held back, since a join reads all of its left side anyway.
+- **The end.** A reader that stops, such as a `LIMIT`, closes its exchange; when nobody reads one any more, its input ends, too. An
+  error goes to whoever reads and arrives with its class, code and cause. A signal, `close()` or leaving the loop makes the
+  session's thread tell all workers to stop, whether or not somebody is waiting for rows. A worker that dies fails the queries
+  that are running, and the next one gets new workers.
+- **Memory.** `SharedMemoryPool` counts what each thread uses in shared memory, so that `memory_limit` holds for all of them together.
+  Another thread can take or give back memory at any moment: after `tryGrow` has failed, `mustGrow` may well succeed. Each
+  thread spills into its own folder. Every thread needs some memory to do anything at all, so a query stays on the thread of
+  the session if the limit is below `state.parallel.memory` (16 MB) for each.
+
+`DATAFUSION_TEST_THREADS=2 npm run slt` runs DataFusion's tests on workers, whatever their size.
+
 ## Speed
 
 - Operators work on batches of 8192 rows. Loops over typed arrays that see many array types are specialised with `perKey` or

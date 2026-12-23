@@ -104,7 +104,7 @@ export async function testContext(file: string): Promise<TestContext> {
   const state = new SessionState(config);
   // Runs every query that can on worker threads, however small it is.
   const threads = Number(process.env['DATAFUSION_TEST_THREADS'] ?? 1);
-  if (threads > 1) state.parallel = { threads, smallest: 0 };
+  if (threads > 1) state.parallel = { ...state.parallel, threads, smallest: 0, memory: Number(process.env['DATAFUSION_TEST_THREAD_MEMORY'] ?? state.parallel.memory) };
   const engine = new Engine(state), main = state.catalogs.get('datafusion')!, folders: string[] = [];
   const add = (name: string, t: TableProvider): void => { main.schema('public')!.register!(name, t); };
   const folder = (): string => { const d = mkdtempSync(join(tmpdir(), 'datafusion-slt-')); folders.push(d); return d; };

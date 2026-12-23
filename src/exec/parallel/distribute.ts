@@ -77,11 +77,11 @@ const running = new WeakMap<TaskContext, MainQuery>();
  * the sizes of their columns matter.
  */
 export function distribute(p: ExecutionPlan, ctx: TaskContext, sizes = false): ExecutionPlan {
-  const { threads, smallest } = ctx.state.parallel;
+  const { threads, smallest, memory } = ctx.state.parallel;
   if (threads < 2 || ctx.peers !== null || p instanceof AnalyzeExec || p.isUnbounded || weightOf(p) < smallest) return p;
   const pool = ctx.isLimited ? ctx.state.memory : null, inner = pool instanceof TrackingPool ? pool.inner : pool, limit = inner instanceof SharedMemoryPool ? inner : null;
   // A pool that the user made knows nothing of other threads.
-  if (ctx.isLimited && limit === null) return p;
+  if (ctx.isLimited && (limit === null || limit.limit < memory * threads)) return p;
   const zone = ctx.session.timeZone, known = knownFor(zone), tied = tiedLeaves(p), plans = [...new Set(everyPlan(p))], numbers = new Map(plans.map((x, i) => [x, i])), filters = ctx.analyze ? filtersOf(p) : [];
   for (;;) {
     try {

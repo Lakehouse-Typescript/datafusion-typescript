@@ -7,7 +7,6 @@
  */
 import type { RecordBatch } from '../../arrow/batch.ts';
 import { batchSize } from '../../arrow/size.ts';
-import type { Metric, MetricSet } from '../../physical/metrics.ts';
 import type { ExecutionPlan, TaskContext } from '../../physical/plan.ts';
 import { Coalescer, mixPartitions } from '../batches.ts';
 import type { SubqueryResults } from '../../physical/expr.ts';
@@ -16,7 +15,7 @@ import { HashJoinExec } from '../join-hash.ts';
 import { prepareHashJoin } from '../join-hash-run.ts';
 import type { MemoryReservation } from '../memory.ts';
 import { mergeSorted } from '../merge.ts';
-import { partitioner } from '../partition.ts';
+import { Clock, partitioner } from '../partition.ts';
 import { queryOver } from '../spill.ts';
 import { SpillQueue } from '../spill-pool.ts';
 import type { Known } from './classes.ts';
@@ -334,23 +333,6 @@ class Exchange {
   end(): void { this.failed(queryOver()); for (const o of this.outlets.values()) for (const t of [...o.readers.keys()]) o.close(t); this.resume(); }
 }
 
-/** How long the steps for one input take, for EXPLAIN ANALYZE. */
-class Clock {
-  private readonly fetch: Metric;
-  private readonly split: Metric;
-  private readonly sends: readonly Metric[];
-  private at = performance.now();
-  constructor(m: MetricSet, input: number, outputs: number) {
-    this.fetch = m.time('fetch_time', input);
-    this.split = m.time('repartition_time', input);
-    this.sends = Array.from({ length: outputs }, (_, o) => m.time('send_time', input, { labels: { outputPartition: String(o) } }));
-  }
-  private count(m: Metric): void { const now = performance.now(); m.value += Math.round((now - this.at) * 1e6); this.at = now; }
-  fetched(): void { this.count(this.fetch); }
-  divided(): void { this.count(this.split); }
-  sent(output: number): void { this.count(this.sends[output]!); }
-}
-
 const threadsOf = (c: Crew): readonly number[] => [...new Set(c.threads)].sort((a, b) => a - b);
 /** Sends a message to another thread. What is in `block` belongs to the receiver from then on. */
 export type Send = (to: number, m: Message, block: ArrayBuffer | SharedArrayBuffer | null) => void;
@@ -404,7 +386,11 @@ export class QueryLink implements Peers {
   abort(error: unknown): void { this.fail(error); for (const x of this.exchanges.values()) x.abort(error); }
   private fail(error: unknown): void { this.failure ??= { error }; for (const g of this.gathers.keys()) this.awaken(g); }
 
-  read(x: ExchangeExec, partition: number): AsyncGenerator<RecordBatch, void, undefined> { return this.exchanges.get(x.id)!.read(partition); }
+  read(x: ExchangeExec, partition: number): AsyncGenerator<RecordBatch, void, undefined> {
+    // Shows that nothing was written to disk, unless a store does so.
+    if (this.ctx.analyze && !this.isLimited && typeof x.route !== 'string') this.ctx.metrics(x).spills(partition);
+    return this.exchanges.get(x.id)!.read(partition);
+  }
   partitionsOf(plan: ExecutionPlan): readonly number[] | null { const c = this.layout.crews.get(plan); return c === undefined ? null : c.threads.flatMap((t, i) => (t === this.me ? [i] : [])); }
   private gathered(g: string): { readonly values: Map<number, unknown>; wake: (() => void) | null } {
     let x = this.gathers.get(g);

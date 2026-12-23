@@ -66,7 +66,11 @@ export function pack(root: unknown, known: Known, several = false, instead: Read
     if (x instanceof Set) { const out = keep(x, new Set<unknown>()); for (const v of x) out.add(go(v)); return out; }
     if (x instanceof RegExp || x instanceof Date) return x;
     const c = classIds.get(proto);
-    if (c === undefined) throw new Unshippable(`instance of ${(proto as { constructor?: { name: string } }).constructor?.name ?? 'an unknown class'}`);
+    if (c === undefined) {
+      const e = new Unshippable(`instance of ${(proto as { constructor?: { name: string } }).constructor?.name ?? 'an unknown class'}`);
+      if (x instanceof ExecutionPlan) e.within = x;
+      throw e;
+    }
     const f: Record<string, unknown> = {}, out = keep(x, { $c: c, f } satisfies Shipped);
     const fresh = cachesOf(x, c), dynamic = x instanceof DynamicFilter;
     try { for (const [k, v] of Object.entries(x)) f[k] = k in fresh ? fresh[k] : dynamic && k === 'cell' ? cell(v as object) : dynamic && k === 'current_' ? go(TRUE) : go(v); } catch (e) {

@@ -36,21 +36,19 @@ export class GreedyMemoryPool implements MemoryPool {
   /** Bytes that this pool has handed out itself. */
   protected own = 0;
   constructor(limit: number) { this.limit = limit; }
-  /** Bytes that others have who share the limit. */
-  protected get elsewhere(): number { return 0; }
-  protected changed(): void {}
-  get reserved(): number { return this.own + this.elsewhere; }
+  get reserved(): number { return this.own; }
   register(): void {}
   unregister(): void {}
-  grow(_: MemoryReservation, bytes: number): void { this.own += bytes; this.changed(); }
-  tryGrow(r: MemoryReservation, bytes: number): string | null {
-    const { reserved } = this;
-    if (reserved + bytes > this.limit) return refusal(r, bytes, Math.max(0, this.limit - reserved), String(this));
-    this.own += bytes;
-    this.changed();
-    return null;
+  grow(_: MemoryReservation, bytes: number): void { this.add(bytes); }
+  tryGrow(r: MemoryReservation, bytes: number): string | null { return this.take(bytes) ? null : refusal(r, bytes, Math.max(0, this.limit - this.reserved), String(this)); }
+  shrink(_: MemoryReservation, bytes: number): void { this.add(-bytes); }
+  protected add(bytes: number): void { this.own += bytes; }
+  /** Adds the bytes if that stays within the limit. */
+  protected take(bytes: number): boolean {
+    if (this.own + bytes > this.limit) return false;
+    this.add(bytes);
+    return true;
   }
-  shrink(_: MemoryReservation, bytes: number): void { this.own -= bytes; this.changed(); }
   toString(): string { return `greedy(used: ${readableSize(this.reserved)}, pool_size: ${readableSize(this.limit)})`; }
 }
 /** Splits what others leave evenly between the operators that can write to disk. */
