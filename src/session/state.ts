@@ -1,6 +1,7 @@
 import type { Field } from '../arrow/datatype.ts';
 import type { Scalar } from '../arrow/vector.ts';
 import { type CatalogProvider, MemoryCatalog, MemorySchema, type SchemaProvider } from '../catalog/catalog.ts';
+import { fileTable } from '../catalog/dynamic-file.ts';
 import { INFORMATION_SCHEMA, InformationSchema } from '../catalog/information-schema.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { type FileStore, LOCAL } from '../datasource/store.ts';
@@ -24,7 +25,7 @@ import type { PhysicalRule } from '../physical/rules/rule.ts';
 import type { StatisticsProvider } from '../physical/statistics.ts';
 import { StatementPlanner } from '../sql/planner-stmt.ts';
 import { tableNames } from '../sql/resolve.ts';
-import type { PlanSource } from '../sql/scope.ts';
+import { type PlanSource, Scope } from '../sql/scope.ts';
 import { planErr } from '../util/errors.ts';
 import { Config } from './config.ts';
 
@@ -48,6 +49,8 @@ export class SessionState {
   readonly extensionTypes = new Map<string, ExtensionType>();
   /** Rules that physical plans go through, when not the usual ones. */
   physicalRules: readonly PhysicalRule[] | null = null;
+  /** Whether the name of a table that does not exist may be the location of files. */
+  urlTables = false;
   /** What this session's queries have on disk, for lack of memory. */
   readonly disk = new DiskUsage();
   /** Gives queries their memory. Set it to share a limit between sessions; `datafusion.runtime.memory_limit` replaces it. */
@@ -90,7 +93,7 @@ export class SessionState {
   async findTable(r: TableRef): Promise<TableProvider | null> {
     let s: SchemaProvider;
     try { s = this.schema(r); } catch { return null; }
-    return (await s.table(r.table)) ?? null;
+    return (await s.table(r.table)) ?? (this.urlTables ? fileTable(r.table, this) : null);
   }
   /** Value of `@name` or `@@name`, or null without a provider for it. */
   variable(names: readonly string[]): Scalar | null {
@@ -102,8 +105,14 @@ export class SessionState {
     const d = dialectOf(this.config.get('sql_parser.dialect')!) ?? GENERIC;
     return new Parser(sql, d, this.config.num('sql_parser.recursion_limit')).statements();
   }
+  /** Plans an expression in SQL over the columns of `schema`. It cannot have subqueries over tables. */
+  expression(sql: string, schema: DFSchema): Expr {
+    const { expr, alias } = new Parser(sql, dialectOf(this.config.get('sql_parser.dialect')!) ?? GENERIC, this.config.num('sql_parser.recursion_limit')).singleExpr();
+    const planner = new StatementPlanner(new SessionSource(this, new Map())), e = planner.checked(expr, schema, new Scope());
+    return alias === null ? e : e.alias(planner.ident(alias));
+  }
   /** Makes the date and time functions follow the session time zone, except those a user replaced. */
-  private followTimeZone(): void {
+  followTimeZone(): void {
     const zone = this.config.get('execution.time_zone'), old = this.zoned;
     if (zone === old.zone) return;
     const functions = old.make(zone);

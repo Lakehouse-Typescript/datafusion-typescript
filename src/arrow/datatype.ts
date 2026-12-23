@@ -31,6 +31,22 @@ export type DataType =
   | { readonly kind: 'Interval'; readonly unit: IntervalUnit };
 export type TypeKind = DataType['kind'];
 
+declare const VALUE: unique symbol;
+/** Marks a type with the JavaScript value it stands for. Only the compiler sees it. */
+export interface Typed<out V> { readonly [VALUE]?: V }
+/** The JavaScript value that rows hold for an Arrow type: `ValueOf<typeof DataType.Int64>` is `number`. */
+export type ValueOf<D> =
+  typeof VALUE extends keyof D ? Exclude<D[typeof VALUE & keyof D], undefined>
+  : D extends { readonly kind: infer K } ?
+    K extends 'Boolean' ? boolean
+    : K extends 'Int8' | 'Int16' | 'Int32' | 'Int64' | 'UInt8' | 'UInt16' | 'UInt32' | 'UInt64' | 'Float16' | 'Float32' | 'Float64' ? number
+    : K extends 'Utf8' | 'LargeUtf8' | 'Utf8View' | DecimalKind | 'Time32' | 'Time64' | 'Duration' | 'Interval' ? string
+    : K extends 'Date32' | 'Date64' | 'Timestamp' ? Date
+    : K extends 'Binary' | 'LargeBinary' | 'BinaryView' | 'FixedSizeBinary' ? Uint8Array
+    : K extends 'Null' ? null
+    : unknown
+  : unknown;
+
 const NO_META: Metadata = Object.freeze({});
 
 /** A named, typed column slot. */
@@ -82,7 +98,8 @@ export class Schema {
 const simple = <K extends SimpleKind>(kind: K): Simple<K> => Object.freeze({ kind });
 const asField = (t: DataType | Field): Field => (t instanceof Field ? t : new Field('item', t, true));
 const UNITS: TimeUnit[] = ['Second', 'Millisecond', 'Microsecond', 'Nanosecond'];
-const per = <K extends 'Time32' | 'Time64' | 'Duration'>(kind: K): Record<TimeUnit, { readonly kind: K; readonly unit: TimeUnit }> =>
+type TimeType<K extends 'Time32' | 'Time64' | 'Duration'> = { readonly kind: K; readonly unit: TimeUnit };
+const per = <K extends 'Time32' | 'Time64' | 'Duration'>(kind: K): Record<TimeUnit, TimeType<K>> =>
   Object.fromEntries(UNITS.map((unit) => [unit, Object.freeze({ kind, unit })])) as never;
 const TIME32 = per('Time32'), TIME64 = per('Time64'), DURATION = per('Duration');
 const TS = Object.fromEntries(UNITS.map((unit) => [unit, Object.freeze({ kind: 'Timestamp', unit, tz: null })])) as Record<TimeUnit, TimestampType>;
@@ -96,30 +113,30 @@ export const DataType = Object.freeze({
   Utf8: simple('Utf8'), LargeUtf8: simple('LargeUtf8'), Utf8View: simple('Utf8View'),
   Binary: simple('Binary'), LargeBinary: simple('LargeBinary'), BinaryView: simple('BinaryView'),
   Date32: simple('Date32'), Date64: simple('Date64'),
-  FixedSizeBinary: (size: number): DataType => ({ kind: 'FixedSizeBinary', size }),
+  FixedSizeBinary: (size: number): Extract<DataType, { kind: 'FixedSizeBinary' }> => ({ kind: 'FixedSizeBinary', size }),
   Decimal32: (precision: number, scale: number): DecimalType => ({ kind: 'Decimal32', precision, scale }),
   Decimal64: (precision: number, scale: number): DecimalType => ({ kind: 'Decimal64', precision, scale }),
   Decimal128: (precision: number, scale: number): DecimalType => ({ kind: 'Decimal128', precision, scale }),
   Decimal256: (precision: number, scale: number): DecimalType => ({ kind: 'Decimal256', precision, scale }),
-  Time32: (unit: TimeUnit): DataType => TIME32[unit],
-  Time64: (unit: TimeUnit): DataType => TIME64[unit],
-  Duration: (unit: TimeUnit): DataType => DURATION[unit],
+  Time32: (unit: TimeUnit): TimeType<'Time32'> => TIME32[unit],
+  Time64: (unit: TimeUnit): TimeType<'Time64'> => TIME64[unit],
+  Duration: (unit: TimeUnit): TimeType<'Duration'> => DURATION[unit],
   Timestamp: (unit: TimeUnit, tz: string | null = null): TimestampType => (tz === null ? TS[unit] : { kind: 'Timestamp', unit, tz }),
-  Interval: (unit: IntervalUnit): DataType => ({ kind: 'Interval', unit }),
-  List: (item: DataType | Field): ListType => ({ kind: 'List', item: asField(item) }),
-  LargeList: (item: DataType | Field): ListType => ({ kind: 'LargeList', item: asField(item) }),
-  ListView: (item: DataType | Field): ListType => ({ kind: 'ListView', item: asField(item) }),
-  LargeListView: (item: DataType | Field): ListType => ({ kind: 'LargeListView', item: asField(item) }),
-  FixedSizeList: (item: DataType | Field, size: number): FixedSizeListType => ({ kind: 'FixedSizeList', item: asField(item), size }),
-  Struct: (fields: readonly Field[] | Readonly<Record<string, DataType>>): StructType =>
+  Interval: (unit: IntervalUnit): Extract<DataType, { kind: 'Interval' }> => ({ kind: 'Interval', unit }),
+  List: <T extends DataType | Field>(item: T): ListType & Typed<(ValueOf<T> | null)[]> => ({ kind: 'List', item: asField(item) }),
+  LargeList: <T extends DataType | Field>(item: T): ListType & Typed<(ValueOf<T> | null)[]> => ({ kind: 'LargeList', item: asField(item) }),
+  ListView: <T extends DataType | Field>(item: T): ListType & Typed<(ValueOf<T> | null)[]> => ({ kind: 'ListView', item: asField(item) }),
+  LargeListView: <T extends DataType | Field>(item: T): ListType & Typed<(ValueOf<T> | null)[]> => ({ kind: 'LargeListView', item: asField(item) }),
+  FixedSizeList: <T extends DataType | Field>(item: T, size: number): FixedSizeListType & Typed<(ValueOf<T> | null)[]> => ({ kind: 'FixedSizeList', item: asField(item), size }),
+  Struct: <const F extends readonly Field[] | Readonly<Record<string, DataType>>>(fields: F): StructType & Typed<F extends readonly Field[] ? Record<string, unknown> : { -readonly [K in keyof F]: ValueOf<F[K]> | null }> =>
     ({ kind: 'Struct', fields: Array.isArray(fields) ? fields : Object.entries(fields).map(([n, t]) => new Field(n, t as DataType)) }),
-  Map: (key: DataType, value: DataType, sorted = false): MapType => ({
+  Map: <K extends DataType, V extends DataType>(key: K, value: V, sorted = false): MapType & Typed<Map<ValueOf<K>, ValueOf<V> | null>> => ({
     kind: 'Map', sorted,
     entries: new Field('entries', { kind: 'Struct', fields: [new Field('key', key, false), new Field('value', value, true)] }, false),
   }),
   Union: (fields: readonly (readonly [number, Field])[], mode: UnionMode): UnionType => ({ kind: 'Union', fields, mode }),
-  Dictionary: (key: DataType, value: DataType): DictionaryType => ({ kind: 'Dictionary', key, value }),
-  RunEndEncoded: (runEnds: DataType, values: DataType): RunEndEncodedType =>
+  Dictionary: <V extends DataType>(key: DataType, value: V): DictionaryType & Typed<ValueOf<V>> => ({ kind: 'Dictionary', key, value }),
+  RunEndEncoded: <V extends DataType>(runEnds: DataType, values: V): RunEndEncodedType & Typed<ValueOf<V>> =>
     ({ kind: 'RunEndEncoded', runEnds: new Field('run_ends', runEnds, false), values: new Field('values', values, true) }),
 });
 

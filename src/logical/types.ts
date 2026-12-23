@@ -6,7 +6,7 @@ import { cast } from '../arrow/cast.ts';
 import { verifyArguments } from '../functions/signature.ts';
 import type { FieldOrLambda, HigherOrderFunction } from '../functions/types.ts';
 import { DataFusionError, notImpl, planErr } from '../util/errors.ts';
-import { ColumnExpr, CastExpr, type Expr, LiteralExpr, ScalarSubqueryExpr, type SubqueryPlan, exprEquals } from './expr.ts';
+import { ColumnExpr, CastExpr, type Expr, type LambdaExpr, LiteralExpr, ScalarSubqueryExpr, type SubqueryPlan, exprEquals } from './expr.ts';
 import { minRows, Projection } from './plan.ts';
 import type { DFSchema, QualifiedField } from './schema.ts';
 
@@ -22,7 +22,9 @@ export function fieldOf(e: Expr, s: DFSchema): Field {
     while (chain.length > 0) fieldOf(chain.pop()!, s);
   }
   let f = compute(e, s);
-  if (f.name !== e.outName) f = f.withName(e.outName);
+  // Fields have no qualifier in their names.
+  const name = e.kind === 'column' || e.kind === 'alias' ? e.name : e.outName;
+  if (f.name !== name) f = f.withName(name);
   cache.set(e, { s, f });
   return f;
 }
@@ -42,9 +44,7 @@ export const nullableOf = (e: Expr, s: DFSchema): boolean => fieldOf(e, s).nulla
 export function outputColumn(e: Expr): ColumnExpr { return e.kind === 'column' ? e : e.kind === 'alias' ? new ColumnExpr(e.relation, e.name) : new ColumnExpr(null, e.outName); }
 export function qualifiedFieldOf(e: Expr, s: DFSchema): QualifiedField {
   const f = fieldOf(e, s);
-  if (e.kind === 'column') return { qualifier: e.relation, field: f.name === e.name ? f : f.withName(e.name) };
-  if (e.kind === 'alias') return { qualifier: e.relation, field: f.name === e.name ? f : f.withName(e.name) };
-  return { qualifier: null, field: f };
+  return { qualifier: e.kind === 'column' || e.kind === 'alias' ? e.relation : null, field: f };
 }
 
 const EXT_NAME = 'ARROW:extension:name', EXT_META = 'ARROW:extension:metadata';
@@ -149,6 +149,25 @@ export function coerceHigherOrder(f: HigherOrderFunction, args: readonly FieldOr
   const again = f.coerceForLambdas?.(out) ?? null;
   if (again !== null) out = apply(out, again);
   return out;
+}
+/** Finds the types of the parameters of a call's lambdas. `bind` makes a lambda once these are known. */
+export function bindLambdas<L>(f: HigherOrderFunction, parts: readonly ({ readonly value: Expr } | { readonly lambda: L })[], s: DFSchema, bind: (l: L, params: readonly Field[]) => LambdaExpr): Expr[] {
+  const lambdas = parts.flatMap((p) => ('lambda' in p ? [p.lambda] : []));
+  // The body's type can decide the type of its own parameters (as in array_reduce), so plan until nothing changes.
+  const known: FieldOrLambda[] = parts.map((p) => ('lambda' in p ? { lambda: new Field('', D.Null, true) } : { field: fieldOf(p.value, s) }));
+  const values = coerceHigherOrder(f, known).flatMap((a) => ('field' in a ? [a.field] : []));
+  let returns: (Field | null)[] = lambdas.map(() => null), planned: LambdaExpr[] = [];
+  for (let step = 0; step < 8; step++) {
+    const params = f.lambdaParameters(values, step, returns);
+    if (params.length !== lambdas.length) throw planErr(`${f.name} lambda_parameters returned ${params.length} lambdas but ${lambdas.length} expected`);
+    planned = lambdas.map((l, i) => bind(l, params[i]!));
+    const next = planned.map((l) => fieldOf(l.body, s));
+    const same = next.every((n, i) => returns[i] !== null && n.equals(returns[i]!));
+    returns = next;
+    if (same) break;
+  }
+  let k = 0;
+  return parts.map((p) => ('lambda' in p ? planned[k++]! : p.value));
 }
 /** The members of `(a, b) IN (subquery)`, or null for a single value. */
 export function tupleValues(e: Expr, columns: number): readonly Expr[] | null {

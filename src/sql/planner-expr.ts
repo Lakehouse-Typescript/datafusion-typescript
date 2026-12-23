@@ -6,7 +6,7 @@ import { Scalar } from '../arrow/vector.ts';
 import type { FieldOrLambda, ScalarFunction, WindowFunction, AggregateFunction } from '../functions/types.ts';
 import { ColumnExpr, LiteralExpr, AliasExpr, BinaryExpr, UnaryExpr, LikeExpr, BetweenExpr, CaseExpr, CastExpr, InListExpr, SubqueryPlan, InSubqueryExpr, ExistsExpr, ScalarSubqueryExpr, SetComparisonExpr, ScalarFnExpr, AggregateExpr, WindowExpr, HigherOrderExpr, LambdaExpr, LambdaVarExpr, GroupingSetExpr, WildcardExpr, PlaceholderExpr, OuterRefExpr, UnnestExpr, VariableExpr, SortKey, WindowFrame, columnsOf, exprEquals, exprKey, literal, walk, type Bound, type Expr, type NullTreatment, type UnaryKind, type WindowFunc } from '../logical/expr.ts';
 import { columnAt, inferPlaceholders, keepName } from '../logical/builder.ts';
-import { coerceHigherOrder, fieldOf, typeOf } from '../logical/types.ts';
+import { bindLambdas, fieldOf, typeOf } from '../logical/types.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef, levenshtein } from '../logical/schema.ts';
 import { execErr, internalErr, notImpl, planErr, sqlErr } from '../util/errors.ts';
@@ -558,28 +558,13 @@ export abstract class ExprPlanner {
       return this.args([a], s, scope)[0]!.expr;
     });
     const isLambda = (p: Expr | Lambda): p is Lambda => 'k' in p;
-    const lambdas = parts.filter(isLambda);
     const plan = (l: Lambda, fields: readonly Field[]): LambdaExpr => {
       if (l.params.length > fields.length) throw planErr(`lambda defined ${l.params.length} params but UDF support only ${fields.length}`);
       const names = l.params.map(lowerIdent), inner = scope.clone();
       inner.lambdas = new Map([...scope.lambdas, ...names.map((n, i) => [n, fields[i]!.withName(n)] as const)]);
       return new LambdaExpr(names, this.expr(l.body, s, inner));
     };
-    // The body's type can decide the type of its own parameters (as in array_reduce), so plan until nothing changes.
-    const known: FieldOrLambda[] = parts.map((p) => (isLambda(p) ? { lambda: new Field('', D.Null, true) } : { field: fieldOf(p, s) }));
-    const values = coerceHigherOrder(f, known).flatMap((a) => ('field' in a ? [a.field] : []));
-    let returns: (Field | null)[] = lambdas.map(() => null), planned: LambdaExpr[] = [];
-    for (let step = 0; step < 8; step++) {
-      const params = f.lambdaParameters(values, step, returns);
-      if (params.length !== lambdas.length) throw planErr(`${f.name} lambda_parameters returned ${params.length} lambdas but ${lambdas.length} expected`);
-      planned = lambdas.map((l, i) => plan(l, params[i]!));
-      const next = planned.map((l) => fieldOf(l.body, s));
-      const same = next.every((n, i) => returns[i] !== null && n.equals(returns[i]!));
-      returns = next;
-      if (same) break;
-    }
-    let k = 0;
-    const args = parts.map((p) => (isLambda(p) ? planned[k++]! : p));
+    const args = bindLambdas(f, parts.map((p) => (isLambda(p) ? { lambda: p } : { value: p })), s, plan);
     return aliased(name, f.name, new HigherOrderExpr(f, args), args);
   }
 }
