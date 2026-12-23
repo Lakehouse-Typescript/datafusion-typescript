@@ -68,7 +68,7 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
     v = v.plain();
   }
   const to = storageOf(t);
-  if (isString(t)) return toText(v, t, opts);
+  if (isString(t)) { if (!canCast(f, t)) throw unsupported(f, t); return toText(v, t, opts); }
   if (isList(t) || isList(f)) return castList(v, t, opts);
   if (t.kind === 'Struct') { if (f.kind !== 'Struct') throw unsupported(f, t); return castStruct(v, t, opts); }
   if (t.kind === 'Map' && f.kind === 'Map') return castMap(v, t, opts);

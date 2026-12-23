@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DataType as D, Field, typeToString, type DataType, type StructType, type UnionType } from '../../src/arrow/datatype.ts';
-import { castVector } from '../../src/arrow/cast.ts';
+import { formatValue } from '../../src/arrow/display.ts';
 import { parseDataType } from '../../src/arrow/type-parser.ts';
 import { Scalar, Vector, toVector, type Datum } from '../../src/arrow/vector.ts';
 import { coreFunctions as FUNCTIONS } from '../../src/functions/core.ts';
@@ -105,7 +105,7 @@ function call(name: string, args: Datum[], n: number, argFields = args.map((a) =
   const f = find(name), ra = { fields: argFields, types: argFields.map((x) => x.type), scalars: args.map((a) => (a instanceof Scalar ? a : null)) };
   const field = f.returnField ? f.returnField(ra) : new Field(name, f.returnType(ra), true), out = f.invoke(args, { n, returnField: field, returnType: field.type, argFields, session });
   assert.equal(typeToString(out.type), typeToString(field.type));
-  return { field, out, rows: [...castVector(toVector(out, n), D.Utf8)] as Cell[] };
+  return { field, out, rows: Array.from(toVector(out, n), (x) => (x === null ? null : formatValue(out.type, x))) };
 }
 const s = (v: string | null): Scalar => new Scalar(D.Utf8, v);
 const a = Vector.from(D.Int32, [1, null, 3]), b = Vector.from(D.Utf8, ['x', 'y', null]);

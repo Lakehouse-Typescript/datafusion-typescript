@@ -23,7 +23,14 @@ function digits(v: number, f32: boolean): { d: string; k: number } {
     s = '';
     for (let p = 1; p <= 9; p++) {
       s = v.toExponential(p - 1);
-      if (Math.fround(Number(s)) === v) break;
+      if (Math.fround(Number(s)) !== v) continue;
+      // Halfway between two candidates: take the even digit, as ryu does.
+      const more = v.toExponential(p), at = s.indexOf('e') - 1;
+      if (more[more.indexOf('e') - 1] === '5' && Number(s[at]) % 2 === 1 && /^[\d.]*?50*e/.test(v.toExponential(60)) && v.toExponential(60).startsWith(more.slice(0, more.indexOf('e')))) {
+        const even = s.slice(0, at) + String(Number(s[at]) - 1) + s.slice(at + 1);
+        if (Math.fround(Number(even)) === v) s = even;
+      }
+      break;
     }
   } else s = v.toExponential();
   const e = s.indexOf('e');

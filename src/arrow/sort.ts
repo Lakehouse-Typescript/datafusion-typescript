@@ -1,6 +1,6 @@
-import { valueType } from './datatype.ts';
+import { isFloat, valueType } from './datatype.ts';
 import { Vector, type WideData, storageOf, isBig } from './vector.ts';
-import { cmpRaw, cmpStr } from './compare.ts';
+import { cmpRaw, cmpStr, cmpTotal } from './compare.ts';
 
 export interface SortOptions { descending: boolean; nullsFirst: boolean }
 export interface SortColumn extends SortOptions { values: Vector }
@@ -59,7 +59,7 @@ function doubles(d: Float64Array, n: number, valid: Uint8Array | null, flip: num
   for (let i = 0; i < n; i++) {
     if (valid !== null && valid[i] === 0) continue;
     const x = d[i]!;
-    buf[0] = x === 0 ? 0 : x;
+    buf[0] = x;
     let l = words[0]!, h = words[1]!;
     if (x !== x) { l = 0xffffffff; h = 0xffffffff; } else if (h & 0x80000000) { l = ~l; h = ~h; } else h ^= 0x80000000;
     lo[i] = l ^ flip; hi[i] = h ^ flip;
@@ -89,19 +89,20 @@ function ranks(v: Vector, desc: boolean): Uint32Array | null {
   }
   if (v.codes !== null) return null;
   const idx = sortIndices([{ values: v, descending: desc, nullsFirst: true }], n);
+  const cmp = rowComparator([{ values: v, descending: false, nullsFirst: true }]);
   let r = 0;
-  for (let i = 0; i < n; i++) { if (i > 0 && cmpRaw(v.type, v.get(idx[i - 1]!), v.get(idx[i]!)) !== 0) r++; out[idx[i]!] = r; }
+  for (let i = 0; i < n; i++) { if (i > 0 && cmp(idx[i - 1]!, idx[i]!) !== 0) r++; out[idx[i]!] = r; }
   return out;
 }
 
 /** Orders two rows by the sort columns. */
 export function rowComparator(cols: readonly SortColumn[]): (a: number, b: number) => number {
   const cs = cols.map((c) => {
-    const v = c.values, sign = c.descending ? -1 : 1, nf = c.nullsFirst ? -1 : 1, t = valueType(v.type);
+    const v = c.values, sign = c.descending ? -1 : 1, nf = c.nullsFirst ? -1 : 1, t = valueType(v.type), float = isFloat(t);
     return (a: number, b: number): number => {
       const x = v.get(a), y = v.get(b);
       if (x === null || y === null) return x === y ? 0 : x === null ? nf : -nf;
-      return sign * cmpRaw(t, x, y);
+      return sign * (float ? cmpTotal(x as number, y as number) : cmpRaw(t, x, y));
     };
   });
   if (cs.length === 1) return cs[0]!;

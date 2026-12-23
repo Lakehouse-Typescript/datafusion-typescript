@@ -1,4 +1,4 @@
-import { type DataType, type StructType, type UnionType, type TimeUnit, debugStr, unitPerSecond } from './datatype.ts';
+import { type DataType, type StructType, type UnionType, type TimeUnit, debugStr, typeToString, unitPerSecond } from './datatype.ts';
 import { Vector, Scalar, type Raw, UnionValue } from './vector.ts';
 import { formatDecimal, ryuFloat, rustF16 } from '../util/num.ts';
 import { IntervalValue, formatDate, formatTime, strftime, getZone, formatOffset } from '../util/time.ts';
@@ -53,6 +53,7 @@ export function formatTimestamp(v: number | bigint, unit: TimeUnit, tz: string |
 const pad9 = (n: bigint | number, w: number): string => String(n).padStart(w, '0');
 function formatDuration(v0: number | bigint, unit: TimeUnit, style: 'pretty' | 'iso8601'): string {
   const v = BigInt(v0);
+  if (unit === 'Second' && (v > 9223372036854775n || v < -9223372036854775n)) return '<invalid>';
   const scale = unit === 'Second' ? 0 : unit === 'Millisecond' ? 3 : unit === 'Microsecond' ? 6 : 9;
   const k = 10n ** BigInt(scale);
   if (style === 'iso8601') {
@@ -100,9 +101,9 @@ export function formatter(t: DataType, opts: FormatOptions = DEFAULT_FORMAT): Fm
     case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': { const s = t.scale; return (v) => formatDecimal(v as number, s); }
     case 'Utf8': case 'LargeUtf8': case 'Utf8View': return opts.quotedStrings ? (v) => debugStr(v as string) : (v) => v as string;
     case 'Binary': case 'LargeBinary': case 'BinaryView': case 'FixedSizeBinary': return (v) => toHex(v as Uint8Array);
-    case 'Date32': return opts.dateFormat === null ? (v) => { if (Math.abs(v as number) > 95_026_236) throw castErr(`Failed to convert ${v as number} to temporal for Date32`); return formatDate(v as number); } : (v) => strftime(opts.dateFormat!, { days: v as number, secOfDay: null, nanos: 0, offset: null, zoneName: null, epochSec: null });
-    case 'Date64': return (v) => formatTimestamp(v as number, 'Millisecond', null, opts.datetimeFormat);
-    case 'Time32': case 'Time64': { const u = t.unit; return (v) => { const [s, n] = splitTicks(v as number, u); if (s < 0 || s >= 86400) throw castErr(`Failed to convert ${v as number} to temporal for ${t.kind}`); return opts.timeFormat === null ? formatTime(s, n) : strftime(opts.timeFormat, { days: null, secOfDay: s, nanos: n, offset: null, zoneName: null, epochSec: null }); }; }
+    case 'Date32': return opts.dateFormat === null ? (v) => { if ((v as number) > 95_026_236 || (v as number) < -96_465_292) throw castErr(`Failed to convert ${v as number} to temporal for Date32`); return formatDate(v as number); } : (v) => strftime(opts.dateFormat!, { days: v as number, secOfDay: null, nanos: 0, offset: null, zoneName: null, epochSec: null });
+    case 'Date64': return (v) => { const [s] = splitTicks(v as number, 'Millisecond'); if (s > MAX_SEC || s < MIN_SEC) throw castErr(`Failed to convert ${v as number} to temporal for Date64`); return formatTimestamp(v as number, 'Millisecond', null, opts.datetimeFormat); };
+    case 'Time32': case 'Time64': { const u = t.unit; return (v) => { const [s, n] = splitTicks(v as number, u); if (s < 0 || s >= 86400) throw castErr(`Failed to convert ${v as number} to temporal for ${typeToString(t)}`); return opts.timeFormat === null ? formatTime(s, n) : strftime(opts.timeFormat, { days: null, secOfDay: s, nanos: n, offset: null, zoneName: null, epochSec: null }); }; }
     case 'Timestamp': { const { unit, tz } = t, f = tz === null ? opts.timestampFormat : opts.timestampTzFormat; return (v) => formatTimestamp(v as number, unit, tz, f); }
     case 'Duration': { const u = t.unit; return (v) => formatDuration(v as number, u, opts.durationFormat); }
     case 'Interval': { const u = t.unit; return (v) => formatInterval(v as IntervalValue, u); }

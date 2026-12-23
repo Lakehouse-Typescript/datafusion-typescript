@@ -47,12 +47,12 @@ export function canCast(from: DataType, to: DataType): boolean {
   if (t === 'Boolean') return isInteger(to) || isFloat(to) || isString(to);
   if (t === 'FixedSizeBinary') return isBinary(to) && u !== 'FixedSizeBinary';
   if (isBinary(from)) return isBinary(to) ? !(t === 'BinaryView' && u === 'FixedSizeBinary') : isString(to);
-  if (isString(from)) return u !== 'FixedSizeBinary';
+  if (isString(from)) return u !== 'FixedSizeBinary' && u !== 'Null';
   if (isString(to)) return true;
   if (isBinary(to)) return (u === 'Binary' || u === 'LargeBinary') && isInteger(from);
   const zoned = (x: string): boolean => x === 'Timestamp' || x === 'Duration';
   if (isNumeric(from)) {
-    if (isNumeric(to) || zoned(u)) return true;
+    if (isNumeric(to) || zoned(u) || (u === 'Null' && isDecimal(from))) return true;
     if (t === 'Int32') return u === 'Date32' || u === 'Date64' || u === 'Time32' || (to.kind === 'Interval' && to.unit === 'YearMonth');
     return t === 'Int64' && (u === 'Date32' || u === 'Date64' || u === 'Time64');
   }
@@ -62,7 +62,42 @@ export function canCast(from: DataType, to: DataType): boolean {
   if (t === 'Duration' || u === 'Duration') return t === u;
   if (t === 'Time32' || t === 'Time64') return u === 'Time32' || u === 'Time64';
   if (t === 'Date32' || t === 'Date64') return u === 'Date32' || u === 'Date64' || u === 'Timestamp';
-  return t === 'Timestamp';
+  return t === 'Timestamp' && (u === 'Timestamp' || u === 'Date32' || u === 'Date64' || u === 'Time32' || u === 'Time64');
+}
+/** Whether a cast has struct fields to match by name, which DataFusion does itself instead of leaving it to arrow. */
+export function castsStructs(from: DataType, to: DataType): boolean {
+  if (from.kind === 'Struct') return to.kind === 'Struct';
+  if (from.kind === 'Map') {
+    const a = from.entries.type, b = to.kind === 'Map' ? to.entries.type : null;
+    return a.kind === 'Struct' && b?.kind === 'Struct' && a.fields.length === 2 && b.fields.length === 2 && a.fields.some((f, i) => castsStructs(f.type, b.fields[i]!.type));
+  }
+  if (from.kind === 'Dictionary') return to.kind === 'Dictionary' && castsStructs(from.value, to.value);
+  return isList(from) && isList(to) && from.kind === to.kind && (from.kind !== 'FixedSizeList' || from.size === (to as FixedSizeListType).size) && castsStructs(from.item.type, to.item.type);
+}
+/** Why the fields of two types cannot be matched for a cast, or null when they can. */
+export function nestedCastProblem(name: string, from: DataType, to: DataType): string | null {
+  const field = (a: Field, b: Field): string | null => {
+    if (a.type.kind === 'Null') return b.nullable ? null : `Cannot cast NULL struct field '${a.name}' to non-nullable field '${b.name}'`;
+    if (a.nullable && !b.nullable) return `Cannot cast nullable struct field '${b.name}' to non-nullable field`;
+    return nestedCastProblem(b.name, a.type, b.type);
+  };
+  if (from.kind === 'Struct' && to.kind === 'Struct') {
+    if (from.fields.length > 0 && !to.fields.some((f) => from.fields.some((g) => g.name === f.name))) return `Cannot cast struct with ${from.fields.length} fields to ${to.fields.length} fields because there is no field name overlap`;
+    for (const f of to.fields) {
+      const g = from.fields.find((x) => x.name === f.name);
+      const p = g !== undefined ? field(g, f) : f.nullable ? null : `Cannot cast struct: target field '${f.name}' is non-nullable but missing from source. Cannot fill with NULL.`;
+      if (p !== null) return p;
+    }
+    return null;
+  }
+  if (isList(from) && isList(to) && from.kind === to.kind && (from.kind !== 'FixedSizeList' || from.size === (to as FixedSizeListType).size)) return field(from.item, to.item);
+  if (from.kind === 'Map' && to.kind === 'Map' && castsStructs(from, to)) {
+    if (from.sorted !== to.sorted) return `Cannot change Map sorted flag for field '${name}' during schema adaptation`;
+    const a = (from.entries.type as StructType).fields, b = (to.entries.type as StructType).fields;
+    return field(a[0]!, b[0]!) ?? field(a[1]!, b[1]!);
+  }
+  if (from.kind === 'Dictionary' && to.kind === 'Dictionary') return canCast(from.key, to.key) ? nestedCastProblem(name, from.value, to.value) : `Cannot cast dictionary key type ${typeToString(from.key)} to ${typeToString(to.key)} for field '${name}'`;
+  return canCast(from, to) ? null : `Cannot cast struct field '${name}' from type ${typeToString(from)} to type ${typeToString(to)}`;
 }
 const isNested = (t: DataType): boolean => isList(t) || t.kind === 'Struct' || t.kind === 'Map';
 
@@ -117,7 +152,7 @@ function numericalCoercion(l: DataType, r: DataType): DataType | null {
 export const binaryNumericCoercion: Coerce = (l, r) => {
   if (!isNumeric(l) || !isNumeric(r)) return null;
   if (typeEquals(l, r)) return l;
-  return decimalCoercion(l, r) ?? (isDecimal(l) || isDecimal(r) ? null : numericalCoercion(l, r));
+  return decimalCoercion(l, r) ?? numericalCoercion(l, r);
 };
 
 const unitRank: Record<TimeUnit, number> = { Second: 0, Millisecond: 1, Microsecond: 2, Nanosecond: 3 };
@@ -215,8 +250,7 @@ const stringNumericUnion: Coerce = (l, r) => (isString(l) && isNumeric(r) ? l : 
 const stringTemporal: Coerce = (l, r) => {
   const t = isString(l) ? r : isString(r) ? l : null;
   if (!t) return null;
-  if (isDate(t) || isTime(t) || t.kind === 'Timestamp') return t;
-  return null;
+  return isDate(t) || isTime(t) ? t : t.kind === 'Timestamp' ? D.Timestamp('Nanosecond', t.tz) : null;
 };
 const unionCoercion: Coerce = (l, r) => {
   if (l.kind === 'Union') return l.fields.some(([, f]) => canCast(f.type, r)) ? r : null;

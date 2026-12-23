@@ -4,30 +4,31 @@ import { compile, cls } from '../util/specialize.ts';
 import { IntervalValue } from '../util/time.ts';
 import { notImpl } from '../util/errors.ts';
 
+const HIGH = /[\ud800-\uffff]/;
 export type CmpOp = '=' | '!=' | '<' | '<=' | '>' | '>=';
 
 /** Orders strings by code point (UTF-8 byte order), which differs from JavaScript's `<` only around surrogates. */
 export function cmpStr(a: string, b: string): number {
   if (a === b) return 0;
-  const lt = a < b;
+  const lt = a < b ? -1 : 1;
+  if (!HIGH.test(a) || !HIGH.test(b)) return lt;
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     const x = a.charCodeAt(i), y = b.charCodeAt(i);
-    if (x !== y) {
-      if (x >= 0xd800 && y >= 0xd800) {
-        const sx = x <= 0xdfff, sy = y <= 0xdfff;
-        if (sx !== sy) return sx ? 1 : -1;
-      }
-      return lt ? -1 : 1;
-    }
+    if (x === y) continue;
+    if (x < 0xd800 || y < 0xd800) return lt;
+    const sx = x <= 0xdfff;
+    return sx === y <= 0xdfff ? lt : sx ? 1 : -1;
   }
-  return lt ? -1 : 1;
+  return lt;
 }
 export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! < b[i]! ? -1 : 1;
   return a.length - b.length;
 }
+/** Like `cmpNum`, with -0.0 below 0.0, which is how sorting sees floats. */
+export function cmpTotal(a: number, b: number): number { return a === b && a === 0 ? (Object.is(a, b) ? 0 : Object.is(a, -0) ? -1 : 1) : cmpNum(a, b); }
 export function cmpNum(a: number, b: number): number { return a < b ? -1 : a > b ? 1 : a === b ? 0 : a !== a ? (b !== b ? 0 : 1) : -1; }
 /** Arrow compares intervals field by field: months, then days, then nanoseconds. */
 export function cmpInterval(a: IntervalValue, b: IntervalValue): number { return a.months - b.months || a.days - b.days || (a.nanos < b.nanos ? -1 : a.nanos > b.nanos ? 1 : 0); }
@@ -75,7 +76,6 @@ function cmpKernel(op: CmpOp, float: boolean, sa: boolean, sb: boolean, key: str
   }
   return f;
 }
-const HIGH = /[\ud800-\uffff]/;
 
 /** `l op r` over two columns or scalars of one type. Null operands give null. */
 export function compare(op: CmpOp, l: Datum, r: Datum, n: number): Datum {
