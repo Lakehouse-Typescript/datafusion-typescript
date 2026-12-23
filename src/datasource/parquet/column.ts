@@ -9,9 +9,10 @@ import { snappyInHeap } from '../../util/snappy.ts';
 import { ThriftReader } from '../../util/thrift.ts';
 import { decompress, decompressAsync, plausible, threaded } from './codec.ts';
 import type { ColumnCipher } from './crypto.ts';
-import { decodeHybrid, readLevels, type Levels } from './decode.ts';
+import { decodeHybrid, readLevels, type Levels, type Slices } from './decode.ts';
 import { eofErr, parquetErr, readPageHeader, type Codec, type ColumnChunkMeta, type Encoding, type LeafColumn, type PageHeader, type PageLocation } from './format.ts';
-import { badCode, checkCodes, copyFrom, decodeValues, gather, gatherFrom, spread } from './values.ts';
+import type { TextPool } from './pool.ts';
+import { badCode, byteSlices, checkCodes, copyFrom, decodeValues, fromSlices, gather, gatherFrom, spread } from './values.ts';
 
 /** Values of a leaf for some rows: one slot per element of the innermost list around it, plus the levels that place them. */
 export interface LeafData {
@@ -183,6 +184,8 @@ export interface LeafSpec {
   readonly listDef: number;
   /** Whether columns with few distinct values stay dictionary-encoded. */
   readonly keepDictionary: boolean;
+  /** Finds texts that come again. Only for texts whose type is not a dictionary itself. */
+  readonly pool?: TextPool | null;
   /** Opens the pages of an encrypted column. */
   readonly cipher?: ColumnCipher | null;
 }
@@ -192,6 +195,8 @@ export class LeafReader {
   private readonly pages: PageStream;
   private readonly numValues: number;
   private dict: Vector | null = null;
+  /** Codes in the pool of this column for those of its own dictionary. */
+  private pooled: Int32Array | null = null;
   private keep = false;
   private buffer: NumData | null = null;
   private cur: Piece | null = null;
@@ -235,9 +240,14 @@ export class LeafReader {
     if (leaf.physical === 'BOOLEAN') throw parquetErr('Booleans cannot have a dictionary');
     // The same bound as for the values themselves: a fixed width of zero bytes takes no space.
     if (k > Math.max(src.length, 1) * 8) throw parquetErr(`${src.length} bytes cannot hold a dictionary of ${k} values`);
-    this.dict = new Vector(type, k, decodeValues(leaf, type, 'PLAIN', src, 0, k, k, shared));
-    const s = storageOf(type);
-    this.keep = this.spec.type.kind === 'Dictionary' || (this.spec.keepDictionary && (s === 'str' || s === 'bin' || ArrayBuffer.isView(this.dict.data)) && k * 2 <= this.numValues);
+    const s = storageOf(type), { pool } = this.spec;
+    if (pool != null && leaf.physical === 'BYTE_ARRAY' && k > 0) {
+      const texts = byteSlices(leaf, 'PLAIN', src, 0, k, k);
+      this.pooled = pool.adopt(texts, this.numValues);
+      this.dict = this.pooled !== null ? pool.dictionary(type) : new Vector(type, k, fromSlices(texts, type, shared));
+    } else this.dict = new Vector(type, k, decodeValues(leaf, type, 'PLAIN', src, 0, k, k, shared));
+    const coded = s === 'str' || s === 'bin' || ArrayBuffer.isView(this.dict.data);
+    this.keep = this.spec.type.kind === 'Dictionary' || (this.spec.keepDictionary && coded && (k * 2 <= this.numValues || this.pooled !== null));
   }
 
   private decode(h: PageHeader, page: Opened): Piece {
@@ -300,8 +310,16 @@ export class LeafReader {
     new Uint8Array(room.buffer).set(src.subarray(p, p + n * make.BYTES_PER_ELEMENT));
     return { from: room, dict: null, codes: false };
   }
-  /** Reads `n` codes that point into a dictionary of `k` values. */
-  private codes({ src, at }: Opened, p: number, n: number, k: number, out: Int32Array): Int32Array {
+  /** Reads `n` codes that point into the dictionary, which has `size` values. */
+  private codes(page: Opened, p: number, n: number, size: number, out: Int32Array): Int32Array {
+    const { pooled } = this;
+    if (pooled === null) return this.rawCodes(page, p, n, size, out);
+    this.rawCodes(page, p, n, pooled.length, out);
+    for (let i = 0; i < n; i++) out[i] = pooled[out[i]!]!;
+    this.spec.pool!.note(n);
+    return out;
+  }
+  private rawCodes({ src, at }: Opened, p: number, n: number, k: number, out: Int32Array): Int32Array {
     if (n === 0) return out;
     const end = src.length;
     if (p >= end) throw eofErr('Not enough data to read dictionary indices');
@@ -335,7 +353,16 @@ export class LeafReader {
       return new Vector(vt, slots, valid === null ? d : spread(d, valid, vt), valid);
     }
     if (vt.kind === 'Null') return new Vector(vt, slots, NO_DATA);
-    let d = decodeValues(leaf, vt, h.encoding, src, p, n, h.numValues, shared);
+    const { pool } = this.spec;
+    let d: Data;
+    if (pool != null && leaf.physical === 'BYTE_ARRAY') {
+      const plain = h.encoding === 'PLAIN', some = (): Slices => { const all = byteSlices(leaf, h.encoding, src, p, n, h.numValues); return all.n > n ? { ...all, n } : all; };
+      let s = plain ? null : some();
+      const codes = s === null ? pool.plain(src, p, n) : pool.codes(s);
+      if (codes !== null) return Vector.encoded(type, valid === null ? codes : (spread(codes, valid, type) as Int32Array), pool.dictionary(vt), valid);
+      s ??= some();
+      d = fromSlices(s, vt, shared && s.buf === src);
+    } else d = decodeValues(leaf, vt, h.encoding, src, p, n, h.numValues, shared);
     if (d.length > n) d = Array.isArray(d) ? (d.slice(0, n) as Data) : (d as Int32Array).subarray(0, n);
     return new Vector(vt, slots, valid === null ? d : spread(d, valid, vt), valid);
   }

@@ -1,7 +1,7 @@
 /* Ported from Apache Arrow parquet-rs (Apache-2.0). Opens Parquet files and reads them as record batches. */
 import { RecordBatch } from '../../arrow/batch.ts';
 import { Schema, type DataType as DT } from '../../arrow/datatype.ts';
-import type { Raw, Vector } from '../../arrow/vector.ts';
+import { type Raw, type Vector, storageOf } from '../../arrow/vector.ts';
 import { DataFusionError } from '../../util/errors.ts';
 import type { ByteSource } from '../source.ts';
 import { assemble } from './assemble.ts';
@@ -10,6 +10,7 @@ import { PART, readSealedFileMeta, type ColumnCipher, type FileDecryption } from
 import { LeafReader, pagesFor, type ChunkBytes, type LeafData, type RowRun } from './column.ts';
 import { eofErr, nyiErr, parquetErr, readColumnIndex, readOffsetIndex, type ColumnChunkMeta, type FileMeta, type LeafColumn, type OffsetIndex, type RowGroupMeta } from './format.ts';
 import { arrowSchemaOf, prune, type ArrowNode, type SchemaOptions } from './schema.ts';
+import { TextPools } from './pool.ts';
 import { columnStatistics, pageStatistics, type ColumnStatistics, type PageStatistics } from './stats.ts';
 
 export interface OpenOptions extends SchemaOptions {
@@ -36,6 +37,8 @@ export interface ReadOptions {
   readonly limit?: number;
   /** Bytes of the row group fetched by earlier reads that wanted at least the same rows, to be used again and added to. Only for a single row group. */
   readonly fetched?: Map<number, ChunkBytes>;
+  /** Texts seen by earlier reads of the same file. */
+  readonly pools?: TextPools;
 }
 
 const FOOTER = 8, GAP = 1 << 20;
@@ -125,22 +128,23 @@ export class ParquetFile {
   /** Reads rows as batches of at most `batchSize` rows. Only the chunks of the wanted columns are fetched, one row group at a time. */
   async *read(o: ReadOptions = {}): AsyncGenerator<RecordBatch, void, undefined> {
     const nodes = this.project(o), schema = new Schema(nodes.map((n) => n.field), this.schema.metadata), batchSize = Math.max(1, o.batchSize ?? 8192);
+    const groups = [...(o.rowGroups ?? this.rowGroups.keys())], pools = o.pools ?? new TextPools(Math.min(o.limit ?? Infinity, groups.reduce((n, g) => n + (this.rowGroups[g]?.numRows ?? 0), 0)));
     let left = o.limit ?? Infinity;
-    for (const g of o.rowGroups ?? this.rowGroups.keys()) {
+    for (const g of groups) {
       const rg = this.rowGroups[g];
       if (rg === undefined) throw parquetErr(`Row group ${g} does not exist, the file has ${this.rowGroups.length}`);
       if (left <= 0) return;
-      for await (const b of this.readRowGroup(rg, nodes, schema, batchSize, o.rowRanges?.(g) ?? null, left, o.fetched)) { left -= b.numRows; yield b; }
+      for await (const b of this.readRowGroup(rg, nodes, schema, batchSize, o.rowRanges?.(g) ?? null, left, pools, o.fetched)) { left -= b.numRows; yield b; }
     }
   }
 
-  private async *readRowGroup(rg: RowGroup, nodes: readonly ArrowNode[], schema: Schema, batchSize: number, wanted: readonly RowRange[] | null, limit: number, fetched = new Map<number, ChunkBytes>()): AsyncGenerator<RecordBatch, void, undefined> {
+  private async *readRowGroup(rg: RowGroup, nodes: readonly ArrowNode[], schema: Schema, batchSize: number, wanted: readonly RowRange[] | null, limit: number, pools: TextPools, fetched = new Map<number, ChunkBytes>()): AsyncGenerator<RecordBatch, void, undefined> {
     const ranges = normalise(wanted ?? [[0, rg.numRows]], rg.numRows, limit), some = wanted !== null || limit < rg.numRows;
     if (ranges.length === 0) return;
     // A column that is read twice is decoded once.
     const specs = new Map<number, ConstructorParameters<typeof LeafReader>[0]>();
     const walk = (n: ArrowNode, listDef: number): void => {
-      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true, cipher: this.cipher(rg.index, n.leaf.index) });
+      if (n.leaf !== null) specs.set(n.leaf.index, { leaf: n.leaf, type: n.field.type, listDef, keepDictionary: true, pool: storageOf(n.field.type) === 'str' ? pools.of(n.leaf.index) : null, cipher: this.cipher(rg.index, n.leaf.index) });
       const inner = n.leaf === null && n.field.type.kind !== 'Struct' ? n.def : listDef;
       for (const c of n.children) walk(c, inner);
     };

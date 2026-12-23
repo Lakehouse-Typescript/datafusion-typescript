@@ -55,20 +55,25 @@ export function decodeValues(leaf: LeafColumn, type: DT, enc: Encoding, src: Uin
       if (enc === 'PLAIN') { room(n * 8); return new Float64Array(ownBytes(src, p, n * 8)); }
       return enc === 'BYTE_STREAM_SPLIT' ? new Float64Array(unsplitBytes(src, p, n, 8).buffer) : enc === 'ALP' ? got(alpFloats(src, p, max, true)) : ENC_ERR(enc, leaf);
     case 'BYTE_ARRAY': case 'FIXED_LEN_BYTE_ARRAY': {
-      const width = leaf.node.typeLength, fixed = leaf.physical === 'FIXED_LEN_BYTE_ARRAY';
-      let s: Slices;
-      switch (enc) {
-        case 'PLAIN': s = fixed ? fixedSlices(src, p, n, width) : plainSlices(src, p, n); break;
-        case 'BYTE_STREAM_SPLIT': if (!fixed) return ENC_ERR(enc, leaf); s = fixedSlices(unsplitBytes(src, p, n, width), 0, n, width); shared = false; break;
-        case 'DELTA_LENGTH_BYTE_ARRAY': if (fixed) return ENC_ERR(enc, leaf); s = deltaLengthSlices(src, p, max); break;
-        case 'DELTA_BYTE_ARRAY': s = deltaSlices(src, p, max); shared = false; break;
-        default: return ENC_ERR(enc, leaf);
-      }
-      if (s.n < n) throw eofErr(`Expected to read ${n} values but found ${s.n}`);
-      if (fixed && enc === 'DELTA_BYTE_ARRAY') for (let i = 0; i < s.n; i++) if (s.ends[i]! - s.starts[i]! !== width) throw parquetErr(`Expected values of ${width} bytes but found one of ${s.ends[i]! - s.starts[i]!}`);
-      return fromSlices(s, type, shared);
+      const s = byteSlices(leaf, enc, src, p, n, max);
+      return fromSlices(s, type, shared && s.buf === src);
     }
   }
+}
+/** Finds the byte arrays of a page: `n` of them, or more if the page has more. */
+export function byteSlices(leaf: LeafColumn, enc: Encoding, src: Uint8Array, p: number, n: number, max: number): Slices {
+  const width = leaf.node.typeLength, fixed = leaf.physical === 'FIXED_LEN_BYTE_ARRAY';
+  let s: Slices;
+  switch (enc) {
+    case 'PLAIN': s = fixed ? fixedSlices(src, p, n, width) : plainSlices(src, p, n); break;
+    case 'BYTE_STREAM_SPLIT': if (!fixed) return ENC_ERR(enc, leaf); s = fixedSlices(unsplitBytes(src, p, n, width), 0, n, width); break;
+    case 'DELTA_LENGTH_BYTE_ARRAY': if (fixed) return ENC_ERR(enc, leaf); s = deltaLengthSlices(src, p, max); break;
+    case 'DELTA_BYTE_ARRAY': s = deltaSlices(src, p, max); break;
+    default: return ENC_ERR(enc, leaf);
+  }
+  if (s.n < n) throw eofErr(`Expected to read ${n} values but found ${s.n}`);
+  if (fixed && enc === 'DELTA_BYTE_ARRAY') for (let i = 0; i < s.n; i++) if (s.ends[i]! - s.starts[i]! !== width) throw parquetErr(`Expected values of ${width} bytes but found one of ${s.ends[i]! - s.starts[i]!}`);
+  return s;
 }
 
 function fromInts(v: Int32Array, type: DT, leaf: LeafColumn): Data {
@@ -130,7 +135,7 @@ function fromInt96(w: Int32Array, n: number, unit: TimeUnit): Data {
   return out;
 }
 
-function fromSlices(s: Slices, type: DT, shared: boolean): Data {
+export function fromSlices(s: Slices, type: DT, shared: boolean): Data {
   switch (storageOf(type)) {
     case 'str': return strings(s);
     case 'bin': return binaries(s, shared);

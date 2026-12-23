@@ -96,6 +96,8 @@ export class Vector {
   /** Position in `dict` of each slot, for dictionary-encoded columns (whether or not the type says so). */
   readonly codes: Int32Array | null;
   readonly dict: Vector | null;
+  /** For dictionaries that get longer from batch to batch: the same for all their versions. Entries they share are equal. */
+  readonly series: object | null = null;
   private nulls = -1;
   /** This column without its dictionary, once somebody has asked for it. */
   private decoded: Vector | null = null;
@@ -121,6 +123,12 @@ export class Vector {
   /** A column stored as positions into a smaller vector of values. */
   static encoded(type: DT, codes: Int32Array, dict: Vector, validity: Uint8Array | null = null): Vector {
     return new Vector(type, codes.length, NO_DATA, validity, null, NO_CHILDREN, codes, dict);
+  }
+  /** One version of a dictionary that gets longer. Nothing in it is null. */
+  static ofSeries(type: DT, values: string[], series: object): Vector {
+    const v = new Vector(type, values.length, values);
+    (v as { series: object }).series = series;
+    return v;
   }
   static union(type: UnionType, typeIds: Int8Array, offsets: Int32Array | null, children: readonly Vector[]): Vector {
     return new Vector(type, typeIds.length, typeIds, null, offsets, children);
@@ -313,7 +321,9 @@ export class Vector {
     return this.type.kind === 'Dictionary' || this.type.kind === 'RunEndEncoded' || out.type === this.type ? out : out.withType(this.type);
   }
   /** Same column under another type with the same layout. */
-  withType(type: DT): Vector { return type === this.type ? this : new Vector(type, this.length, this.data, this.validity, this.offsets, this.children, this.codes, this.dict !== null && this.type.kind !== 'Dictionary' && this.type.kind !== 'RunEndEncoded' ? this.dict.withType(type) : this.dict); }
+  withType(type: DT): Vector { return type === this.type ? this : new Vector(type, this.length, this.data, this.validity, this.offsets, this.children, this.codes, this.dict !== null && this.type.kind !== 'Dictionary' && this.type.kind !== 'RunEndEncoded' ? this.dict.retyped(type) : this.dict); }
+  /** A dictionary under another type stays the same dictionary. */
+  private retyped(type: DT): Vector { const v = this.withType(type); if (v !== this) (v as { series: object }).series = seriesOf(this); return v; }
   withValidity(validity: Uint8Array | null): Vector { return new Vector(this.type, this.length, this.data, validity, this.offsets, this.children, this.codes, this.dict); }
 
   /** One byte per slot, or null when every slot is valid. Looks through encodings. */
@@ -456,6 +466,8 @@ export function take(v: Vector, idx: Int32Array, nullable = false): Vector {
   }
 }
 
+/** What tells dictionaries apart: codes mean the same in all dictionaries with the same one, as far as these go. */
+export const seriesOf = (dict: Vector): object => dict.series ?? dict;
 /** Joins vectors of one type end to end. */
 export function concat(parts: readonly Vector[], type?: DT): Vector {
   const t = type ?? parts[0]!.type;
@@ -466,8 +478,9 @@ export function concat(parts: readonly Vector[], type?: DT): Vector {
   const s = storageOf(t);
   if (s === 'null') return new Vector(t, n, NO_DATA);
   // Keep a dictionary that every part shares.
-  const d0 = parts[0]!.dict;
-  if (d0 !== null && parts.every((p) => p.dict === d0)) {
+  let d0 = parts[0]!.dict;
+  if (d0 !== null) { const id = seriesOf(d0); for (const { dict } of parts) if (dict === null || seriesOf(dict) !== id) { d0 = null; break; } else if (dict.length > d0!.length) d0 = dict; }
+  if (d0 !== null) {
     const codes = new Int32Array(n);
     let at = 0;
     for (const p of parts) { codes.set(p.codes!, at); at += p.length; }

@@ -1,7 +1,7 @@
 /* Finding the rows of a join's build side by key. */
 import { type DataType, DataType as D } from '../arrow/datatype.ts';
 import { KeyTable } from '../arrow/intern.ts';
-import { type NumData, Vector, andValidity, storageOf } from '../arrow/vector.ts';
+import { type NumData, Vector, andValidity, seriesOf, storageOf } from '../arrow/vector.ts';
 import type { KeySet } from '../physical/expr.ts';
 import { cls, perKey } from '../util/specialize.ts';
 
@@ -151,15 +151,21 @@ export class JoinTable implements KeySet {
   }
 
   /** The dictionary of the last keys, and the group of each of its entries once that pays off. */
-  private dict: Vector | null = null;
+  private dict: object | null = null;
   private dictGroups: Int32Array | null = null;
   /** The group of each key, -1 for keys that no build row has. */
   find(keys: readonly Vector[], n: number): Int32Array {
     const k = keys[0];
     if (keys.length !== 1 || k!.codes === null || k!.dict!.nullCount > 0) return this.search(keys, n);
-    const { codes, validity, dict } = k!;
-    if (this.dict !== dict) { this.dict = dict; this.dictGroups = null; if (dict!.length > n) return this.search(keys, n); }
-    const of = (this.dictGroups ??= this.search([dict!], dict!.length)), out = new Int32Array(n);
+    const { codes, validity } = k!, dict = k!.dict!, id = seriesOf(dict);
+    if (this.dict !== id) { this.dict = id; this.dictGroups = null; if (dict.length > n) return this.search(keys, n); }
+    let of = this.dictGroups;
+    if (of === null || of.length < dict.length) {
+      const have = of?.length ?? 0, more = this.search([dict.slice(have, dict.length - have)], dict.length - have);
+      if (of !== null) { const all = new Int32Array(dict.length); all.set(of); all.set(more, have); of = all; } else of = more;
+      this.dictGroups = of;
+    }
+    const out = new Int32Array(n);
     const none = validity === null || validity.every((x) => x === 1) ? -1 : this.search([Vector.nulls(k!.type, 1)], 1)[0]!;
     if (validity === null) for (let i = 0; i < n; i++) out[i] = of[codes![i]!]!;
     else for (let i = 0; i < n; i++) out[i] = validity[i] === 0 ? none : of[codes![i]!]!;
@@ -183,6 +189,8 @@ export class JoinTable implements KeySet {
     for (let i = 0; i < n; i++) out[i] = g[i]! >= 0 ? 1 : 0;
     return new Vector(D.Boolean, n, out);
   }
+  /** Whether all that it consists of are numbers, which threads can share. */
+  get isPlain(): boolean { return this.hash === null; }
   /** How many build rows a group has. */
   size(group: number): number { return this.start === null ? 1 : this.start[group + 1]! - this.start[group]!; }
 

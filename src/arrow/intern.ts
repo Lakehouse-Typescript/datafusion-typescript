@@ -1,6 +1,6 @@
 import { type DataType, isFloat, valueType } from './datatype.ts';
 import { GrowingBytes, widthOf } from './size.ts';
-import { Vector, type NumData, type Raw, type WideData, UnionValue, storageOf, isBig, concat } from './vector.ts';
+import { Vector, type NumData, type Raw, type WideData, UnionValue, storageOf, isBig, concat, seriesOf } from './vector.ts';
 import { IntervalValue } from '../util/time.ts';
 
 const f64 = new Float64Array(1), i32 = new Int32Array(f64.buffer);
@@ -155,8 +155,8 @@ class ColumnTable {
   private minusZeroId = -1;
   private readonly parts: Vector[] = [];
   private readonly bytes = new GrowingBytes();
-  private lastDict: Vector | null = null;
-  private seenDict: Vector | null = null;
+  private lastDict: object | null = null;
+  private seenDict: object | null = null;
   private lastIds = new Int32Array(0);
   /** Whether to hold on to one row of each value, for `values()`. */
   private readonly keeps: boolean;
@@ -184,13 +184,14 @@ class ColumnTable {
   ids(v: Vector, insert: boolean): Int32Array {
     const n = v.length;
     if (v.codes !== null) {
-      const d = v.dict!;
-      if (d.length <= Math.max(64, n) || this.lastDict === d || this.seenDict === d) {
-        if (this.lastDict !== d || !insert) { this.lastIds = new Int32Array(d.length).fill(-2); this.lastDict = insert ? d : null; }
+      const d = v.dict!, id = seriesOf(d);
+      if (d.length <= Math.max(64, n) || this.lastDict === id || this.seenDict === id) {
+        if (this.lastDict !== id || !insert) { this.lastIds = new Int32Array(d.length).fill(-2); this.lastDict = insert ? id : null; }
+        else if (this.lastIds.length < d.length) { const more = new Int32Array(d.length).fill(-2); more.set(this.lastIds); this.lastIds = more; }
         return this.viaDict(v, insert);
       }
       // A large dictionary pays off from its second batch on.
-      this.seenDict = d;
+      this.seenDict = id;
       v = v.plain();
     }
     const out = new Int32Array(n), before = this.size;
@@ -394,10 +395,74 @@ export class PairTable {
 }
 const pairHash = (x: number, y: number): number => { const h = Math.imul(x, 0x9e3779b1) ^ Math.imul(y, 0x85ebca6b); return h ^ (h >>> 15); };
 
+/** Maps rows of three or more small integers to consecutive ids. */
+class TupleTable {
+  size = 0;
+  private readonly width: number;
+  /** The rows, one after the other. */
+  items: Int32Array;
+  /** Two numbers for each place: id + 1 and hash. */
+  private slots = new Int32Array(1024);
+  private rows = new Int32Array(0);
+  private hashes = new Int32Array(0);
+  constructor(width: number) { this.width = width; this.items = new Int32Array(64 * width); }
+  ids(cols: readonly Int32Array[], n: number, insert: boolean): Int32Array {
+    const { width } = this, out = new Int32Array(n);
+    if (this.hashes.length < n) { this.hashes = new Int32Array(n); this.rows = new Int32Array(n * width); }
+    const { rows, hashes } = this;
+    hashes.fill(0, 0, n);
+    for (let c = 0; c < width; c++) {
+      const col = cols[c]!;
+      for (let i = 0, at = c; i < n; i++, at += width) {
+        const x = col[i]!, h = Math.imul(hashes[i]! ^ x, 0x9e3779b1);
+        rows[at] = x;
+        hashes[i] = h ^ (h >>> 15);
+        if (x < 0) out[i] = -1;
+      }
+    }
+    let { items, slots, size } = this, mask = slots.length - 2;
+    for (let i = 0, at = 0; i < n; i++, at += width) {
+      if (out[i] !== 0) continue;
+      const g = Math.imul(hashes[i]!, 0x85ebca6b);
+      let h = (g ^ (g >>> 13)) & mask & ~1, s: number;
+      for (; (s = slots[h]!) !== 0; h = (h + 2) & mask) {
+        if (slots[h + 1] !== g) continue;
+        const from = (s - 1) * width;
+        let k = 0;
+        while (k < width && items[from + k] === rows[at + k]) k++;
+        if (k === width) break;
+      }
+      if (s !== 0) { out[i] = s - 1; continue; }
+      if (!insert) { out[i] = -1; continue; }
+      const to = size * width;
+      if (to === items.length) { items = new Int32Array(to * 2); items.set(this.items); this.items = items; }
+      for (let k = 0; k < width; k++) items[to + k] = rows[at + k]!;
+      out[i] = size;
+      slots[h] = ++size; slots[h + 1] = g;
+      if (size * 3 > slots.length) { slots = this.grow(); mask = slots.length - 2; }
+    }
+    this.size = size;
+    return out;
+  }
+  private grow(): Int32Array<ArrayBuffer> {
+    const old = this.slots, slots = (this.slots = new Int32Array(old.length * (old.length < 1 << 20 ? 4 : 2))), mask = slots.length - 2;
+    for (let i = 0; i < old.length; i += 2) {
+      if (old[i] === 0) continue;
+      const g = old[i + 1]!;
+      let h = (g ^ (g >>> 13)) & mask & ~1;
+      while (slots[h] !== 0) h = (h + 2) & mask;
+      slots[h] = old[i]!; slots[h + 1] = g;
+    }
+    return slots;
+  }
+}
+
 /** Numbers distinct rows of one or more key columns. Rows are equal when every column is, with null equal to null. */
 export class KeyTable {
   private readonly cols: ColumnTable[];
-  private readonly pairs: PairTable[];
+  /** Tells the rows apart when there are two columns, or more. */
+  private readonly pairs: PairTable | null;
+  private readonly tuples: TupleTable | null;
   private readonly types: readonly DataType[];
   private rows = 0;
   /**
@@ -407,14 +472,14 @@ export class KeyTable {
   constructor(types: readonly DataType[], keeps = true, exact = false) {
     this.types = types;
     this.cols = types.map((t) => new ColumnTable(t, keeps, exact));
-    this.pairs = types.slice(1).map(() => new PairTable());
+    this.pairs = types.length === 2 ? new PairTable() : null;
+    this.tuples = types.length > 2 ? new TupleTable(types.length) : null;
   }
-  get size(): number { return this.cols.length === 0 ? Math.min(1, this.rows) : this.cols.length === 1 ? this.cols[0]!.size : this.pairs[this.pairs.length - 1]!.size; }
+  get size(): number { return this.cols.length === 0 ? Math.min(1, this.rows) : (this.pairs ?? this.tuples ?? this.cols[0]!).size; }
   private run(vs: readonly Vector[], n: number, insert: boolean): Int32Array {
     if (vs.length === 0) { if (insert) this.rows += n; return new Int32Array(n); }
-    let id = this.cols[0]!.ids(vs[0]!, insert);
-    for (let k = 1; k < vs.length; k++) id = this.pairs[k - 1]!.ids(id, this.cols[k]!.ids(vs[k]!, insert), insert);
-    return id;
+    const ids = vs.map((v, k) => this.cols[k]!.ids(v, insert));
+    return this.pairs !== null ? this.pairs.ids(ids[0]!, ids[1]!, insert) : this.tuples !== null ? this.tuples.ids(ids, n, insert) : ids[0]!;
   }
   /** The id of each row's key, adding keys not seen before. */
   intern(vs: readonly Vector[], n: number): Int32Array { return this.run(vs, n, true); }
@@ -424,24 +489,15 @@ export class KeyTable {
   find(vs: readonly Vector[], n: number): Int32Array { return this.run(vs, n, false); }
   /** The key columns, one row per id. */
   keys(from = 0, to = this.size): Vector[] {
-    if (this.cols.length === 0) return [];
-    let id: Int32Array = new Int32Array(to - from);
-    for (let i = from; i < to; i++) id[i - from] = i;
-    const out = new Array<Vector>(this.cols.length);
-    for (let k = this.cols.length - 1; k >= 0; k--) {
-      let mine = id;
-      if (k > 0) {
-        const p = this.pairs[k - 1]!, prev = new Int32Array(id.length);
-        mine = new Int32Array(id.length);
-        for (let i = 0; i < id.length; i++) { prev[i] = p.a[id[i]!]!; mine[i] = p.b[id[i]!]!; }
-        id = prev;
-      }
-      const vals = this.cols[k]!.values();
-      const t = this.types[k]!;
-      const col = mine.length === vals.length && isIdentity(mine) ? vals : vals.take(mine);
-      out[k] = t.kind === 'Dictionary' || t.kind === 'RunEndEncoded' ? encodedKey(t, col) : col.withType(t);
-    }
-    return out;
+    const { pairs, tuples } = this, width = this.cols.length, n = to - from;
+    return this.cols.map((c, k) => {
+      const mine = new Int32Array(n), vals = c.values(), t = this.types[k]!;
+      if (pairs !== null) mine.set((k === 0 ? pairs.a : pairs.b).subarray(from, to));
+      else if (tuples !== null) { const { items } = tuples; for (let i = 0, at = from * width + k; i < n; i++, at += width) mine[i] = items[at]!; }
+      else for (let i = 0; i < n; i++) mine[i] = from + i;
+      const col = n === vals.length && isIdentity(mine) ? vals : vals.take(mine);
+      return t.kind === 'Dictionary' || t.kind === 'RunEndEncoded' ? encodedKey(t, col) : col.withType(t);
+    });
   }
   /** Per column how many different values there are, and how many bytes one takes on average. */
   columnSizes(): { readonly count: number; readonly bytes: number }[] { return this.cols.map((c) => ({ count: c.size, bytes: c.valueBytes() })); }
@@ -460,13 +516,21 @@ const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string'
 const hashBig = (v: bigint): number => (v >= -9223372036854775808n && v <= 18446744073709551615n ? hashLong(Number(BigInt.asIntN(32, v)), Number(BigInt.asIntN(32, v >> 32n))) : hashText(keyText(v)));
 const NULL_HASH = 0x9e37;
 /** Hashes of dictionaries, which many batches share. */
-const dictHashes = new WeakMap<Vector, Int32Array>();
+const dictHashes = new WeakMap<object, Int32Array>();
+function hashesOf(dict: Vector): Int32Array {
+  const id = seriesOf(dict), have = dictHashes.get(id);
+  if (have !== undefined && have.length >= dict.length) return have;
+  let all: Int32Array;
+  if (have === undefined) all = hashColumn(dict);
+  else { all = new Int32Array(dict.length); all.set(have); all.set(hashColumn(dict.slice(have.length, dict.length - have.length)), have.length); }
+  dictHashes.set(id, all);
+  return all;
+}
 /** The hash of each value of a column, the same for plain and encoded columns. */
 function hashColumn(v: Vector): Int32Array {
   const n = v.length, out = new Int32Array(n), { data, validity, codes } = v;
   if (codes !== null) {
-    let d = dictHashes.get(v.dict!);
-    if (d === undefined) dictHashes.set(v.dict!, (d = hashColumn(v.dict!)));
+    const d = hashesOf(v.dict!);
     for (let i = 0; i < n; i++) out[i] = validity !== null && validity[i] === 0 ? NULL_HASH : d[codes[i]!]!;
     return out;
   }

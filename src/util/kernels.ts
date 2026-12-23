@@ -8,6 +8,8 @@ interface Exports {
   snappy(ip: number, end: number, start: number, limit: number): number;
   longs(p: number, out: number, n: number): number;
   hybrid(p: number, end: number, width: number, out: number, n: number): number;
+  slices(p: number, end: number, starts: number, ends: number, n: number): number;
+  texts(starts: number, ends: number, i: number, n: number, out: number, table: number, places: number, state: number, limit: number): number;
 }
 interface Memory { readonly buffer: ArrayBuffer; grow(pages: number): number }
 /** The declarations of Node.js leave it out. */
@@ -43,9 +45,12 @@ class Kernels {
 }
 export type { Kernels };
 
-function start(): Kernels | null {
+let module: object | null = null;
+/** The loops with a memory of their own, for results that have to stay. */
+export function start(): Kernels | null {
   try {
-    const memory = new WebAssembly.Memory({ initial: 32 }), module = new WebAssembly.Module(Buffer.from(WASM, 'base64'));
+    const memory = new WebAssembly.Memory({ initial: 32 });
+    module ??= new WebAssembly.Module(Buffer.from(WASM, 'base64'));
     return new Kernels(new WebAssembly.Instance(module, { env: { memory } }).exports as Exports, memory);
   } catch { return null; }
 }

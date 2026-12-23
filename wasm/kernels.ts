@@ -100,3 +100,77 @@ export function hybrid(p: usize, end: usize, width: u32, out: usize, n: i32): f6
   }
   return top;
 }
+
+/** Finds the `n` byte arrays of Parquet's PLAIN encoding, each with its length before it. False if there are not that many. */
+export function slices(p: usize, end: usize, starts: usize, ends: usize, n: i32): bool {
+  for (const stop = starts + (<usize>n << 2); starts < stop; starts += 4, ends += 4) {
+    if (p > end || end - p < 4) return false;
+    const len = load<u32>(p);
+    p += 4;
+    if (len > <u32>(end - p)) return false;
+    store<u32>(starts, <u32>p);
+    p += len;
+    store<u32>(ends, <u32>p);
+  }
+  return true;
+}
+
+// @ts-ignore: decorator
+@inline
+function mix(h: u64, x: u64): u64 { h = (h ^ x) * 0x9e3779b97f4a7c15; return h ^ (h >> 32); }
+/** Up to seven bytes. */
+// @ts-ignore: decorator
+@inline
+function few(p: usize, len: u32): u64 {
+  if (len >= 4) return <u64>load<u32>(p) | (<u64>load<u32>(p + len - 4) << 32);
+  return len == 0 ? 0 : <u64>load<u8>(p) | (<u64>load<u8>(p + (len >> 1)) << 8) | (<u64>load<u8>(p + len - 1) << 16);
+}
+
+/**
+ * Looks up texts in a table and adds those that are not there. `starts` and `ends` say where the texts from `i` to `n`
+ * are; their codes go to `out`. The table has `places` places of 16 bytes: code + 1, hash, position and length of a text,
+ * whose bytes are copied to `store`. `state` holds the number of texts and the end of the store. Returns the number of
+ * texts done, which is less than `n` when the table is half full or the store, which ends at `limit`, is full.
+ */
+export function texts(starts: usize, ends: usize, i: i32, n: i32, out: usize, table: usize, places: u32, state: usize, limit: usize): i32 {
+  const mask = places - 1, most = places >> 1;
+  let known = load<u32>(state), used = <usize>load<u32>(state, 4);
+  while (i < n) {
+    const from = i, stop = min(i + 64, n);
+    // Hashes first: the look-ups that follow then wait for memory side by side.
+    for (let k = from; k < stop; k++) {
+      let p = <usize>load<u32>(starts + (<usize>k << 2));
+      const end = <usize>load<u32>(ends + (<usize>k << 2)), len = <u32>(end - p);
+      let h: u64 = len;
+      if (len >= 8) { for (; p + 8 < end; p += 8) h = mix(h, load<u64>(p)); h = mix(h, load<u64>(end - 8)); } else h = mix(h, few(p, len));
+      // Of a product, the upper half depends on all of the lower half of its factor.
+      store<u32>(out + (<usize>k << 2), <u32>((h * 0x9e3779b97f4a7c15) >> 32));
+    }
+    for (; i < stop; i++) {
+      const at = <usize>i << 2, p = <usize>load<u32>(starts + at), len = load<u32>(ends + at) - <u32>p, h = load<u32>(out + at);
+      let place = h & mask, slot: usize, id: u32;
+      for (;; place = (place + 1) & mask) {
+        slot = table + (<usize>place << 4);
+        id = load<u32>(slot);
+        if (id == 0) break;
+        if (load<u32>(slot, 4) != h || load<u32>(slot, 12) != len) continue;
+        const q = <usize>load<u32>(slot, 8);
+        if (len < 8) { if (few(p, len) == few(q, len)) break; continue; }
+        let k: usize = 0;
+        while (k + 8 < len && load<u64>(p + k) == load<u64>(q + k)) k += 8;
+        if (k + 8 >= len && load<u64>(p + len - 8) == load<u64>(q + len - 8)) break;
+      }
+      if (id == 0) {
+        if (known >= most || limit - used < <usize>len) { store<u32>(state, known); store<u32>(state, <u32>used, 4); return i; }
+        memory.copy(used, p, len);
+        id = ++known;
+        store<u32>(slot, id); store<u32>(slot, h, 4); store<u32>(slot, <u32>used, 8); store<u32>(slot, len, 12);
+        used += len;
+      }
+      store<u32>(out + at, id - 1);
+    }
+  }
+  store<u32>(state, known);
+  store<u32>(state, <u32>used, 4);
+  return n;
+}

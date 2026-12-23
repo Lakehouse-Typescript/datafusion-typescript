@@ -7,7 +7,7 @@ import { type Operator, binarySignature, canCast, castsStructs, nestedCastProble
 import { and, compare, distinctFrom, identical, isNullMask, not, or, spread } from '../arrow/compare.ts';
 import { keyText } from '../arrow/intern.ts';
 import { concatElements, like, regexMatch } from '../arrow/like.ts';
-import { type Datum, type Raw, Scalar, Vector, andInto, concat, countOnes, maskToIndices, storageOf, toVector } from '../arrow/vector.ts';
+import { type Datum, type Raw, Scalar, Vector, andInto, concat, countOnes, maskToIndices, seriesOf, storageOf, toVector } from '../arrow/vector.ts';
 import { verifyArguments } from '../functions/signature.ts';
 import type { CallContext, FieldOrLambda, FunctionSession, HigherOrderFunction, LambdaArg, Placement, ScalarFunction } from '../functions/types.ts';
 import { objectId, precedence, scalarDebug, scalarText } from '../logical/expr.ts';
@@ -220,7 +220,7 @@ class Part {
   readonly tests: readonly PhysicalExpr[];
   /** The only column that is read, or -1 if this is not such a test. */
   readonly column: number;
-  private seen: Vector | null = null;
+  private seen: object | null = null;
   private answers: Vector | null = null;
   constructor(tests: readonly PhysicalExpr[], column: number) { this.tests = tests; this.column = column; }
   private run(b: RecordBatch): Datum {
@@ -232,11 +232,14 @@ class Part {
     const v = this.column < 0 ? undefined : b.columns[this.column];
     if (v === undefined || v.codes === null || v.type !== v.dict!.type) return this.run(b);
     const d = v.dict!;
-    if (this.seen !== d) { this.seen = d; this.answers = null; if (d.length > b.numRows) return this.run(b); }
-    if (this.answers === null) {
-      const columns = b.columns.slice();
-      columns[this.column] = d;
-      this.answers = toVector(this.run(new RecordBatch(b.schema, columns, d.length)), d.length).plain();
+    const id = seriesOf(d);
+    if (this.seen !== id) { this.seen = id; this.answers = null; if (d.length > b.numRows) return this.run(b); }
+    const have = this.answers?.length ?? 0;
+    if (this.answers === null || have < d.length) {
+      const columns = b.columns.slice(), more = d.length - have;
+      columns[this.column] = d.slice(have, more);
+      const v = toVector(this.run(new RecordBatch(b.schema, columns, more)), more).plain();
+      this.answers = this.answers === null ? v : concat([this.answers, v]);
     }
     return spread(v, this.answers);
   }
@@ -542,7 +545,17 @@ export class Case extends PhysicalExprBase {
     const n = b.numRows, parts: { rows: Int32Array | null; value: Datum }[] = [];
     // Rows still without a result; null means all of them.
     let rows: Int32Array | null = null, left = b, operand = base, open = n;
-    const used = this.columns;
+    const used = this.columns, rest = (from: RecordBatch): Datum => { const v = this.otherwise!.evaluate(from); return typeEquals(v.type, type) ? v : cast(v, type, { safe: true }); };
+    if (operand !== null && operand.nullCount > 0) {
+      // A null equals nothing, so no WHEN is evaluated for it.
+      if (operand.nullCount === n) return this.otherwise === null ? Scalar.null(type) : rest(b);
+      const nulls = maskToIndices(isNullMask(operand, n, false) as Vector), kept = complement(nulls, n);
+      if (this.otherwise !== null) parts.push({ rows: nulls, value: rest(pickRows(b, nulls, this.otherwise.columns)) });
+      rows = kept;
+      left = pickRows(b, kept, used);
+      operand = operand.take(kept);
+      open = kept.length;
+    }
     for (let i = 0; i < this.branches.length && (open > 0 || i === 0); i++) {
       const [w, t] = this.branches[i]!;
       let m = w.evaluate(left);
@@ -559,16 +572,13 @@ export class Case extends PhysicalExprBase {
       if (hit.length === open) { parts.push({ rows, value: t.evaluate(left) }); open = 0; break; }
       parts.push({ rows: rows === null ? hit : through(rows, hit), value: t.evaluate(pickRows(left, hit, t.columns)) });
       if (this.otherwise === null && i === this.branches.length - 1) { open = -1; break; }
-      const rest = complement(hit, open);
-      rows = rows === null ? rest : through(rows, rest);
-      left = pickRows(left, rest, used);
-      if (operand !== null) operand = operand.take(rest);
-      open = rest.length;
+      const others = complement(hit, open);
+      rows = rows === null ? others : through(rows, others);
+      left = pickRows(left, others, used);
+      if (operand !== null) operand = operand.take(others);
+      open = others.length;
     }
-    if (open > 0 && this.otherwise !== null) {
-      const v = this.otherwise.evaluate(left);
-      parts.push({ rows, value: typeEquals(v.type, type) ? v : cast(v, type, { safe: true }) });
-    }
+    if (open > 0 && this.otherwise !== null) parts.push({ rows, value: rest(left) });
     return assemble(parts, type, n);
   }
   private text(f: (e: PhysicalExpr) => string): string {
@@ -735,6 +745,7 @@ export class HigherOrderCall extends PhysicalExprBase {
   sql(): string { return `${this.name}(${this.args.map((a) => a.sql()).join(', ')})`; }
   protected makeKey(): string { return `h${objectId(this.func)}(${keysOf(this.args)})`; }
 }
+interface Places { readonly body: PhysicalExpr; readonly captured: readonly number[] }
 export class Lambda extends PhysicalExprBase {
   readonly kind = 'lambda';
   /** The parameters, as columns that follow the input's. */
@@ -742,6 +753,7 @@ export class Lambda extends PhysicalExprBase {
   readonly body: PhysicalExpr;
   private from: Schema | null = null;
   private inner: Schema | null = null;
+  private own: Places | null = null;
   constructor(params: readonly Field[], body: PhysicalExpr) {
     super(); this.params = params; this.body = body;
     if (new Set(params.map((p) => p.name)).size !== params.length) throw planErr(`lambda params must be unique, got (${params.map((p) => p.name).join(', ')})`);
@@ -752,16 +764,30 @@ export class Lambda extends PhysicalExprBase {
     return this.inner!;
   }
   bind(b: RecordBatch): LambdaArg {
-    const width = b.columns.length, schema = this.schema(b.schema), used = this.body.columns.filter((i) => i < width), { body, params } = this;
+    const { params } = this, { body, captured } = (this.own ??= this.ownPlaces()), schema = new Schema([...params, ...captured.map((i) => b.schema.fields[i]!)]);
     return {
       lambda: true, paramCount: params.length,
-      evaluate(cols, n, rows) {
-        const all = b.columns.slice();
-        for (const i of used) all[i] = all[i]!.take(rows);
-        for (let i = 0; i < params.length; i++) all.push(cols[i]!);
-        return body.evaluate(new RecordBatch(schema, all, n));
-      },
+      evaluate: (cols, n, rows) => body.evaluate(new RecordBatch(schema, [...cols.slice(0, params.length), ...captured.map((i) => b.columns[i]!.take(rows))], n)),
     };
+  }
+  /**
+   * The body over columns of its own: the parameters, then what it uses of the outside. Rules may move the call to an
+   * input with more or fewer columns, which does not renumber the parameters. They are known by name.
+   */
+  private ownPlaces(): Places {
+    const { params } = this, captured: number[] = [];
+    const outer = (i: number): number => { const at = captured.indexOf(i); return params.length + (at < 0 ? captured.push(i) - 1 : at); };
+    const place = (e: PhysicalExpr, inner: readonly string[]): PhysicalExpr => {
+      if (e.kind === 'column') return new Column(e.name, outer(e.index));
+      if (e.kind === 'lambdaVar') {
+        if (inner.includes(e.name)) return e;
+        const own = params.findIndex((p) => p.name === e.name);
+        return new LambdaVariable(own < 0 ? outer(e.index) : own, e.variable);
+      }
+      const below = e.kind === 'lambda' ? [...inner, ...e.params.map((p) => p.name)] : inner, was = e.children(), now = was.map((c) => place(c, below));
+      return now.every((c, i) => c === was[i]) ? e : e.withChildren(now);
+    };
+    return { body: place(this.body, []), captured };
   }
   children(): readonly PhysicalExpr[] { return [this.body]; }
   withChildren(c: readonly PhysicalExpr[]): PhysicalExpr { return new Lambda(this.params, c[0]!); }

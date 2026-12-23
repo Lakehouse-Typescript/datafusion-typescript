@@ -9,7 +9,8 @@ import { Scalar, Vector, concat } from '../arrow/vector.ts';
 import { openTableFile } from '../datasource/parquet/files.ts';
 import { parquetErr } from '../datasource/parquet/format.ts';
 import type { ParquetFile, ReadOptions, RowGroup, RowRange } from '../datasource/parquet/index.ts';
-import { Column, type PhysicalExpr, columnsOf, conjunctsOf, mapUp } from '../physical/expr.ts';
+import { TextPools } from '../datasource/parquet/pool.ts';
+import { Column, type PhysicalExpr, columnsOf, conjunctsOf, mapUp, test } from '../physical/expr.ts';
 import { type ProjectionExpr, projectBatch, projectSchema } from '../physical/projection.ts';
 import { FilePruner, FilterWatch, PruningPredicate, hasDynamicFilter } from '../physical/pruning.ts';
 import { adaptExpr, replaceColumns } from '../physical/schema-adapter.ts';
@@ -46,7 +47,7 @@ async function* readFile(source: ParquetSource, run: FileRun, file: PartitionedF
       const impossible = ruledOutBy(source.predicate, known, table.all, f.schema), groups = await choose(source, scan.limit, scan.preserveOrder, file, f, predicate, impossible, m);
       done(inRange(f, file, options.get('execution.parquet.row_group_range_assignment')).reduce((n, g) => n + g.compressedSize(), 0) - groups.reduce((n, g) => n + g.group.compressedSize(), 0));
       if (groups.length === 0) return;
-      const reader = new GroupReader(f, source.projection.map((p) => ({ expr: adapt(fixed(p.expr)), name: p.name })), out, source.pushdown ? predicate : null, options.bool('execution.parquet.reorder_filters'), ctx.analyze && options.get('execution.parquet.max_predicate_cache_size') !== '0', options.bool('execution.parquet.force_filter_selections'), ctx.batchSize, m);
+      const reader = new GroupReader(f, source.projection.map((p) => ({ expr: adapt(fixed(p.expr)), name: p.name })), out, source.pushdown ? predicate : null, options.bool('execution.parquet.reorder_filters'), ctx.analyze && options.get('execution.parquet.max_predicate_cache_size') !== '0', options.bool('execution.parquet.force_filter_selections'), ctx.batchSize, new TextPools(Math.min(scan.limit ?? Infinity, groups.reduce((n, g) => n + g.group.numRows, 0))), m);
       const watch = new FilterWatch(predicate), dynamic = watch.isWatching && groups.length > 1 && groups.every((g) => g.ranges === null), stops = pruner?.isWatching === true;
       let left = scan.limit ?? Infinity, wait: readonly GroupAccess[] = groups, first = true;
       while (wait.length > 0 && left > 0) {
@@ -165,11 +166,12 @@ class GroupReader {
   /** Whether to count the values that filters keep for the output. */
   private readonly counts: boolean;
   private readonly exactRuns: boolean;
+  private readonly pools: TextPools;
   /** Whether the filters are in use. Rows of row groups where all pass need no test. */
   private filtering: boolean;
   private gaveRows = true;
-  constructor(file: ParquetFile, projection: readonly ProjectionExpr[], out: Schema, predicate: PhysicalExpr | null, cheapFirst: boolean, counts: boolean, exactRuns: boolean, batchSize: number, m: ParquetMetrics) {
-    this.file = file; this.out = out; this.batchSize = batchSize; this.m = m; this.counts = counts; this.exactRuns = exactRuns;
+  constructor(file: ParquetFile, projection: readonly ProjectionExpr[], out: Schema, predicate: PhysicalExpr | null, cheapFirst: boolean, counts: boolean, exactRuns: boolean, batchSize: number, pools: TextPools, m: ParquetMetrics) {
+    this.file = file; this.out = out; this.batchSize = batchSize; this.m = m; this.counts = counts; this.exactRuns = exactRuns; this.pools = pools;
     const es = projection.map((p) => p.expr), plan = (this.plan = readPlanOf(es, file)), at = positions(plan.columns), numbered = file.schema.fields.length, wanted = es.flatMap(columnsOf).find((c) => c.index >= numbered);
     if (wanted !== undefined) at.set(wanted.index, plan.columns.length);
     this.projection = projection.map((p) => ({ expr: over(p.expr, at), name: p.name }));
@@ -191,7 +193,7 @@ class GroupReader {
     if (this.filters.length > 0 && this.gaveRows && full === this.filtering) { this.filtering = !full; if (full) this.m.filterSkipped(1); }
     const filter = this.filtering, fetched: ReadOptions['fetched'] = new Map(), { plan, starts } = this;
     this.gaveRows = !filter;
-    if (!filter && starts === null) { for await (const b of this.file.read({ ...options(plan), rowGroups: [group.index], batchSize: this.batchSize, limit, ...(ranges !== null && { rowRanges: () => ranges }) })) yield this.project(b); return; }
+    if (!filter && starts === null) { for await (const b of this.file.read({ ...options(plan), rowGroups: [group.index], batchSize: this.batchSize, limit, pools: this.pools, ...(ranges !== null && { rowRanges: () => ranges }) })) yield this.project(b); return; }
     let rows: Rows = ranges === null ? null : rowsIn(ranges), held: ReadonlyMap<number, Vector> = new Map();
     if (filter) ({ rows, held } = await this.filter(group, rows, limit, fetched));
     if (rows !== null && rows.length > limit) rows = rows.subarray(0, limit);
@@ -221,7 +223,7 @@ class GroupReader {
   }
   /** Reads some columns of just the given rows. */
   private async *batches({ index }: RowGroup, plan: ReadPlan, rows: Rows, fetched: ReadOptions['fetched'], limit = Infinity): AsyncGenerator<RecordBatch, void, undefined> {
-    const { file, batchSize } = this, common = { ...options(plan), rowGroups: [index], batchSize, ...(fetched !== undefined && { fetched }) };
+    const { file, batchSize } = this, common = { ...options(plan), rowGroups: [index], batchSize, pools: this.pools, ...(fetched !== undefined && { fetched }) };
     if (rows === null) { yield* file.read({ ...common, limit }); return; }
     if (rows.length === 0) return;
     const runs = runsOf(rows);
@@ -247,7 +249,7 @@ class GroupReader {
       for await (const b of this.batches(group, plan, rows, fetched)) {
         const n = b.numRows, stop = m.filterTime.time();
         let idx: Int32Array | null;
-        try { idx = passing(expr.evaluate(b)); } catch (e) { throw e instanceof DataFusionError ? e.context('Error evaluating filter predicate') : e; } finally { stop(); }
+        try { idx = passing(test(expr, b)); } catch (e) { throw e instanceof DataFusionError ? e.context('Error evaluating filter predicate') : e; } finally { stop(); }
         const kept = idx?.length ?? n;
         m.rowsPruned.add(n - kept);
         if (last) m.rowsMatched.add(kept);
