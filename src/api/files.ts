@@ -52,16 +52,16 @@ export interface JsonReadOptions extends TextReadOptions {
   readonly layout?: 'lines' | 'array' | undefined;
 }
 
-/** What all formats have in common when files are written. */
-export interface WriteOptions {
+/** What all formats have in common when files are written. `C` are the names of the columns. */
+export interface WriteOptions<C extends string = string> {
   /** Columns to divide the files by. Each value gets a folder such as `year=2024`, and the files leave the column out. */
-  readonly partitionBy?: readonly string[] | undefined;
+  readonly partitionBy?: readonly C[] | undefined;
   /** Write one file, or a folder with one file or more. Without it, a path with an ending such as `.csv` is one file. */
   readonly singleFile?: boolean | undefined;
   readonly options?: MoreOptions | undefined;
 }
 /** How CSV files are written. */
-export interface CsvWriteOptions extends WriteOptions {
+export interface CsvWriteOptions<C extends string = string> extends WriteOptions<C> {
   /** The default is what the name of the file says: `gzip` for `orders.csv.gz`, for example. */
   readonly compression?: FileCompression | undefined;
   readonly header?: boolean | undefined;
@@ -71,19 +71,19 @@ export interface CsvWriteOptions extends WriteOptions {
   readonly nullValue?: string | undefined;
 }
 /** How JSON files are written: one object in each line. */
-export interface JsonWriteOptions extends WriteOptions {
+export interface JsonWriteOptions<C extends string = string> extends WriteOptions<C> {
   /** The default is what the name of the file says: `gzip` for `orders.json.gz`, for example. */
   readonly compression?: FileCompression | undefined;
 }
 /** How Parquet files are written. */
-export interface ParquetWriteOptions extends WriteOptions {
+export interface ParquetWriteOptions<C extends string = string> extends WriteOptions<C> {
   /** The default is `zstd(3)`. */
   readonly compression?: 'uncompressed' | 'snappy' | 'zstd' | `zstd(${number})` | 'gzip' | `gzip(${number})` | 'brotli' | `brotli(${number})` | 'lz4' | 'lz4_raw' | undefined;
   /** Most rows in a row group. The default is 1048576. */
   readonly rowGroupRows?: number | undefined;
 }
 /** How files in Arrow's IPC format are written. */
-export interface ArrowWriteOptions extends WriteOptions { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' | undefined }
+export interface ArrowWriteOptions<C extends string = string> extends WriteOptions<C> { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' | undefined }
 
 const NAMES: Record<string, string> = {
   header: 'has_header', inferRows: 'schema_infer_max_rec', nullRegex: 'null_regex', newlinesInValues: 'newlines_in_values', truncatedRows: 'truncated_rows', nullValue: 'null_value', rowGroupRows: 'max_row_group_size',

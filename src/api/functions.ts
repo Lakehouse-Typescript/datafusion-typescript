@@ -1868,7 +1868,7 @@ export const approxDistinct = (value: Any): Expr<number> => aggregate('approx_di
  * approx_median(expression)
  * ```
  */
-export const approxMedian = <const X extends Num>(value: X): Expr<ValueIn<X> | null> => aggregate('approx_median', [value]);
+export const approxMedian = (value: Num): Expr<number | null> => aggregate('approx_median', [value]);
 /**
  * Returns the approximate percentile of input values using the t-digest algorithm.
  *
@@ -1877,7 +1877,7 @@ export const approxMedian = <const X extends Num>(value: X): Expr<ValueIn<X> | n
  * approx_percentile_cont(percentile [, centroids]) WITHIN GROUP (ORDER BY expression)
  * ```
  */
-export const approxPercentileCont = <const X extends Num>(x: X, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont', x, [percentile, centroids]);
+export const approxPercentileCont = <const X extends Num>(x: X, percentile: number, centroids?: number): Expr<number | null> => within('approx_percentile_cont', x, [percentile, centroids]);
 /**
  * Returns the weighted approximate percentile of input values using the t-digest algorithm.
  *
@@ -1886,7 +1886,7 @@ export const approxPercentileCont = <const X extends Num>(x: X, percentile: numb
  * approx_percentile_cont_with_weight(weight, percentile [, centroids]) WITHIN GROUP (ORDER BY expression)
  * ```
  */
-export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);
+export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<number | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);
 /**
  * Returns an array created from the expression elements. If ordering is required, elements are inserted in the specified order.
  * This aggregation function can only mix DISTINCT and ORDER BY if the ordering expression is exactly the same as the argument expression.

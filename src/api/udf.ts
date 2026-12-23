@@ -14,10 +14,13 @@ import type { RowOptions, RowsAs } from './types.ts';
 
 type Types = readonly DataType[];
 /** What functions get for arguments of these types. */
-type Values<A extends Types, O extends RowOptions = RowOptions, N = null> = { -readonly [I in keyof A]: RowsAs<{ v: ValueOf<A[I]> }, O>['v'] | N };
+type Values<A extends Types, O = {}, N = null> = { -readonly [I in keyof A]: RowsAs<{ v: ValueOf<A[I]> }, O>['v'] | N };
 /** What a function may return for a type. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Result<R extends DataType> = (unknown extends ValueOf<R> ? any : ValueOf<R> extends number ? number | bigint : ValueOf<R> extends readonly (infer E)[] ? ArrayLike<E> : ValueOf<R>) | null | undefined;
+/** Row options, one by one: only so does the compiler see them before it looks at the function. */
+type Shown<I extends RowOptions['integers'], D extends RowOptions['decimals'], X extends RowOptions['dates']> = { readonly integers: I; readonly decimals: D; readonly dates: X };
+type Shows<I extends RowOptions['integers'], D extends RowOptions['decimals'], X extends RowOptions['dates']> = { readonly integers?: I; readonly decimals?: D; readonly dates?: X };
 type Operands<A extends Types> = { readonly [I in keyof A]: Operand<ValueOf<A[I]>> };
 
 /** What all kinds of functions have. */
@@ -74,7 +77,7 @@ function over(args: readonly Datum[], n: number, type: DataType, run: (vs: reado
 }
 
 /** Defines a function of single rows, for `udf`. */
-export interface UdfOptions<A extends Types, R extends DataType, N extends boolean, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
+export interface UdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends FunctionInfo<A, R>, RowOptions {
   /** Call the function for nulls too. Without it, the result is null when an argument is, and `run` never sees one. */
   readonly nulls?: N | undefined;
   /**
@@ -94,7 +97,7 @@ export interface UdfOptions<A extends Types, R extends DataType, N extends boole
  * ctx.register(initials); // then in SQL: SELECT initials(name) FROM people
  * ```
  */
-export function udf<const A extends Types, const R extends DataType, const N extends boolean = false, const O extends RowOptions = RowOptions>(options: UdfOptions<A, R, N, O> & O): UserFunction<A, R, ScalarFunction> {
+export function udf<const A extends Types, const R extends DataType, const N extends boolean = false, const I extends RowOptions['integers'] = undefined, const D extends RowOptions['decimals'] = undefined, const X extends RowOptions['dates'] = undefined>(options: UdfOptions<A, R, N, Shown<I, D, X>> & Shows<I, D, X>): UserFunction<A, R, ScalarFunction> {
   const { returns, name, nulls = false } = options, run = options.run as (...args: unknown[]) => unknown;
   return scalarCall({
     ...common(options, options.volatility ?? 'immutable'), strict: !nulls, returnType: () => returns,
@@ -111,14 +114,14 @@ export function udf<const A extends Types, const R extends DataType, const N ext
   });
 }
 /** Defines a function that is awaited, for `asyncUdf`. */
-export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean, O extends RowOptions> extends Omit<UdfOptions<A, R, N, O>, 'run'> {
+export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends Omit<UdfOptions<A, R, N, O>, 'run'> {
   /** Computes the result of one row. */
   readonly run: (...args: Values<A, O, N extends true ? null : never>) => PromiseLike<Result<R>>;
   /** Most calls at a time. The default is 16. */
   readonly concurrency?: number | undefined;
 }
 /** A function of one row that has to be awaited, such as a call to a service. */
-export function asyncUdf<const A extends Types, const R extends DataType, const N extends boolean = false, const O extends RowOptions = RowOptions>(options: AsyncUdfOptions<A, R, N, O> & O): UserFunction<A, R, ScalarFunction> {
+export function asyncUdf<const A extends Types, const R extends DataType, const N extends boolean = false, const I extends RowOptions['integers'] = undefined, const D extends RowOptions['decimals'] = undefined, const X extends RowOptions['dates'] = undefined>(options: AsyncUdfOptions<A, R, N, Shown<I, D, X>> & Shows<I, D, X>): UserFunction<A, R, ScalarFunction> {
   const { returns, name, nulls = false, concurrency = 16 } = options, run = options.run as (...args: unknown[]) => PromiseLike<unknown>;
   if (!Number.isInteger(concurrency) || concurrency < 1) throw planErr(`The concurrency of ${name} must be a whole number of at least 1, not ${concurrency}`);
   return scalarCall({
@@ -154,7 +157,7 @@ export function columnUdf<const A extends Types, const R extends DataType>(optio
 }
 
 /** Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group. */
-export interface UdafOptions<A extends Types, R extends DataType, S, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
+export interface UdafOptions<A extends Types, R extends DataType, S, O = {}> extends FunctionInfo<A, R>, RowOptions {
   /** The state of a group before its first row. */
   readonly init: () => S;
   /** Adds a row. Return the new state, or change the one given and return nothing. Rows with a null are left out, unless `nulls` is set. */
@@ -178,7 +181,7 @@ export interface UdafOptions<A extends Types, R extends DataType, S, O extends R
  * const product = udaf({ name: 'product', args: [DataType.Float64], returns: DataType.Float64, init: () => 1, update: (p, x) => p * x, result: (p) => p });
  * ```
  */
-export function udaf<const A extends Types, const R extends DataType, S, const O extends RowOptions = RowOptions>(options: UdafOptions<A, R, S, O> & O): UserFunction<A, R, AggregateFunction> {
+export function udaf<const A extends Types, const R extends DataType, S, const I extends RowOptions['integers'] = undefined, const D extends RowOptions['decimals'] = undefined, const X extends RowOptions['dates'] = undefined>(options: UdafOptions<A, R, S, Shown<I, D, X>> & Shows<I, D, X>): UserFunction<A, R, AggregateFunction> {
   const { name, returns, init, result, nulls = false, state, merge } = options, update = options.update as (state: S, ...args: unknown[]) => S | void;
   if ((state === undefined) !== (merge === undefined)) throw planErr(`${name} needs both state and merge, or neither`);
   const create = (): Accumulator => {
@@ -206,7 +209,7 @@ export function udaf<const A extends Types, const R extends DataType, S, const O
 }
 
 /** The rows a window function sees: one partition, in the order of the window. */
-export interface WindowRowsOf<A extends Types, O extends RowOptions = RowOptions> {
+export interface WindowRowsOf<A extends Types, O = {}> {
   readonly rows: number;
   /** Values of each argument. */
   readonly args: { readonly [I in keyof A]: readonly Values<A, O>[I][] };
@@ -215,12 +218,12 @@ export interface WindowRowsOf<A extends Types, O extends RowOptions = RowOptions
   readonly frameEnd: ArrayLike<number>;
 }
 /** Defines a window function, for `udwf`. */
-export interface UdwfOptions<A extends Types, R extends DataType, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
+export interface UdwfOptions<A extends Types, R extends DataType, O = {}> extends FunctionInfo<A, R>, RowOptions {
   /** Computes the results of all rows of a partition. */
   readonly run: (partition: WindowRowsOf<A, O>) => ArrayLike<Result<R>>;
 }
 /** A window function: one result for each row, computed from its partition. Use it with OVER, or with `.over(...)`. */
-export function udwf<const A extends Types, const R extends DataType, const O extends RowOptions = RowOptions>(options: UdwfOptions<A, R, O> & O): UserFunction<A, R, WindowFunction> {
+export function udwf<const A extends Types, const R extends DataType, const I extends RowOptions['integers'] = undefined, const D extends RowOptions['decimals'] = undefined, const X extends RowOptions['dates'] = undefined>(options: UdwfOptions<A, R, Shown<I, D, X>> & Shows<I, D, X>): UserFunction<A, R, WindowFunction> {
   const { name, returns } = options, run = options.run as unknown as (p: unknown) => ArrayLike<unknown>;
   const definition: WindowFunction = {
     ...common(options, 'immutable'), usesFrame: true, returnField: (_, n) => new Field(n, returns),

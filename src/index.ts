@@ -1,12 +1,12 @@
 /* What `import ... from 'datafusion-typescript'` gives. */
 export { type AnyFrame, type Parameters, SessionContext, type SessionOptions } from './api/context.ts';
-export { type Other, Query } from './api/query.ts';
-export { type Columns, DataFrame, type ExplainOptions, type Either, type Joined, type JoinedByName, type JoinedOn, type JoinKind, type JoinOptions, type RowIn, type RunOptions, type Selected, type Selection, type Unnested } from './api/dataframe.ts';
-export { CaseBuilder, type Computed, Expr, type Literal, type Operand, SortExpr, type ValueIn, col, exists, following, interval, lit, preceding, scalarSubquery, when } from './api/expr.ts';
+export { type Piped, Query } from './api/query.ts';
+export { type Added, type AsOfOptions, type Chosen, type Columns, type CrossOptions, DataFrame, type Either, type ExplainOptions, type Grouped, type Joined, type JoinedByName, type JoinedOn, type JoinKind, type JoinOn, type JoinOptions, type JoinResult, type NeedsSuffix, type Other, type Renamed, type RowIn, type RunOptions, type Selected, type Selection, type SortKeys, type Together, type Unnested, type WithoutNulls } from './api/dataframe.ts';
+export { CaseBuilder, type Computed, type Conditions, Expr, type LikeOptions, type Literal, type Operand, SortExpr, type SortOptions, type ValueIn, type WindowOptions, and, col, exists, following, interval, lit, or, preceding, scalarSubquery, when } from './api/expr.ts';
 export type { ArrowWriteOptions, CsvReadOptions, CsvWriteOptions, FileCompression, JsonReadOptions, JsonWriteOptions, MoreOptions, ParquetWriteOptions, ReadOptions, TextReadOptions, WriteOptions } from './api/files.ts';
 export * as f from './api/functions.ts';
 export { type Condition, type Table, type TableDefinition, type TableRows, type TableScanRequest, defineTable } from './api/tables.ts';
-export { type Flat, type Input, type InputRow, type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, notNull } from './api/types.ts';
+export { type Flat, type Input, type InputRow, type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, decimal, notNull } from './api/types.ts';
 export { type AnyFunction, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
 export { RecordBatch } from './arrow/batch.ts';
 export { Vector } from './arrow/vector.ts';

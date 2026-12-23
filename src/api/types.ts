@@ -1,8 +1,11 @@
 /* The types that tie JavaScript rows to Arrow columns. */
+import { DataFusionError } from '../util/errors.ts';
 import { type DataType, type Decimal, Field, type Interval, Schema, type ValueOf } from '../arrow/datatype.ts';
 
 /** A row whose columns are not known to the compiler. */
 export type Row = Record<string, unknown>;
+/** `T` written out member by member. Unlike an interface, this fits `Row`, and so a frame of an interface fits a frame of any rows. */
+export type Members<T> = { [K in keyof T]: T[K] };
 /** Shows a computed object type with its members, in editors and in declaration files. */
 export type Flat<T> = { [K in keyof T]: T[K] } & {};
 
@@ -34,8 +37,8 @@ export type Stored<V> =
   : V extends ArrayBufferView ? number[]
   : V extends object ? StoredRow<V>
   : V;
-/** The row that a frame made of rows of type `T` has: fields that may be `undefined` can be null. */
-export type StoredRow<T> = { -readonly [K in keyof T]-?: Stored<T[K]> } & {};
+/** The row that a frame made of rows of type `T` has: fields that may be `undefined` can be null. Without known fields, as for `any`, it is a `Row`. */
+export type StoredRow<T> = 0 extends 1 & T ? Row : [keyof T] extends [never] ? Row : { -readonly [K in keyof T]-?: Stored<T[K]> } & {};
 
 /** What can be stored in a column whose rows hold `V`: a decimal can be given as a number, for example, and a date as text. */
 export type Input<V> =
@@ -66,18 +69,30 @@ export interface RowOptions {
   /** Dates and timestamps as `Date` (the default), which counts milliseconds, or as ISO text with all digits. A timestamp without a time zone is taken as UTC. */
   readonly dates?: 'date' | 'string' | undefined;
 }
-type Converted<V, O extends RowOptions> =
+type Chosen<O, K extends keyof RowOptions> = K extends keyof O ? O[K] : undefined;
+/** Whether an option has nothing but the value `V`. Otherwise a value can come in either form. */
+type Always<Option, V> = [Exclude<Option, V>] extends [never] ? true : false;
+type Converted<V, O> =
   unknown extends V ? unknown
-  : V extends number ? (O extends { readonly integers: 'bigint' } ? number | bigint : V)
-  : V extends Decimal ? (O extends { readonly decimals: 'number' } ? number : V)
+  : V extends number ? ('bigint' extends Chosen<O, 'integers'> ? number | bigint : V)
+  : V extends Decimal ? ('number' extends Chosen<O, 'decimals'> ? (Always<Chosen<O, 'decimals'>, 'number'> extends true ? number : V | number) : V)
   : V extends string ? V
-  : V extends Date ? (O extends { readonly dates: 'string' } ? string : V)
+  : V extends Date ? ('string' extends Chosen<O, 'dates'> ? (Always<Chosen<O, 'dates'>, 'string'> extends true ? string : V | string) : V)
   : V extends null | boolean | Uint8Array ? V
   : V extends ReadonlyMap<infer K, infer W> ? Map<Converted<K, O>, Converted<W, O>>
   : V extends readonly (infer E)[] ? Converted<E, O>[]
   : V extends object ? { [K in keyof V]: Converted<V[K], O> }
   : V;
 /** Rows of type `T` as the options show them. */
-export type RowsAs<T, O extends RowOptions> = RowOptions extends O ? T : { [K in keyof T]: Converted<T[K], O> } & {};
+export type RowsAs<T, O> = [keyof O & keyof RowOptions] extends [never] ? T : { [K in keyof T]: Converted<T[K], O> };
 /** Makes a misspelled option an error where options are generic. */
 export type Only<O, Known> = O & { readonly [K in Exclude<keyof O, keyof Known>]: never };
+/**
+ * A decimal as rows have it, from a text or number: `decimal('2.50')`. It is that text, marked as a number, for rows that are written by hand
+ * where the type `Decimal` is asked for.
+ */
+export function decimal(value: string | number | bigint): Decimal {
+  const s = String(value);
+  if (!/^-?\d+(\.\d+)?$/.test(s)) throw new DataFusionError('PLAN', `${JSON.stringify(s)} is no decimal`);
+  return s as Decimal;
+}

@@ -19,11 +19,12 @@ import { formatTable } from '../session/format.ts';
 import { aggregatesIn, projectUnnest, windowsIn } from '../sql/planner-query.ts';
 import { planErr, schemaErr } from '../util/errors.ts';
 import { avg, count, max, median, min, stddev } from './functions.ts';
-import { type Computed, Expr, SortExpr, type ValueIn, hasAggregate, literalNode, planOf, sortKeyOf, toNode } from './expr.ts';
+import { Query } from './query.ts';
+import { type Computed, Expr, SortExpr, type ValueIn, hasAggregate, inspect, literalNode, planOf, sortKeyOf, toNode } from './expr.ts';
 import { type ArrowWriteOptions, type CsvWriteOptions, type JsonWriteOptions, type ParquetWriteOptions, type WriteOptions, formatSettings } from './files.ts';
 import { Resolver } from './resolve.ts';
 import { batchRows, checkRowNames, vectorValues } from './rows.ts';
-import type { Flat, Input, Only, Row, RowOptions, RowsAs } from './types.ts';
+import type { Flat, Input, Members, Only, Row, RowOptions, RowsAs } from './types.ts';
 
 /** Names of the columns of a row. */
 export type Name<T> = keyof T & string;
@@ -37,10 +38,24 @@ export type Columns<T> = { readonly [K in keyof T]-?: Expr<Loose<T[K]>> };
 /** New columns by name. */
 export type Selection = Readonly<Record<string, Computed>>;
 type Known<V> = 0 extends 1 & V ? unknown : V;
+/** What rows can be sorted by. */
+export type SortKeys = Expr | SortExpr | readonly (Expr | SortExpr)[];
 /** Rows that a selection gives. */
 export type Selected<S> = { -readonly [K in keyof S]: Known<ValueIn<S[K]>> } & {};
 /** The rows of a query: `type Sale = RowIn<typeof sales>`. */
 export type RowIn<Q> = Q extends PromiseLike<infer D> ? RowIn<D> : Q extends DataFrame<infer T> ? T : never;
+/** Rows with the members of a selection added, or put in place of those they had. If the compiler does not know the new names, any column may have changed. */
+export type Added<T, S> = string extends keyof S ? Flat<{ [K in keyof T]: T[K] | Selected<S>[keyof S] } & Row> : Flat<Omit<T, keyof S> & Selected<S>>;
+/** Rows of groups: what they are grouped by, and the measures `S`. */
+export type Grouped<T, By, S> = Flat<(By extends (columns: never) => infer G ? Selected<G> : Pick<T, Names<By> & keyof T>) & (string extends keyof S ? Row : Selected<S>)>;
+/** Rows with the columns that `select` was given: names, or a selection. */
+export type Chosen<T, S, K> = S extends (columns: never) => infer C ? Selected<C> : Flat<Pick<T, (Names<S> | K) & keyof T>>;
+/** The names in a name or a list of names. */
+type Names<N> = N extends string ? N : N extends readonly (infer K extends string)[] ? K : never;
+/** Rows whose columns have new names. */
+export type Renamed<T, M> = { [K in keyof T as K extends keyof M ? (M[K] extends string ? M[K] : K) : K]: T[K] } & {};
+/** Rows whose columns `K` have no nulls. */
+export type WithoutNulls<T, K> = { [C in keyof T]: C extends K ? NonNullable<T[C]> : T[C] } & {};
 /**
  * Which rows a join gives: pairs only (`inner`), also rows without a partner of one or both sides (`left`, `right`, `full`), or
  * rows of one side that have a partner (`leftSemi`, `rightSemi`) or have none (`leftAnti`, `rightAnti`). `semi` and `anti` mean the
@@ -59,6 +74,18 @@ export type JoinedOn<T, U, K, How extends JoinKind, S extends string = ''> =
   How extends 'semi' | 'anti' | 'leftSemi' | 'leftAnti' ? T
   : How extends 'rightSemi' | 'rightAnti' ? U
   : Flat<{ [C in keyof T]: C extends K & keyof U ? (How extends 'right' ? U[C] : How extends 'full' ? T[C] | U[C] : T[C]) : How extends 'right' | 'full' ? T[C] | null : T[C] } & Suffixed<T, How extends 'left' | 'full' ? OrNull<Omit<U, K & keyof U>> : Omit<U, K & keyof U>, S>>;
+/** What two frames can be joined on: columns that both have, or a condition. */
+export type JoinOn<T, U> = (Name<T> & Name<U>) | readonly (Name<T> & Name<U>)[] | ((left: Columns<T>, right: Columns<U>) => Expr<boolean | null>);
+/** The rows that a join on `On` gives. */
+export type JoinResult<T, U, On, How extends JoinKind, S extends string> = JoinedOn<T, U, Names<On>, How, S>;
+/** Both sides of a join have columns of the same name, so one of them needs another. Nothing is known about rows of any type. */
+export type NeedsSuffix<T, U, On, How extends JoinKind = 'inner'> =
+  string extends keyof T | keyof U ? unknown
+  : How extends 'inner' | 'left' | 'right' | 'full' ? ([Exclude<keyof T & keyof U, Names<On>>] extends [never] ? unknown : { readonly suffix: string }) : unknown;
+/** A frame, or a query that will be one. */
+export type Other<U extends object = any> = DataFrame<U> | Query<U>;
+/** What a step together with `R` gives: a frame, or a query if `R` is one. */
+export type Together<R, T extends object> = R extends DataFrame<any> ? DataFrame<T> : Query<T>;
 /** Rows of either of two queries whose columns are matched by position. */
 export type Either<T, U> = { [K in keyof T]: T[K] | (K extends keyof U ? U[K] : U[keyof U]) };
 const JOINS: Record<JoinKind, JoinType> = { inner: 'Inner', left: 'Left', right: 'Right', full: 'Full', semi: 'LeftSemi', anti: 'LeftAnti', leftSemi: 'LeftSemi', rightSemi: 'RightSemi', leftAnti: 'LeftAnti', rightAnti: 'RightAnti' };
@@ -68,14 +95,25 @@ export type JoinedByName<T, U> = Flat<{ [K in keyof T & keyof U]: T[K] | U[K] } 
 /** Rows with one element of the arrays in the columns `K`. */
 export type Unnested<T, K> = { [C in keyof T]: C extends K ? (NonNullable<T[C]> extends readonly (infer E)[] ? E | null : unknown) : T[C] } & {};
 /** How two frames are joined. */
-export interface JoinOptions<T, U, How extends JoinKind = 'inner', S extends string = '', K extends string = string> {
+export interface JoinOptions<T, U, On extends JoinOn<T, U> = JoinOn<T, U>, How extends JoinKind = JoinKind, S extends string = string> {
   /** Columns that both sides have and that must be equal, or a condition: `(l, r) => l.customer.eq(r.id)`. */
-  readonly on: K | readonly K[] | ((left: Columns<T>, right: Columns<U>) => Expr<boolean | null>);
+  readonly on: On;
   /** Which rows without a partner to keep. The default, `inner`, keeps none. `semi` and `anti` keep the left rows that have a partner, or have none. */
   readonly how?: How | undefined;
-  /** Ending for the names of right columns that the left side has too. Without it, such names are an error. */
+  /** Ending for the names of right columns that the left side has too. It is needed if there are such names, apart from those in `on`. */
   readonly suffix?: S | undefined;
 }
+/** How each row finds the closest one of another frame. */
+export interface AsOfOptions<T, U, K extends string = string, S extends string = string> {
+  /** Columns that both sides have and that must be equal. */
+  readonly on?: readonly K[] | undefined;
+  /** Which rows of the right side count, and by which order: `(l, r) => l.time.gtEq(r.time)`. */
+  readonly match: (left: Columns<T>, right: Columns<U>) => Expr<boolean | null>;
+  /** Ending for the names of right columns that the left side has too. */
+  readonly suffix?: S | undefined;
+}
+/** The suffix of a cross join, which is needed when both sides have columns of the same name. */
+export type CrossOptions<T, U, S extends string> = unknown extends NeedsSuffix<T, U, never> ? readonly [options?: { readonly suffix?: S | undefined }] : readonly [options: { readonly suffix: S }];
 /** What every method takes that runs a query. */
 export interface RunOptions {
   /** Stops the query when it is aborted. The query then fails with the reason of the signal. */
@@ -95,7 +133,6 @@ function oneOf<V>(option: string, given: string, known: Readonly<Record<string, 
   if (!Object.hasOwn(known, given)) throw planErr(`${option} cannot be ${JSON.stringify(given)}. It is one of ${Object.keys(known).join(', ')}`);
   return known[given]!;
 }
-const inspect = Symbol.for('nodejs.util.inspect.custom');
 const missing = (s: DFSchema, name: string): Error => (s.length > 0 ? s.notFound(null, name) : schemaErr(`There is no column ${JSON.stringify(name)}: the table was made from no rows, so its columns are not known. Give a schema, as in fromRows(rows, { ${name}: DataType.Utf8 })`));
 /** An object whose members are the columns of a plan. */
 export function columnsOf<T>(s: DFSchema, qualified = false): Columns<T> {
@@ -128,7 +165,7 @@ export interface FrameHost { readonly engine: Engine; readonly signal: AbortSign
  * query, every time they are called; `cache` keeps the rows.
  */
 export class DataFrame<T extends object = Row> {
-  declare readonly rowType: Typed<T>;
+  declare readonly rowType: Typed<Members<T>>;
   private readonly host: FrameHost;
   /** The query as a logical plan, before optimization. */
   readonly plan: LogicalPlan;
@@ -137,7 +174,7 @@ export class DataFrame<T extends object = Row> {
   /** Names and Arrow types of the columns. */
   get schema(): Schema { return this.plan.schema.toArrow(); }
   /** Names of the columns. */
-  get columns(): Name<T>[] { return this.schema.names() as Name<T>[]; }
+  get columns(): string[] { return this.schema.names(); }
 
   private next<U extends object>(plan: LogicalPlan): DataFrame<U> { return new DataFrame<U>(this.host, plan); }
   /** The session's functions, which can depend on its time zone. */
@@ -156,8 +193,8 @@ export class DataFrame<T extends object = Row> {
     const windows = windowsIn(es);
     return projectUnnest(windows.length === 0 ? this.plan : plans.windowPlan(this.plan, windows), es);
   }
-  private selection(f: ((columns: Columns<T>) => Selection) | Selection): Node[] {
-    const s: Selection = typeof f === 'function' ? f(columnsOf<T>(this.plan.schema)) : f;
+  private selection(f: (columns: never) => Selection): Node[] {
+    const s = f(columnsOf(this.plan.schema) as never);
     return Object.entries(s).map(([name, v]) => named(name, v));
   }
 
@@ -167,18 +204,16 @@ export class DataFrame<T extends object = Row> {
    * A list of expressions works too, and names columns as SQL does.
    */
   select<U extends object = Row>(expressions: readonly [Expr, ...Expr[]]): DataFrame<U>;
-  select<const S extends Selection>(selection: (columns: Columns<T>) => S): DataFrame<Selected<S>>;
-  select<const K extends Name<T>>(names: readonly K[]): DataFrame<Flat<Pick<T, K>>>;
-  select<const K extends Name<T>>(...names: readonly [K, ...K[]]): DataFrame<Flat<Pick<T, K>>>;
+  select<T extends object, const S extends Name<T> | readonly Name<T>[] | ((columns: Columns<T>) => Selection), const K extends Name<T> = never>(this: DataFrame<T>, columns: S, ...names: readonly K[]): DataFrame<NoInfer<Chosen<T, S, K>>>;
   select(...args: readonly unknown[]): DataFrame<any> {
     const [first] = args;
-    if (typeof first === 'function') return this.next(this.project(this.selection(first as (c: Columns<T>) => Selection)));
+    if (typeof first === 'function') return this.next(this.project(this.selection(first as (columns: never) => Selection)));
     if (Array.isArray(first) && first.every((n) => typeof n === 'string')) return this.next(plans.project(this.plan, this.named(first as readonly string[])));
     if (Array.isArray(first)) return this.next(this.project((first as readonly Expr[]).map(toNode)));
     return this.next(plans.project(this.plan, this.named(args as readonly string[])));
   }
   /** Adds columns, or replaces those of the same name. */
-  withColumns<const S extends Selection>(selection: (columns: Columns<T>) => S): DataFrame<Flat<Omit<T, keyof S> & Selected<S>>> {
+  withColumns<T extends object, const S extends Selection>(this: DataFrame<T>, selection: (columns: Columns<T>) => S): DataFrame<Added<T, S>> {
     const fresh = new Map(this.selection(selection).map((e) => [(e as AliasExpr | ColumnExpr).name, e])), used = new Set<string>();
     const kept = this.plan.schema.fields.map(({ field }, i): Node => {
       const e = fresh.get(field.name);
@@ -190,36 +225,36 @@ export class DataFrame<T extends object = Row> {
     return this.next(this.project([...kept, ...[...fresh].filter(([n]) => !used.has(n)).map(([, e]) => e)]));
   }
   /** Leaves out columns: `drop('note', 'draft')`. */
-  drop<const K extends Name<T>>(...names: readonly K[] | readonly [readonly K[]]): DataFrame<Flat<Omit<T, K>>> {
+  drop<T extends object, const K extends Name<T>>(this: DataFrame<T>, ...names: readonly K[] | readonly [readonly K[]]): DataFrame<Flat<Omit<T, K>>> {
     const gone = new Set(this.named(names.flat() as readonly string[]).map(exprKey));
     return this.next(plans.project(this.plan, plans.columnsIn(this.plan.schema).filter((c) => !gone.has(exprKey(c)))));
   }
   /** Gives columns new names: `rename({ old: 'new' })`. */
-  rename<const M extends { readonly [K in Name<T>]?: string }>(names: M): DataFrame<{ [K in keyof T as K extends keyof M ? (M[K] extends string ? M[K] : K) : K]: T[K] } & {}> {
+  rename<T extends object, const M extends { readonly [K in Name<T>]?: string }>(this: DataFrame<T>, names: M): DataFrame<Renamed<T, M>> {
     const old = Object.keys(names), to = new Map(this.named(old).map((c, i) => [exprKey(c), (names as Record<string, string>)[old[i]!]!]));
     return this.next(plans.project(this.plan, plans.columnsIn(this.plan.schema).map((c) => { const n = to.get(exprKey(c)); return n === undefined ? c : new AliasExpr(c, n); })));
   }
   /** Keeps the rows for which a condition is true: `filter((o) => o.price.gt(10))`. */
-  filter(condition: Expr<boolean | null> | ((columns: Columns<T>) => Expr<boolean | null>)): DataFrame<T> {
+  filter<T extends object>(this: DataFrame<T>, condition: Expr<boolean | null> | ((columns: Columns<T>) => Expr<boolean | null>)): DataFrame<T> {
     const e = this.resolve(toNode(typeof condition === 'function' ? condition(columnsOf<T>(this.plan.schema)) : condition));
     if (hasAggregate(e) || windowsIn([e]).length > 0) throw planErr(`A filter sees one row at a time, so it cannot have ${e}. Compute it in a step before`);
     return this.next(plans.filter(this.plan, e));
   }
   /** One row for each element of the arrays in these columns. Rows with an empty array or null are left out, unless `keepEmpty` is set. */
-  unnest<const K extends ListName<T>>(names: K | readonly K[], { keepEmpty = false }: { readonly keepEmpty?: boolean | undefined } = {}): DataFrame<Unnested<T, K>> {
+  unnest<T extends object, const K extends ListName<T>>(this: DataFrame<T>, names: K | readonly K[], { keepEmpty = false }: { readonly keepEmpty?: boolean | undefined } = {}): DataFrame<Unnested<T, K>> {
     const lists = this.named(typeof names === 'string' ? [names] : names);
     for (const c of lists) { const { type } = this.plan.schema.fieldOf(c.relation, c.name); if (!isList(type) && type.kind !== 'Null') throw planErr(`Column ${JSON.stringify(c.name)} holds ${type.kind}, not arrays, so it cannot be unnested`); }
     const which = new Set(lists.map(exprKey));
     return this.next(projectUnnest(this.plan, plans.columnsIn(this.plan.schema).map((c) => (which.has(exprKey(c)) ? new AliasExpr(new UnnestExpr(c, keepEmpty), c.name) : c))));
   }
   /** Replaces nulls: `fillNull({ city: 'unknown' })`. */
-  fillNull<const V extends { readonly [K in Name<T>]?: Input<NonNullable<T[K]>> }>(values: V): DataFrame<{ [K in keyof T]: K extends keyof V ? NonNullable<T[K]> : T[K] } & {}> {
+  fillNull<T extends object, const V extends { readonly [K in Name<T>]?: Input<NonNullable<T[K]>> }>(this: DataFrame<T>, values: V): DataFrame<WithoutNulls<T, keyof V>> {
     const given = values as Readonly<Record<string, unknown>>, schema = this.plan.schema;
     this.named(Object.keys(given));
     return this.next(this.project(plans.columnsIn(schema).map((c, i): Node => (Object.hasOwn(given, c.name) ? new AliasExpr(this.coalesce(c, literalNode(given[c.name], schema.field(i).type)), c.name) : c))));
   }
   /** Leaves out rows with a null in one of these columns, or in any column if none is given. */
-  dropNulls<const K extends Name<T> = Name<T>>(...names: readonly K[]): DataFrame<{ [C in keyof T]: C extends K ? NonNullable<T[C]> : T[C] } & {}> {
+  dropNulls<T extends object, const K extends Name<T> = Name<T>>(this: DataFrame<T>, ...names: readonly K[]): DataFrame<NoInfer<WithoutNulls<T, K>>> {
     const columns = names.length === 0 ? plans.columnsIn(this.plan.schema) : this.named(names), all = andAll(columns.map((c) => new UnaryExpr('isNotNull', c)));
     return this.next(all === null ? this.plan : plans.filter(this.plan, all));
   }
@@ -227,16 +262,12 @@ export class DataFrame<T extends object = Row> {
 
   // ---- order and number of rows ----
   /** Sorts by columns, smallest first, or by any keys: `sort((o) => [o.total.desc(), o.name])`. */
-  sort(keys: ((columns: Columns<T>) => Expr | SortExpr | readonly (Expr | SortExpr)[]) | readonly (Expr | SortExpr)[]): DataFrame<T>;
-  sort(names: readonly Name<T>[]): DataFrame<T>;
-  sort(...names: readonly [Name<T>, ...Name<T>[]]): DataFrame<T>;
-  sort(...args: readonly unknown[]): DataFrame<T> { return this.next(plans.sort(this.plan, this.keys(args))); }
+  sort<T extends object>(this: DataFrame<T>, ...args: readonly [by: Name<T> | readonly (Name<T> | Expr | SortExpr)[] | ((columns: Columns<T>) => SortKeys), ...names: Name<T>[]]): DataFrame<T> { const keys = this.keys(args); return keys.length === 0 ? this : this.next(plans.sort(this.plan, keys)); }
   private keys(args: readonly unknown[]): SortKey[] {
     const [first] = args;
     if (typeof first === 'string') return this.named(args as readonly string[]).map((c) => new SortKey(c));
-    if (Array.isArray(first) && typeof first[0] === 'string') return this.keys(first);
-    const keys = typeof first === 'function' ? (first as (c: Columns<T>) => unknown)(columnsOf<T>(this.plan.schema)) : first;
-    return (Array.isArray(keys) ? (keys as readonly (Expr | SortExpr)[]) : [keys as Expr | SortExpr]).map((k) => { const s = sortKeyOf(k); return s.withExpr(this.resolve(s.expr)); });
+    const keys = typeof first === 'function' ? (first as (columns: Columns<any>) => unknown)(columnsOf(this.plan.schema)) : first;
+    return (Array.isArray(keys) ? (keys as readonly (string | Expr | SortExpr)[]) : [keys as Expr | SortExpr]).map((k) => { if (typeof k === 'string') return new SortKey(this.named([k])[0]!); const s = sortKeyOf(k); return s.withExpr(this.resolve(s.expr)); }).concat(this.named(args.slice(1) as readonly string[]).map((c) => new SortKey(c)));
   }
   /** The first `count` rows, after leaving out `offset`. */
   limit(count: number, offset = 0): DataFrame<T> {
@@ -246,7 +277,7 @@ export class DataFrame<T extends object = Row> {
   /** Leaves out rows that are equal to another one. */
   distinct(): DataFrame<T> { return this.next(new Distinct(this.plan)); }
   /** The first row for each value of the given columns, in the order of `sort`. */
-  distinctOn(on: readonly Name<T>[] | ((columns: Columns<T>) => readonly Expr[]), sort?: (columns: Columns<T>) => Expr | SortExpr | readonly (Expr | SortExpr)[]): DataFrame<T> {
+  distinctOn<T extends object>(this: DataFrame<T>, on: readonly Name<T>[] | ((columns: Columns<T>) => readonly Expr[]), sort?: (columns: Columns<T>) => SortKeys): DataFrame<T> {
     const keys = typeof on === 'function' ? on(columnsOf<T>(this.plan.schema)).map((e) => this.resolve(e.node)) : this.named(on), order = sort === undefined ? null : this.keys([sort]);
     const all = order === null || order.length === 0 ? order : [...keys.filter((k) => !order.some((o) => exprKey(plans.normalize(o.expr, this.plan)) === exprKey(plans.normalize(k, this.plan)))).map((k) => new SortKey(k)), ...order];
     return this.next(plans.distinctOn(this.plan, keys, plans.columnsIn(this.plan.schema), all));
@@ -257,10 +288,8 @@ export class DataFrame<T extends object = Row> {
    * One row for each group: `aggregate('city', (o) => ({ sales: f.sum(o.price), orders: f.count() }))`, or `aggregate(['city', 'day'], …)`.
    * Groups can be computed too, `(o) => ({ month: f.dateTrunc('month', o.day) })`. An empty list makes one group of all rows.
    */
-  aggregate<const G extends Selection, const S extends Selection>(by: (columns: Columns<T>) => G, measures: (columns: Columns<T>) => S): DataFrame<Flat<Selected<G> & Selected<S>>>;
-  aggregate<const K extends Name<T>, const S extends Selection>(by: K | readonly K[], measures: (columns: Columns<T>) => S): DataFrame<Flat<Pick<T, K> & Selected<S>>>;
-  aggregate(by: string | readonly string[] | ((columns: Columns<T>) => Selection), measures: (columns: Columns<T>) => Selection): DataFrame<any> {
-    const groups = typeof by === 'function' ? this.selection(by).map((e) => this.resolve(e)) : this.named(typeof by === 'string' ? [by] : by), wanted = this.selection(measures).map((e) => this.resolve(e));
+  aggregate<T extends object, const By extends Name<T> | readonly Name<T>[] | ((columns: Columns<T>) => Selection), const S extends Selection>(this: DataFrame<T>, by: By, measures: (columns: Columns<T>) => S): DataFrame<Grouped<T, By, S>> {
+    const groups = typeof by === 'function' ? this.selection(by).map((e) => this.resolve(e)) : this.named(typeof by === 'string' ? [by] : (by as readonly string[])), wanted = this.selection(measures).map((e) => this.resolve(e));
     const plan = plans.aggregate(this.plan, groups, aggregatesIn(plans.normalizeAll(wanted, this.plan))), keys = groups.map((_, i) => plans.columnAt(plan.schema, i));
     for (const e of wanted) if (!hasAggregate(e)) { const inner = e.kind === 'alias' ? e.expr : e; if (inner.kind === 'column' && !plan.schema.has(inner.relation, inner.name)) throw planErr(`Column ${inner} is neither a group nor inside an aggregate function such as f.max()`); }
     const windows = windowsIn(wanted);
@@ -272,10 +301,13 @@ export class DataFrame<T extends object = Row> {
    * Combines rows of two queries: `orders.join(customers, { on: 'customerId' })`, or with a condition
    * `orders.join(customers, { on: (o, c) => o.customer.eq(c.id), how: 'left' })`.
    */
-  join<U extends object, How extends JoinKind = 'inner', const S extends string = ''>(right: DataFrame<U>, options: { readonly on: (left: Columns<T>, right: Columns<U>) => Expr<boolean | null>; readonly how?: How | undefined; readonly suffix?: S | undefined }): DataFrame<Joined<T, U, How, S>>;
-  join<U extends object, const K extends Name<T> & Name<U>, How extends JoinKind = 'inner', const S extends string = ''>(right: DataFrame<U>, options: { readonly on: K | readonly K[]; readonly how?: How | undefined; readonly suffix?: S | undefined }): DataFrame<JoinedOn<T, U, K, How, S>>;
-  join(right: DataFrame<object>, { on, how = 'inner', suffix = '' }: JoinOptions<never, never, JoinKind, string>): DataFrame<any> {
-    const type = oneOf('how', how, JOINS), both = !/(semi|anti)$/i.test(how), names = typeof on === 'function' ? [] : typeof on === 'string' ? [on] : on, shared = new Set(names);
+  join<T extends object, R extends Other, const On extends JoinOn<T, RowIn<R>>, How extends JoinKind = 'inner', const S extends string = ''>(this: DataFrame<T>, right: R, options: JoinOptions<T, RowIn<R>, On, How, S> & NeedsSuffix<T, RowIn<R>, On, How>): Together<R, NoInfer<JoinResult<T, RowIn<R>, On, How, S>>> {
+    return this.together(right, (r) => this.joined(r, options as unknown as JoinOptions<never, never>)) as Together<R, NoInfer<JoinResult<T, RowIn<R>, On, How, S>>>;
+  }
+  /** Goes on with another frame, once there is one. */
+  private together(other: Other, step: (df: DataFrame) => DataFrame): Other { return (other as unknown) instanceof Query ? new Query<object>(async () => step(await other)) : step(other as DataFrame); }
+  private joined(right: DataFrame<object>, { on, how = 'inner', suffix = '' }: JoinOptions<never, never>): DataFrame<any> {
+    const type = oneOf('how', how, JOINS), both = !/(semi|anti)$/i.test(how), names = typeof on === 'function' ? [] : typeof on === 'string' ? [on] : (on as readonly string[]), shared = new Set(names);
     if (typeof on !== 'function' && names.length === 0) throw planErr('A join needs a column in on, or a condition. For every row with every other, use crossJoin()');
     let l = this.plan, r = planOf(right);
     if (typeof on !== 'function') { this.named(names); right.named(names); }
@@ -303,10 +335,14 @@ export class DataFrame<T extends object = Row> {
     }
     return this.next(renamed ? unqualified(out) : out);
   }
-  /** Every row of this query with every row of another. */
-  crossJoin<U extends object>(right: DataFrame<U>): DataFrame<Joined<T, U, 'inner'>> {
-    const [l, r] = plans.requalify(this.plan, planOf(right));
-    if (l !== this.plan) for (const { field: { name } } of l.schema.fields) if (r.schema.has(null, name)) throw schemaErr(`Both sides of the join have a column called ${JSON.stringify(name)}. Rename one of them first`);
+  /** Every row of this query with every row of another. `suffix` is the ending for the names of right columns that this query has too. */
+  crossJoin<T extends object, R extends Other, const S extends string = ''>(this: DataFrame<T>, right: R, ...options: CrossOptions<T, RowIn<R>, S>): Together<R, NoInfer<Joined<T, RowIn<R>, 'inner', S>>> {
+    return this.together(right, (r) => this.crossed(r, options[0]?.suffix ?? '')) as Together<R, NoInfer<Joined<T, RowIn<R>, 'inner', S>>>;
+  }
+  private crossed(right: DataFrame, suffix: string): DataFrame<any> {
+    const taken = new Set(this.schema.names()), clash = suffix === '' ? [] : right.schema.names().filter((n) => taken.has(n));
+    const [l, r] = plans.requalify(this.plan, clash.length === 0 ? planOf(right) : right.rename(Object.fromEntries(clash.map((n) => [n, n + suffix]))).plan);
+    if (l !== this.plan) for (const { field: { name } } of l.schema.fields) if (r.schema.has(null, name)) throw schemaErr(`Both sides of the join have a column called ${JSON.stringify(name)}. Set suffix to rename the right one`);
     const out = plans.crossJoin(l, r);
     return this.next(l === this.plan ? out : unqualified(out));
   }
@@ -314,28 +350,38 @@ export class DataFrame<T extends object = Row> {
    * The closest earlier row of another query for each row, for example the last known price at the time of an order:
    * `orders.joinAsOf(prices, { on: ['item'], match: (o, p) => o.time.gtEq(p.time) })`. Rows without one get nulls.
    */
-  joinAsOf<U extends object, const K extends Name<T> & Name<U> = never, const S extends string = ''>(right: DataFrame<U>, options: { readonly on?: readonly K[] | undefined; readonly match: (left: Columns<T>, right: Columns<U>) => Expr<boolean | null>; readonly suffix?: S | undefined }): DataFrame<JoinedOn<T, U, K, 'left', S>> {
+  joinAsOf<T extends object, R extends Other, const K extends Name<T> & Name<RowIn<R>> = never, const S extends string = ''>(this: DataFrame<T>, right: R, options: AsOfOptions<T, RowIn<R>, K, S> & NeedsSuffix<T, RowIn<R>, K>): Together<R, NoInfer<JoinedOn<T, RowIn<R>, K, 'left', S>>> {
+    return this.together(right, (r) => this.closest(r, options as unknown as AsOfOptions<any, any>)) as Together<R, NoInfer<JoinedOn<T, RowIn<R>, K, 'left', S>>>;
+  }
+  private closest(right: DataFrame, options: AsOfOptions<any, any>): DataFrame<any> {
     const { on = [], match, suffix = '' } = options, taken = new Set(this.schema.names()), shared = new Set<string>(on);
     planOf(right); this.named(on); right.named(on);
     const clash = suffix === '' ? [] : right.schema.names().filter((n) => taken.has(n) && !shared.has(n));
     const other = clash.length === 0 ? right.plan : plans.project(right.plan, plans.columnsIn(right.plan.schema).map((c) => (clash.includes(c.name) ? new AliasExpr(c, c.name + suffix) : c)));
     const l = plans.alias(this.plan, 'left'), r = plans.alias(other, 'right');
     for (const n of r.schema.toArrow().names()) if (taken.has(n) && !shared.has(n)) throw schemaErr(`Both sides of the join have a column called ${JSON.stringify(n)}. Set suffix to rename the right one`);
-    const cols = clash.length === 0 ? columnsOf<U>(r.schema, true) : (renamedColumns(right.plan.schema, r.schema, taken, suffix) as Columns<U>);
+    const cols = clash.length === 0 ? columnsOf<any>(r.schema, true) : (renamedColumns(right.plan.schema, r.schema, taken, suffix) as Columns<any>);
     const pairs = on.map((n) => new BinaryExpr(new ColumnExpr(l.alias, n), '=', new ColumnExpr(r.alias, n)));
-    const out = plans.asofOn(l, r, andAll(pairs), new Resolver([l.schema, r.schema], this.functions).resolve(match(columnsOf<T>(l.schema, true), cols).node));
+    const out = plans.asofOn(l, r, andAll(pairs), new Resolver([l.schema, r.schema], this.functions).resolve(match(columnsOf<any>(l.schema, true), cols).node));
     return this.next(plans.project(out, plans.columnsIn(out.schema).filter((c) => !(c.relation?.table === 'right' && shared.has(c.name))).map((c) => new AliasExpr(c, c.name))));
   }
-  /** The rows of both queries. Columns are matched by position. */
-  union<U extends object>(other: DataFrame<U>): DataFrame<Either<T, U>> { return this.next(plans.union(this.plan, planOf(other), false)); }
+  /** The rows of both queries. Columns are matched by position; if both have the same names, these must be in the same order. */
+  union<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, Either<T, RowIn<R>>> { return this.united(other, false); }
   /** The rows of both queries, equal ones once. */
-  unionDistinct<U extends object>(other: DataFrame<U>): DataFrame<Either<T, U>> { return this.next(plans.union(this.plan, planOf(other), true)); }
+  unionDistinct<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, Either<T, RowIn<R>>> { return this.united(other, true); }
+  private united<R>(other: Other, distinct: boolean): R {
+    return this.together(other, (o) => {
+      const mine = this.columns, others = planOf(o).schema.toArrow().names();
+      if (mine.some((n, i) => n !== others[i]) && [...mine].sort().join('\0') === [...others].sort().join('\0')) throw planErr(`Both queries have the columns ${[...mine].sort().join(', ')}, but not in the same order. Use unionByName()`);
+      return this.next(plans.union(this.plan, o.plan, distinct));
+    }) as R;
+  }
   /** The rows of both queries. Columns are matched by name; those that one side lacks are null there. */
-  unionByName<U extends object>(other: DataFrame<U>): DataFrame<JoinedByName<T, U>> { return this.next(plans.union(this.plan, planOf(other), false, true)); }
+  unionByName<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, JoinedByName<T, RowIn<R>>> { return this.together(other, (o) => this.next(plans.union(this.plan, planOf(o), false, true))) as Together<R, JoinedByName<T, RowIn<R>>>; }
   /** The rows that the other query has too, equal ones once. `all` keeps duplicates. */
-  intersect(other: DataFrame<any>, { all = false }: { readonly all?: boolean | undefined } = {}): DataFrame<T> { return this.next(plans.intersectOrExcept(this.plan, planOf(other), 'LeftSemi', all)); }
+  intersect<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftSemi', all))) as Together<R, T>; }
   /** The rows that the other query does not have, equal ones once. `all` keeps duplicates. */
-  except(other: DataFrame<any>, { all = false }: { readonly all?: boolean | undefined } = {}): DataFrame<T> { return this.next(plans.intersectOrExcept(this.plan, planOf(other), 'LeftAnti', all)); }
+  except<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftAnti', all))) as Together<R, T>; }
 
   // ---- details ----
   /** Gives the query a name that columns can be qualified with: `df.alias('o')` makes `col('o.id')` possible. */
@@ -352,25 +398,25 @@ export class DataFrame<T extends object = Row> {
   /** Runs the query and gives its rows in Arrow batches, as they are computed. Leaving the loop stops the query. */
   async *batches(options: RunOptions = {}): AsyncGenerator<RecordBatch, void, undefined> { yield* this.host.engine.stream(await this.physical(this.plan), { signal: this.signal(options) }); }
   /** Runs the query and gives its rows one by one, as they are computed. Leaving the loop stops the query. */
-  async *rows<const O extends RowOptions & RunOptions = RowOptions>(options?: Only<O, RowOptions & RunOptions>): AsyncGenerator<RowsAs<T, O>, void, undefined> {
+  async *rows<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): AsyncGenerator<RowsAs<T, O>, void, undefined> {
     checkRowNames(this.schema);
     for await (const b of this.batches(options)) yield* batchRows(b, options) as RowsAs<T, O>[];
   }
-  [Symbol.asyncIterator](): AsyncGenerator<T, void, undefined> { return this.rows() as AsyncGenerator<T, void, undefined>; }
+  [Symbol.asyncIterator](): AsyncGenerator<Members<T>, void, undefined> { return this.rows() as AsyncGenerator<Members<T>, void, undefined>; }
   /** Runs the query and gives all rows. */
-  async toRows<const O extends RowOptions & RunOptions = RowOptions>(options?: Only<O, RowOptions & RunOptions>): Promise<RowsAs<T, O>[]> {
+  async toRows<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): Promise<RowsAs<T, O>[]> {
     checkRowNames(this.schema);
     const out: RowsAs<T, O>[] = [];
     for await (const b of this.batches(options)) for (const r of batchRows(b, options)) out.push(r as RowsAs<T, O>);
     return out;
   }
   /** Runs the query and gives the first row, or undefined if there is none. */
-  async first<const O extends RowOptions & RunOptions = RowOptions>(options?: Only<O, RowOptions & RunOptions>): Promise<RowsAs<T, O> | undefined> {
+  async first<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): Promise<RowsAs<T, O> | undefined> {
     const [row] = await this.head(1).toRows(options);
     return row as RowsAs<T, O> | undefined;
   }
   /** Runs the query and gives the values of every column. */
-  async toColumns<const O extends RowOptions & RunOptions = RowOptions>(options?: Only<O, RowOptions & RunOptions>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> {
+  async toColumns<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> {
     checkRowNames(this.schema);
     const all = await this.collect(options);
     return Object.fromEntries(this.schema.fields.map((f, i) => [f.name, all.flatMap((b) => vectorValues(b.columns[i]!, options, f.name))])) as { [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] };
@@ -443,13 +489,13 @@ export class DataFrame<T extends object = Row> {
   }
   private async changed(plan: LogicalPlan, o: RunOptions): Promise<number> { const all = await this.next(plan).collect(o); return all.reduce((n, b) => { for (let i = 0; i < b.numRows; i++) n += Number(b.columns[0]!.get(i)); return n; }, 0); }
   /** Writes the rows to Parquet files and gives their number. A path with an ending, such as `out.parquet`, is one file; others are folders. */
-  writeParquet(path: string, options: ParquetWriteOptions & RunOptions = {}): Promise<number> { return this.write(path, 'parquet', options); }
+  writeParquet<T extends object>(this: DataFrame<T>, path: string, options: ParquetWriteOptions<Name<T>> & RunOptions = {}): Promise<number> { return this.write(path, 'parquet', options); }
   /** Writes the rows to CSV files and gives their number. */
-  writeCsv(path: string, options: CsvWriteOptions & RunOptions = {}): Promise<number> { return this.write(path, 'csv', options); }
+  writeCsv<T extends object>(this: DataFrame<T>, path: string, options: CsvWriteOptions<Name<T>> & RunOptions = {}): Promise<number> { return this.write(path, 'csv', options); }
   /** Writes the rows to files with one JSON object in each line and gives their number. */
-  writeJson(path: string, options: JsonWriteOptions & RunOptions = {}): Promise<number> { return this.write(path, 'json', options); }
+  writeJson<T extends object>(this: DataFrame<T>, path: string, options: JsonWriteOptions<Name<T>> & RunOptions = {}): Promise<number> { return this.write(path, 'json', options); }
   /** Writes the rows to Arrow files and gives their number. */
-  writeArrow(path: string, options: ArrowWriteOptions & RunOptions = {}): Promise<number> { return this.write(path, 'arrow', options); }
+  writeArrow<T extends object>(this: DataFrame<T>, path: string, options: ArrowWriteOptions<Name<T>> & RunOptions = {}): Promise<number> { return this.write(path, 'arrow', options); }
   /** Adds the rows to a table and gives their number. Columns are matched by position. `overwrite` replaces what the table has. */
   async writeTable(name: string, options: RunOptions & { readonly mode?: 'append' | 'overwrite' | undefined } = {}): Promise<number> {
     const { state } = this.host.engine, ref = TableRef.parse(name), target = await state.findTable(ref), mode = options.mode ?? 'append';

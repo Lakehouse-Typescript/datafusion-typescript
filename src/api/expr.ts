@@ -12,6 +12,9 @@ import { planErr } from '../util/errors.ts';
 import { parseInterval } from '../util/time.ts';
 import { encode, inferType } from './rows.ts';
 
+/** What `console.log` calls. */
+export const inspect = Symbol.for('nodejs.util.inspect.custom');
+
 /** JavaScript values that can stand in a query. Arrays become lists and plain objects structs. */
 export type Literal = string | number | bigint | boolean | Date | Uint8Array | null | readonly Literal[] | { readonly [name: string]: Literal };
 /** What can be computed: a constant, an expression, or an object or array of these, `{ name: o.name, at: [o.x, o.y] }`. */
@@ -49,13 +52,18 @@ type Plain<T> =
   : Exclude<Literal, null>;
 /** What a value of type `T` can be compared with: a plain value, or an expression of a type that SQL compares it with. */
 export type Operand<T> = Plain<T> | Expr<Same<T>>;
+/** A text that a column of type `T` can have. If its rows are typed as some texts, `'open' | 'closed'`, then only these. */
+type Equal<T> = T extends Decimal | Interval ? Operand<T> : T extends string ? T | Expr<Same<T>> : Operand<T>;
 /** What can be added to a value: spans of time to dates, numbers to numbers. */
 type Addend<T> = unknown extends T ? Operand<T> : NonNullable<T> extends Date ? Date | Expr<Date | Interval | null> : NonNullable<T> extends Interval ? Expr<Date | Interval | null> : Operand<T>;
 type Numeric = number | Decimal | null;
+/** What an operand stands for. A bigint is a whole number for certain, so that a decimal stays one. */
+type Operated<U> = U extends bigint ? U : ValueIn<U>;
 /** Result of arithmetic. Whether a mix of decimals with other numbers is a decimal depends on the Arrow types. */
 type Arith<T, U> =
   unknown extends T ? T
   : unknown extends U ? U
+  : [U] extends [bigint] ? T
   : NullOf<T> | NullOf<U> | (
     NonNullable<T> extends Date ? (NonNullable<U> extends Date ? Interval : Date)
     : NonNullable<U> extends Date ? Date
@@ -69,8 +77,12 @@ export class SortExpr {
   readonly key: SortKey;
   constructor(key: SortKey) { this.key = key; }
   toString(): string { return this.key.toString(); }
+  [inspect](): string { return `SortExpr ${this.key}`; }
 }
-export interface SortOptions { /** Where nulls go. The default is `last` for ascending and `first` for descending order, as in PostgreSQL. */ readonly nulls?: 'first' | 'last' }
+/** How `like` reads a pattern. */
+export interface LikeOptions { /** Character that takes the meaning from a `%` or `_` after it. */ readonly escape?: string | undefined }
+/** How `sort` orders a column. */
+export interface SortOptions { /** Where nulls go. The default is `last` for ascending and `first` for descending order, as in PostgreSQL. */ readonly nulls?: 'first' | 'last' | undefined }
 
 /** End of a window frame: rows before or after the current one, `0` for the current row, or null for no end. */
 export type FrameBound = number | FrameOffset | null;
@@ -80,16 +92,17 @@ export interface FrameOffset { readonly side: 'preceding' | 'following'; readonl
 export const preceding = (distance: number | bigint | string): FrameOffset => ({ side: 'preceding', distance });
 /** So far after the current row. */
 export const following = (distance: number | bigint | string): FrameOffset => ({ side: 'following', distance });
+/** Which rows a function `over` a window sees, and in which order. */
 export interface WindowOptions {
   /** Rows with the same values belong to one window. */
-  readonly partitionBy?: Expr | readonly Expr[];
-  readonly orderBy?: Expr | SortExpr | readonly (Expr | SortExpr)[];
+  readonly partitionBy?: Expr | readonly Expr[] | undefined;
+  readonly orderBy?: Expr | SortExpr | readonly (Expr | SortExpr)[] | undefined;
   /** Frame counted in rows: `[-2, 0]` are the two rows before and the current one, `[null, 0]` all rows so far. */
-  readonly rows?: readonly [FrameBound, FrameBound];
+  readonly rows?: readonly [FrameBound, FrameBound] | undefined;
   /** Frame of all rows whose ORDER BY value is within a distance. */
-  readonly range?: readonly [FrameBound, FrameBound];
+  readonly range?: readonly [FrameBound, FrameBound] | undefined;
   /** Frame counted in groups of rows with equal ORDER BY values. */
-  readonly groups?: readonly [FrameBound, FrameBound];
+  readonly groups?: readonly [FrameBound, FrameBound] | undefined;
 }
 const list = <T>(v: T | readonly T[] | undefined): readonly T[] => (v === undefined ? [] : Array.isArray(v) ? (v as readonly T[]) : [v as T]);
 function bound(b: FrameBound, start: boolean, units: 'ROWS' | 'RANGE' | 'GROUPS'): Bound {
@@ -150,9 +163,9 @@ export class Expr<out T = any> {
 
   // ---- comparisons ----
   /** `=`. The result is null when either side is null; see `isNotDistinctFrom`. */
-  eq<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('=', other); }
+  eq<V, const U extends Equal<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('=', other); }
   /** `<>` */
-  notEq<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('!=', other); }
+  notEq<V, const U extends Equal<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('!=', other); }
   /** `<` */
   lt<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('<', other); }
   /** `<=` */
@@ -169,9 +182,9 @@ export class Expr<out T = any> {
   between<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, false, toNode(low), toNode(high))); }
   notBetween<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, true, toNode(low), toNode(high))); }
   /** Whether the value is in a list, or in the only column of a query. */
-  in<V>(this: Expr<V>, values: readonly (Operand<V> | null)[] | Subquery): Expr<boolean | null> { return this.member(values, false); }
+  in<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, false); }
   /** Whether the value is not in a list. As in SQL, a null in the list makes the answer null rather than true. */
-  notIn<V>(this: Expr<V>, values: readonly (Operand<V> | null)[] | Subquery): Expr<boolean | null> { return this.member(values, true); }
+  notIn<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, true); }
   private member(v: readonly unknown[] | Subquery, negated: boolean): Expr<boolean | null> {
     return new Expr(Array.isArray(v) ? new InListExpr(this.node, v.map(toNode), negated) : new InSubqueryExpr(this.node, new SubqueryPlan(planOf(v as Subquery)), negated));
   }
@@ -191,37 +204,37 @@ export class Expr<out T = any> {
 
   // ---- arithmetic ----
   /** `+`. Dates take `interval('1 day')`. Whole numbers wrap at the end of their range, as in DataFusion. */
-  add<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('+', other); }
+  add<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('+', other); }
   /** `-`. The difference of two dates is a span of time. */
-  sub<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('-', other); }
+  sub<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('-', other); }
   /** `*` */
-  mul<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('*', other); }
+  mul<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('*', other); }
   /**
    * Division as in JavaScript: 7 divided by 2 is 3.5, also between columns of whole numbers. Unlike `/` in SQL, which leaves out the
    * fraction there; see `intDiv`. Decimals stay decimals.
    */
-  div<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { const e = this.op<Arith<V, ValueIn<U>>>('/', other); divisions.add(e.node); return e; }
+  div<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { const e = this.op<Arith<V, Operated<U>>>('/', other); divisions.add(e.node); return e; }
   /** `/` as in SQL: between whole numbers it leaves out the fraction, so 7 divided by 2 is 3. Dividing by 0 is then an error. */
-  intDiv<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('/', other); }
+  intDiv<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('/', other); }
   /** Remainder of a division, with the sign of the first value. */
-  mod<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('%', other); }
+  mod<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('%', other); }
   /** The value with the other sign. */
   neg<V extends Numeric | Interval>(this: Expr<V>): Expr<V> { return new Expr<V>(new UnaryExpr('negative', this.node)); }
-  bitAnd<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('&', other); }
-  bitOr<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('|', other); }
-  bitXor<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('BIT_XOR', other); }
-  shiftLeft<V extends number | null>(this: Expr<V>, bits: number | Expr<number | null>): Expr<V> { return this.op('<<', bits); }
-  shiftRight<V extends number | null>(this: Expr<V>, bits: number | Expr<number | null>): Expr<V> { return this.op('>>', bits); }
+  bitAnd<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('&', other); }
+  bitOr<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('|', other); }
+  bitXor<V extends number | null, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('BIT_XOR', other); }
+  shiftLeft<V extends number | null, const U extends number | Expr<number | null>>(this: Expr<V>, bits: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('<<', bits); }
+  shiftRight<V extends number | null, const U extends number | Expr<number | null>>(this: Expr<V>, bits: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('>>', bits); }
 
   // ---- text ----
   /** `||`: joins texts, or arrays. Null if one of them is null; `f.concat` leaves nulls out. */
-  concat<V extends string | readonly unknown[] | null>(this: Expr<V>, other: string | number | Expr): Expr<V> { return this.op('||', other); }
+  concat<V extends string | readonly unknown[] | null, const U extends string | number | Expr>(this: Expr<V>, other: U): Expr<V | NullOf<ValueIn<U>>> { return this.op('||', other); }
   /** `%` stands for any text and `_` for one character. */
-  like<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { /** Character that takes the meaning from a `%` or `_` after it. */ readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, false, options.escape); }
-  notLike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, false, options.escape); }
+  like<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, false, options.escape); }
+  notLike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, false, options.escape); }
   /** `like` without regard to upper and lower case. */
-  ilike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, true, options.escape); }
-  notIlike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, true, options.escape); }
+  ilike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, true, options.escape); }
+  notIlike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, true, options.escape); }
   private matches(p: unknown, negated: boolean, ignoreCase: boolean, escape: string | undefined): Expr { return new Expr(new LikeExpr(this.node, toNode(p), negated, escape ?? null, ignoreCase)); }
 
   // ---- types ----
@@ -272,11 +285,12 @@ export class Expr<out T = any> {
   pipe<R>(change: (e: this) => R): R { return change(this); }
   /** How plans print the expression. */
   toString(): string { return this.node.toString(); }
-  /** `a > 5` or `a + 1` in JavaScript would work with the text of an expression, so it is an error. */
-  [Symbol.toPrimitive](hint: string): string {
-    if (hint === 'string') return this.toString();
+  /** `a > 5`, `a + 1` or `${a}` in JavaScript would work with the text of an expression, so it is an error. */
+  [Symbol.toPrimitive](hint: string): never {
+    if (hint === 'string') throw planErr(`An expression such as ${this.node} has no value to put into a text. Use f.concat(a, ' ', b), or toString() for how plans print it`);
     throw planErr(`JavaScript operators do not work on expressions such as ${this.node}. Use methods: a.gt(5), a.add(1), a.eq(b)`);
   }
+  [inspect](): string { return `Expr ${this.node}`; }
 }
 
 /** The key for something to sort by. */
@@ -329,6 +343,22 @@ export class CaseBuilder<out T> {
 }
 /** `when(o.age.lt(18), 'child').otherwise('adult')` */
 export const when = <const V extends Literal | Expr>(condition: Expr<boolean | null>, value: V): CaseBuilder<ValueIn<V>> => new CaseBuilder([[condition.node, toNode(value)]]);
+/** Conditions for `and` and `or`. Those that are `undefined` are left out. */
+export type Conditions = readonly (Expr<boolean | null> | undefined)[];
+/** Combines conditions two by two, so that thousands of them do not make a deep expression. */
+function combined(op: 'AND' | 'OR', conditions: Conditions): Expr<boolean | null> {
+  let all = conditions.filter((c) => c !== undefined).map(toNode);
+  if (all.length === 0) return lit(op === 'AND');
+  while (all.length > 1) all = all.flatMap((c, i) => (i % 2 === 1 ? [] : [i + 1 < all.length ? new BinaryExpr(c, op, all[i + 1]!) : c]));
+  return new Expr(all[0]!);
+}
+/**
+ * All of these conditions, for a list that is made at run time: `and(o.paid, city === undefined ? undefined : o.city.eq(city))`.
+ * Conditions that are `undefined` are left out. Without any, it is true.
+ */
+export const and = (...conditions: Conditions): Expr<boolean | null> => combined('AND', conditions);
+/** At least one of these conditions: `or(...words.map((w) => o.note.like(`%${w}%`)))`. Those that are `undefined` are left out. Without any, it is false. */
+export const or = (...conditions: Conditions): Expr<boolean | null> => combined('OR', conditions);
 /** Whether a query has any rows. */
 export const exists = (query: Subquery): Expr<boolean> => new Expr(new ExistsExpr(new SubqueryPlan(planOf(query)), false));
 /** The only value of a query that gives one row with one column. Null if it gives no row. */

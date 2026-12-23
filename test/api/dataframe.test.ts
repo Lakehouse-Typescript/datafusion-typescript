@@ -117,6 +117,7 @@ test('joins on names keep one column for each key', async () => {
   assert.deepEqual(await ids(o.join(cities, { on: 'city', how: 'rightSemi' }).sort('id')), [100, 300]);
 });
 test('joins on conditions, and names that both sides have', async () => {
+  // @ts-expect-error both have an id, so a suffix is needed
   fails(() => orders.join(cities, { on: 'city' }), /Both sides of the join have a column called "id"/, 'SCHEMA');
   const j = typed<{ id: number; city: string; country: string; id_city: number }>()(orders.select('id', 'city').join(cities, { on: 'city', suffix: '_city' }), true);
   assert.deepEqual(await j.sort('id').first(), { id: 1, city: 'Oslo', country: 'NO', id_city: 100 });
@@ -130,8 +131,11 @@ test('joins on conditions, and names that both sides have', async () => {
   assert.equal(await range.count(), 2);
   const cross = orders.select('id').crossJoin(cities.select('country'));
   assert.equal(await cross.count(), 12);
+  // @ts-expect-error both have the same names
   fails(() => orders.crossJoin(orders), /Both sides of the join have a column/, 'SCHEMA');
-  fails(() => orders.join(cities, { on: 'price' as never }), /No field named price/, 'SCHEMA');
+  const twice = typed<{ id: number; id_b: number }>()(orders.select('id').crossJoin(orders.select('id'), { suffix: '_b' }), true);
+  assert.deepEqual(await twice.sort('id', 'id_b').limit(2).toRows(), [{ id: 1, id_b: 1 }, { id: 1, id_b: 2 }]);
+  fails(() => orders.join(cities, { on: 'price' as never, suffix: '_c' }), /No field named price/, 'SCHEMA');
 });
 test('joinAsOf finds the closest earlier row', async () => {
   const prices = ctx.fromRows([{ item: 'a', at: 1, price: 10 }, { item: 'a', at: 5, price: 12 }, { item: 'b', at: 2, price: 7 }]), buys = ctx.fromRows([{ item: 'a', at: 4 }, { item: 'a', at: 5 }, { item: 'b', at: 1 }]);

@@ -179,7 +179,7 @@ with_metadata x:Any ...keysAndValues:Text -> =x
 const AGGREGATE = `
 any_value x:Any -> =x?
 approx_distinct x:Any -> number!
-approx_median x:Num -> =x?
+approx_median x:Num -> number?
 array_agg x:Any -> =x[]?
 avg x:Sum -> =x?
 bit_and x:Int -> number?
@@ -249,8 +249,8 @@ const OWN: Record<string, string> = {
  * Counts different values that are not null: \`count(DISTINCT x)\`. The same as \`count(x).distinct()\`.
  */
 export const countDistinct = (x: Any): Expr<number> => aggregate('count', [x]).distinct();`,
-  approx_percentile_cont: `export const approxPercentileCont = <const X extends Num>(x: X, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont', x, [percentile, centroids]);`,
-  approx_percentile_cont_with_weight: `export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);`,
+  approx_percentile_cont: `export const approxPercentileCont = <const X extends Num>(x: X, percentile: number, centroids?: number): Expr<number | null> => within('approx_percentile_cont', x, [percentile, centroids]);`,
+  approx_percentile_cont_with_weight: `export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<number | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);`,
   percentile_cont: `export const percentileCont = <const X extends Num>(x: X, percentile: number): Expr<ValueIn<X> | null> => within('percentile_cont', x, [percentile]);`,
   lag: `export function lag<const X extends Any>(x: X, offset?: number): Expr<ValueIn<X> | null>;\nexport function lag<const X extends Any, const D extends Any>(x: X, offset: number, otherwise: D): Expr<ValueIn<X> | ValueIn<D>>;\nexport function lag(x: Any, offset = 1, otherwise: Any = null): Expr { return window('lag', [x, offset, otherwise]); }`,
   lead: `export function lead<const X extends Any>(x: X, offset?: number): Expr<ValueIn<X> | null>;\nexport function lead<const X extends Any, const D extends Any>(x: X, offset: number, otherwise: D): Expr<ValueIn<X> | ValueIn<D>>;\nexport function lead(x: Any, offset = 1, otherwise: Any = null): Expr { return window('lead', [x, offset, otherwise]); }`,
