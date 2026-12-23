@@ -45,10 +45,10 @@ What is left:
 engine keeps the order of the input; DataFusion does not promise one.
 
 **Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
-a batch without rows too, for example above a join that finds nothing, and then the query fails there.
+a batch without rows too, for example above a join that finds nothing, or while it plans an `EXECUTE`, and then the query fails there.
 
-**`min` and `max` of lists of maps** order the maps by their entries. DataFusion does not compare maps: it fails with an internal
-error, or keeps the first value of a moving window.
+**`min` and `max` of lists of structs or maps** compare what is in them. DataFusion cannot: it fails with an internal error, or keeps
+the first value of a moving window.
 
 **Dictionaries with small keys.** `Dictionary(Int8, …)` can hold any number of different values while a query runs. DataFusion fails once
 there are more than its keys can count, 128 for `Int8`. Here, only writing them as Arrow data does.

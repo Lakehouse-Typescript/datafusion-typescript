@@ -90,6 +90,7 @@ export class SessionContext implements AsyncDisposable {
     if (options.functions === 'spark') this.state.useSparkFunctions();
     if (options.memoryPool !== undefined) this.state.pool = options.memoryPool;
     this.state.urlTables = options.filesAsTables ?? false;
+    if (!this.state.urlTables) this.state.adviceFor = (table) => (/\.(parquet|csv|tsv|json|ndjson|arrow|avro)(\.\w+)?$/i.test(table) ? '. To query files by name, use new SessionContext({ filesAsTables: true })' : '');
   }
   private open(): void { if (this.abort.signal.aborted) throw new DataFusionError('CANCELLED', 'The session is closed'); }
   private frame<T extends object>(plan: LogicalPlan): DataFrame<T> { return new DataFrame<T>(this.host, plan); }

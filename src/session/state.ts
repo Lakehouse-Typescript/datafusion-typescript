@@ -43,6 +43,8 @@ export class SessionState {
   readonly functions: FunctionRegistry;
   /** Where the files of a URL are, by its scheme and host. */
   readonly stores = new Map<string, FileStore>([['file://', LOCAL]]);
+  /** What else to say about a table that does not exist. */
+  adviceFor: (table: string) => string = () => '';
   readonly prepared = new Map<string, { readonly fields: readonly Field[]; readonly plan: LogicalPlan }>();
   /** Asked for the statistics of an operator before the operator itself; the first answer counts. */
   readonly statistics: StatisticsProvider[] = [];
@@ -160,7 +162,7 @@ class SessionSource implements PlanSource {
   constructor(state: SessionState, tables: ReadonlyMap<string, TableProvider>, parameters: Bindings | null) { this.state = state; this.tables = tables; this.parameters = parameters; }
   table(name: TableRef): TableProvider {
     const r = this.state.resolve(name), t = this.tables.get(r.toString());
-    if (t === undefined) throw planErr(`table '${r}' not found${!this.state.urlTables && /[/.](parquet|csv|tsv|json|ndjson|arrow|avro)(\.\w+)?$/i.test(name.table) ? '. To query files by name, use new SessionContext({ filesAsTables: true })' : ''}`);
+    if (t === undefined) throw planErr(`table '${r}' not found${this.state.adviceFor(name.table)}`);
     return t;
   }
   tableFunction(name: string, args: readonly Expr[]): TableProvider {
