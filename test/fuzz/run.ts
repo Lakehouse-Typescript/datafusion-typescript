@@ -6,9 +6,11 @@ import { Engine } from '../../src/session/engine.ts';
 import { SessionState } from '../../src/session/state.ts';
 import { DataFusionError } from '../../src/util/errors.ts';
 import type { RecordBatch } from '../../src/arrow/batch.ts';
+import { arrowSize, sizeExact, sizeKnown } from '../../src/arrow/size.ts';
 import { Schema } from '../../src/arrow/datatype.ts';
+import { type Vector, storageOf } from '../../src/arrow/vector.ts';
 import { compareRows, compareSchemas, rowsOf } from './compare.ts';
-import type { Answer, Oracle, Settings, TableData } from './oracle.ts';
+import { type Answer, type Oracle, type Settings, type TableData, ipcBytes, readIpc } from './oracle.ts';
 
 export const CONFIGS: readonly Settings[] = [
   { 'execution.target_partitions': 4 },
@@ -20,15 +22,24 @@ export class Ours {
   readonly engine: Engine;
   private ready: Promise<void> | null = null;
   private readonly setup: readonly string[];
+  private readonly tables: readonly TableData[];
   /** The statements in `setup` run before the first query. */
   constructor(tables: readonly TableData[], cfg: Settings, setup: readonly string[] = []) {
-    this.setup = setup;
+    this.setup = setup; this.tables = tables;
     const config = new Config();
     for (const [k, v] of Object.entries(cfg)) config.set(`datafusion.${k}`, String(v));
     this.engine = new Engine(new SessionState(config));
     for (const t of tables) this.engine.state.schema(new TableRef(t.name)).register!(t.name, new MemTable(t.schema, t.partitions));
   }
-  private async prepare(): Promise<void> { for (const s of this.setup) await this.engine.collect(await this.engine.sql(s)); }
+  /** The real engine gets the rows packed, and which side of a join it keeps in memory depends on their size. */
+  private async measure(): Promise<void> {
+    for (const t of this.tables) for (const b of t.partitions.flat()) {
+      const packed = (await readIpc(ipcBytes(t.schema, [b]))).batches[0]!.columns;
+      sizeExact(packed);
+      b.columns.forEach((c, i) => sizeKnown(c, arrowSize(packed[i]!)));
+    }
+  }
+  private async prepare(): Promise<void> { await this.measure(); for (const s of this.setup) await this.engine.collect(await this.engine.sql(s)); }
   async query(sql: string, before: readonly string[] = [], after: readonly string[] = [], limit = 6_000): Promise<Answer> {
     const abort = new AbortController(), timer = setTimeout(() => abort.abort(), limit), { engine: e } = this;
     const late = new Promise<Answer>((r) => { setTimeout(() => r({ error: '!!timeout' }), limit + 2000).unref(); });
@@ -44,12 +55,20 @@ export class Ours {
     try { return await Promise.race([run(), late]); } finally { clearTimeout(timer); }
   }
 }
-function check(b: RecordBatch): void { for (const [i, c] of b.columns.entries()) { if (c.length !== b.numRows) throw new Error(`column ${i} has ${c.length} rows of ${b.numRows}`); } }
+function check(b: RecordBatch): void {
+  for (const [i, c] of b.columns.entries()) { if (c.length !== b.numRows) throw new Error(`column ${i} has ${c.length} rows of ${b.numRows}`); checkWide(c, `column ${i}`); }
+}
+/** Doubles that stand for 64-bit integers and decimals must be whole numbers, under nulls too. */
+function checkWide(v: Vector, where: string): void {
+  if (storageOf(v.type) === 'wide' && v.codes === null && v.data instanceof Float64Array) {
+    for (let i = 0; i < v.length; i++) if (!Number.isInteger(v.data[i])) throw new Error(`${where} has ${v.data[i]} as ${v.type.kind}${v.isNull(i) ? ' under a null' : ''}`);
+  }
+  for (const c of v.children) checkWide(c, where);
+  if (v.dict !== null) checkWide(v.dict, where);
+}
 export interface Finding { kind: string; detail: string; cfg: number }
 /** Where the real engine fails for lack of support for a combination of types, and ours gives the right rows. */
 const UPSTREAM = /Internal error|likely caused by a bug|Empty iterator passed to ScalarValue::iter_to_array|Invalid string\/binary operation: \w+ I?LIKE|run_ends array should be strictly positive|CASE expression 'then' values had multiple data types|panicked with message/;
-/** Casts that ours refuses on purpose. */
-const REFUSED = /Unsupported (TRY_)?CAST from \w*Utf8\w* to (Dictionary\(\w+, )?Duration/;
 /** How an answer of ours differs from the real one, if at all. */
 export function differ(ours: Answer, theirs: Answer, ordered: boolean, cfg: number): Finding | null {
   const f = (kind: string, detail: string): Finding => ({ kind, detail, cfg });
@@ -59,7 +78,7 @@ export function differ(ours: Answer, theirs: Answer, ordered: boolean, cfg: numb
     if (!('error' in ours)) return UPSTREAM.test(theirs.error) ? null : f('no-error', `theirs: ${theirs.error.slice(0, 400)}`);
     return null; // the text depends on which row fails first
   }
-  if ('error' in ours) return REFUSED.test(ours.error) ? null : f('error', ours.error.slice(0, 500));
+  if ('error' in ours) return f('error', ours.error.slice(0, 500));
   const s = compareSchemas(ours.schema, theirs.schema);
   if (s !== null) return f('schema', s);
   for (const b of ours.batches) { const x = compareSchemas(b.schema, theirs.batches[0]?.schema ?? ours.schema); if (x !== null) return f('batch-schema', x); }

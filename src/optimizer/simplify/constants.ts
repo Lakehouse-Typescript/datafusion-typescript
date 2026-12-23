@@ -50,7 +50,7 @@ function valueOfCase(e: CaseExpr, ctx: OptimizeContext): Scalar | null {
 const isNullIf = (e: Expr): boolean => e.kind === 'scalarFn' && e.func.name === 'nullif';
 const valueOf = (e: Expr): Scalar | null => (isLit(e) ? e.value : null);
 /** What takes a NULL without a type next to operands of one type, and gives the value that it has after they were cast. */
-const TAKE_NULLS = new Set(['array_resize', 'btrim', 'concat', 'date_bin', 'decode', 'encode', 'factorial', 'greatest', 'inList', 'lcm', 'least', 'ltrim', 'make_array', 'nanvl', 'nullif', 'repeat', 'rtrim', 'signum', 'to_char']);
+const TAKE_NULLS = new Set(['array_resize', 'btrim', 'date_bin', 'decode', 'encode', 'factorial', 'greatest', 'inList', 'lcm', 'least', 'ltrim', 'make_array', 'nanvl', 'nullif', 'repeat', 'rtrim', 'signum', 'to_char']);
 /** What is NULL as soon as an operand is, before it looks at the types. */
 const NULL_FIRST = new Set(['atan2', 'make_date', 'round']);
 /** Whether a node whose operands were not cast has a value all the same. */
@@ -61,8 +61,9 @@ function takesUncast(e: Expr): boolean {
   if (e.kind === 'binary' && e.op === '-') return a!.kind === 'Timestamp' && b!.kind === 'Timestamp' && a!.unit === b!.unit;
   if (e.kind === 'unary') return e.op === 'not' && known.length === 0;
   if (name === 'array_resize') return types[2]?.kind === 'Null';
+  if (name === 'concat') return operands.every((x) => x.value.isNull || isString(x.value.type));
   if (NULL_FIRST.has(name) && operands.some((x) => x.value.isNull)) return true;
-  return TAKE_NULLS.has(name) && known.length < types.length && (name !== 'nullif' || known.length > 0) && known.every((t) => typeEquals(t, known[0]!) && (name !== 'concat' || isString(t)));
+  return TAKE_NULLS.has(name) && known.length < types.length && (name !== 'nullif' || known.length > 0) && known.every((t) => typeEquals(t, known[0]!));
 }
 
 /** An expression that fails stays as it is, so that the error comes only when the value is needed; a cast of a literal fails at once. */

@@ -498,17 +498,7 @@ export function concat(parts: readonly Vector[], type?: DT): Vector {
     for (const p of parts) { codes.set(p.codes!, at); at += p.length; }
     return new Vector(t, n, NO_DATA, concatValidity(parts, n), null, NO_CHILDREN, codes, d0);
   }
-  if (s === 'code') {
-    const dicts: Vector[] = [];
-    const codes = new Int32Array(n);
-    let at = 0, base = 0;
-    for (const p of parts) {
-      const c = p.codes!;
-      for (let i = 0; i < c.length; i++) codes[at + i] = c[i]! + base;
-      at += c.length; base += p.dict!.length; dicts.push(p.dict!);
-    }
-    return new Vector(t, n, NO_DATA, concatValidity(parts, n), null, NO_CHILDREN, codes, concat(dicts));
-  }
+  if (s === 'code') return concatEncoded(parts, t, n);
   const ps = parts.map((p) => p.plain());
   const validity = concatValidity(ps, n);
   switch (s) {
@@ -552,6 +542,41 @@ export function concat(parts: readonly Vector[], type?: DT): Vector {
       return new Vector(t, n, out, validity);
     }
   }
+}
+/** Joins encoded vectors that have several dictionaries. Each is added once, and only as far as it is used if that is less. */
+function concatEncoded(parts: readonly Vector[], t: DT, n: number): Vector {
+  const longest = new Map<object, Vector>();
+  for (const { dict } of parts) { const id = seriesOf(dict!), known = longest.get(id); if (known === undefined || known.length < dict!.length) longest.set(id, dict!); }
+  let total = 0;
+  for (const d of longest.values()) total += d.length;
+  const codes = new Int32Array(n), dicts: Vector[] = [], places = new Map<object, { base: number; at: Int32Array | null; used: number[] }>();
+  if (total <= n) {
+    let base = 0;
+    for (const [id, d] of longest) { places.set(id, { base, at: null, used: [] }); dicts.push(d); base += d.length; }
+  }
+  let at = 0, next = 0;
+  for (const p of parts) {
+    const c = p.codes!, id = seriesOf(p.dict!), known = places.get(id), place = known ?? { base: 0, at: new Int32Array(longest.get(id)!.length).fill(-1), used: [] };
+    if (known === undefined) places.set(id, place);
+    if (place.at === null) for (let i = 0; i < c.length; i++) codes[at + i] = c[i]! + place.base;
+    else if (place.at.length > 0) for (let i = 0; i < c.length; i++) {
+      const x = c[i]!;
+      if (place.at[x] === -1) { place.at[x] = next++; place.used.push(x); }
+      codes[at + i] = place.at[x]!;
+    }
+    at += c.length;
+  }
+  if (dicts.length > 0) return new Vector(t, n, NO_DATA, concatValidity(parts, n), null, NO_CHILDREN, codes, concat(dicts));
+  // New codes were given in the order in which the values turned up, and the dictionary has them one source after the other.
+  const order = new Int32Array(next), picked: Vector[] = [];
+  let base = 0;
+  for (const [id, { at: codeOf, used }] of places) {
+    if (used.length === 0) continue;
+    for (const x of used) order[codeOf![x]!] = base++;
+    picked.push(take(longest.get(id)!, Int32Array.from(used)));
+  }
+  for (let i = 0; i < n; i++) codes[i] = order[codes[i]!] ?? 0;
+  return new Vector(t, n, NO_DATA, concatValidity(parts, n), null, NO_CHILDREN, codes, picked.length === 0 ? longest.values().next().value! : concat(picked));
 }
 function concatValidity(parts: readonly Vector[], n: number): Uint8Array | null {
   if (parts.every((p) => p.validity === null)) return null;

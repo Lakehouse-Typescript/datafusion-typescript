@@ -145,11 +145,13 @@ class MovingSum extends Moving {
   }
   run(b: Bounds, from: number, to: number): void {
     const at = this.big === null && this.d !== null ? this.exact(this.d, b, from, to) : from;
+    // Another partition of these rows may have needed more than doubles.
+    if (this.raw !== null) for (let i = from - b.base; i < at - b.base; i++) this.raw[i] = this.out[i]!;
     if (at < to) this.wide(b, at, to);
   }
   /** Adds as long as doubles are exact. Returns the first row that needs more. */
   private exact(d: Float64Array, { start, end, base }: Bounds, from: number, to: number): number {
-    const { valid, out, counts } = this;
+    const { valid, out, counts } = this, limit = bitsOf(this.type) === 32 ? 2147483647 : MAX_SAFE;
     let { sum: x, count: c, from: s, to: e } = this, i = from;
     for (; i < to; i++) {
       const a = start[i]!, b = end[i]!;
@@ -163,7 +165,7 @@ class MovingSum extends Moving {
         for (let j = e; j < b; j++) if (valid[j] === 1) { y += d[j]!; k++; most = Math.max(most, Math.abs(y)); }
         for (let j = s; j < a; j++) if (valid[j] === 1) { y -= d[j]!; k--; most = Math.max(most, Math.abs(y)); }
       }
-      if (most > MAX_SAFE) break;
+      if (most > limit) break;
       x = y; c = k;
       if (a > s) s = a;
       if (b > e) e = b;

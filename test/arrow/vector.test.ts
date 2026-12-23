@@ -34,6 +34,26 @@ test('take, slice, concat and plain', () => {
   }
 });
 
+test('dictionaries stay small however often rows are joined and cut', () => {
+  const type = D.Dictionary(D.Int32, D.Utf8);
+  const fresh = (n: number): Vector => { const { codes, dict, validity } = encoded(randomVector(r, D.Utf8, n, true)); return Vector.encoded(type, codes!, dict!, validity); };
+  let columns = Array.from({ length: 12 }, () => fresh(3));
+  const want = columns.flatMap(canon);
+  for (let round = 0; round < 8; round++) {
+    // Each batch is joined with rows of others, as sorting and windows do, so that all of them get dictionaries of their own.
+    columns = columns.map((c, i) => concat([c, columns[(i + 1) % columns.length]!, fresh(1)]).slice(0, 3));
+    assert.deepEqual(columns.flatMap(canon), want);
+    assert.ok(columns.every((c) => c.dict!.length <= 7), `round ${round}: ${columns.map((c) => c.dict!.length)} values`);
+  }
+  const shared = fresh(100), other = fresh(5), parts = [shared.slice(0, 40), other, shared.slice(40, 60), other], all = concat(parts);
+  assert.deepEqual(canon(all), parts.flatMap(canon));
+  assert.equal(all.dict!.length, 105, 'each dictionary is there once');
+  const few = concat([shared.slice(98, 2), other]);
+  assert.ok(few.dict!.length <= 7, 'only the values in use are there');
+  assert.deepEqual(canon(few), [...canon(shared).slice(98), ...canon(other)]);
+  assert.deepEqual(canon(concat([Vector.nulls(type, 2), Vector.nulls(type, 1)])), ['null', 'null', 'null']);
+});
+
 test('masks that start anywhere', () => {
   for (let from = 0; from < 6; from++) for (const n of [0, 1, 3, 4, 5, 31, 32, 33, 1100, 5000]) for (const share of [2, 40, 1000]) {
     const bytes = (): Uint8Array => { const b = new Uint8Array(n + from + 3).fill(1); for (let i = 0; i < n; i++) b[from + i] = r(share) === 0 ? 1 : 0; return b.subarray(from, from + n); };

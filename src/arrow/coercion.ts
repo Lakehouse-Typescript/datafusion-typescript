@@ -434,7 +434,11 @@ export function arithmeticType(op: Operator, l: DataType, r: DataType): DataType
       case '*':
         if (s1 + s2 > max) return `Invalid argument error: Output scale of ${typeToString(l)} * ${typeToString(r)} would exceed max scale of ${max}`;
         return { kind: l.kind, precision: Math.min(p1 + p2 + 1, max), scale: s1 + s2 };
-      case '/': { const s = Math.min(s1 + 4, max); return { kind: l.kind, precision: Math.min(Math.max(s - s1 + s2 + p1, s, 1), max), scale: s }; }
+      case '/': {
+        const s = Math.min(s1 + 4, max);
+        if (s - s1 + s2 > max) return `Arithmetic overflow: Overflow happened on: 10 ^ ${s - s1 + s2}`;
+        return { kind: l.kind, precision: Math.min(Math.max(s - s1 + s2 + p1, s, 1), max), scale: s };
+      }
       case '%': { const s = Math.max(s1, s2); return { kind: l.kind, precision: Math.min(s + Math.min(p1 - s1, p2 - s2), max), scale: s }; }
     }
   }

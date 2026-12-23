@@ -35,7 +35,7 @@ const FN: Record<string, (a: number, b: number, p: number, q: number) => number>
   'a+b': (a, b) => a + b, 'a-b': (a, b) => a - b, 'a*b': (a, b) => a * b, 'a/b': (a, b) => a / b, 'a%b': (a, b) => a % b,
   'a*b+0': (a, b) => a * b + 0, 'a%b+0': (a, b) => a % b + 0, 'Math.trunc(a/b)+0': (a, b) => Math.trunc(a / b) + 0,
   'Math.imul(a,b)': (a, b) => Math.imul(a, b), 'Math.trunc(a/b)': (a, b) => Math.trunc(a / b),
-  'a*p+b*q': (a, b, p, q) => a * p + b * q, 'a*p-b*q': (a, b, p, q) => a * p - b * q, 'Math.trunc(a*p/(b*q))': (a, b, p, q) => Math.trunc((a * p) / (b * q)),
+  'a*p+b*q': (a, b, p, q) => a * p + b * q, 'a*p-b*q': (a, b, p, q) => a * p - b * q, 'Math.trunc(a*p/(b*q))+0': (a, b, p, q) => Math.trunc((a * p) / (b * q)) + 0,
 };
 const run = (expr: string, checked: boolean, a: ArrayLike<number> | number, b: ArrayLike<number> | number, out: NumData, n: number, p = 1, q = 1): number =>
   kernel(expr, checked, a, b, out, FN[expr]!)(a, b, out, n, p, q);
@@ -136,6 +136,7 @@ function intArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, valid
     const bad = run(op === '+' ? 'a+b' : op === '-' ? 'a-b' : op === '*' ? 'a*b+0' : op === '/' ? 'Math.trunc(a/b)+0' : 'a%b+0', op !== '/' && op !== '%', num(l), num(r), out, n);
     let neg = false;
     if (unsigned && op === '-') for (let i = 0; i < n; i++) if (out[i]! < 0) { neg = true; break; }
+    if (op === '/' || op === '%') clearNulls(out, valid);
     if (!bad && !neg) return new Vector(t, n, out, valid);
   }
   const a = bigAt(l), b = bigAt(r), out = allocBig(t, n);
@@ -149,6 +150,10 @@ function intArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, valid
     out[i] = w;
   }
   return shrink(new Vector(t, n, out, valid));
+}
+/** Dividing by what is stored for a null can give Infinity or NaN, which no 64-bit integer can hold. */
+function clearNulls(out: Float64Array, valid: Uint8Array | null): void {
+  if (valid !== null) for (let i = 0; i < valid.length; i++) if (valid[i] === 0) out[i] = 0;
 }
 const at = (d: Datum, i: number): Raw => (d instanceof Scalar ? d.value : d.get(i));
 
@@ -167,39 +172,54 @@ export function shrink(v: Vector): Vector {
 
 function decimalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DecimalType, valid: Uint8Array | null): Vector {
   const lt = l.type as DecimalType, rt = r.type as DecimalType;
-  if ((op === '/' || op === '%') && hasZeroDivisor(r, valid, n)) throw divByZero();
   let p = 0, q = 0; // powers of ten applied to each side
   if (op === '+' || op === '-' || op === '%') { p = t.scale - lt.scale; q = t.scale - rt.scale; }
   else if (op === '/') { const m = t.scale - lt.scale + rt.scale; if (m >= 0) p = m; else q = -m; }
   const lb = l instanceof Scalar ? typeof l.value === 'bigint' : isBig(l.data), rb = r instanceof Scalar ? typeof r.value === 'bigint' : isBig(r.data);
-  if (!lb && !rb && p <= 15 && q <= 15 && op !== '/') {
+  if (!lb && !rb && p <= 15 && q <= 15 && !((op === '/' || op === '%') && hasZeroDivisor(r, valid, n))) {
     const out = new Float64Array(n);
     const same = p === 0 && q === 0;
     let bad: number;
-    if (op === '*') bad = run('a*b+0', true, num(l), num(r), out, n);
+    if (op === '/') bad = run('Math.trunc(a*p/(b*q))+0', false, num(l), num(r), out, n, pow10n(p), pow10n(q)); // rounds the same as whole numbers do below 2^53
+    else if (op === '*') bad = run('a*b+0', true, num(l), num(r), out, n);
     else if (op === '%') bad = same ? run('a%b+0', false, num(l), num(r), out, n) : 1;
     else bad = same ? run(op === '+' ? 'a+b' : 'a-b', true, num(l), num(r), out, n) : run(op === '+' ? 'a*p+b*q' : 'a*p-b*q', true, num(l), num(r), out, n, pow10n(p), pow10n(q));
-    if (!bad && !same && op !== '*') {
-      // The scaled operands themselves must have stayed exact.
-      if (maxAbs(l) * pow10n(p) > MAX_SAFE || maxAbs(r) * pow10n(q) > MAX_SAFE) bad = 1;
-    }
-    if (!bad) return new Vector(t, n, out, valid);
+    // The scaled operands and the result must fit the storage of the type, and doubles.
+    const most = t.kind === 'Decimal32' ? 2147483647 : MAX_SAFE;
+    if (!bad && !same && op !== '*' && (maxAbs(l) * pow10n(p) > (op === '/' ? MAX_SAFE : most) || maxAbs(r) * pow10n(q) > most)) bad = 1;
+    if (op === '/' || op === '%') clearNulls(out, valid);
+    const result = new Vector(t, n, out, valid);
+    if (!bad && (t.kind !== 'Decimal32' || maxAbs(result) <= most)) return result;
   }
   const a = bigAt(l), b = bigAt(r), P = pow10(p), Q = pow10(q);
-  const out = allocBig(t, n), lim = decimalLimit(t);
+  const out = allocBig(t, n), lim = decimalLimit(t), over = (v: bigint): boolean => v > lim || v < -lim - 1n;
   for (let i = 0; i < n; i++) {
     if (valid !== null && valid[i] === 0) continue;
-    let x = a(i), y = b(i);
-    const x0 = x, y0 = y;
-    if (p) x *= P;
-    if (q) y *= Q;
-    if (op !== '/' && (x > lim || x < -lim)) throw overflow(x0.toString(), '*', P.toString());
-    if (op !== '/' && (y > lim || y < -lim)) throw overflow(y0.toString(), '*', Q.toString());
+    const x0 = a(i), y0 = b(i), x = p ? x0 * P : x0, y = q ? y0 * Q : y0;
+    if (p && over(x)) { if (op === '/') { out[i] = longDivide(x0, y0, p, lim); continue; } throw overflow(x0.toString(), '*', P.toString()); }
+    if (q && over(y)) throw overflow(y0.toString(), '*', Q.toString());
+    if (y === 0n && (op === '/' || op === '%')) throw divByZero();
     const v = op === '+' ? x + y : op === '-' ? x - y : op === '*' ? x * y : op === '/' ? x / y : x % y;
-    if (v > lim || v < -lim - 1n) throw overflow(x.toString(), op, y.toString());
+    if (over(v)) throw overflow(x.toString(), op, y.toString());
     out[i] = v;
   }
   return shrink(new Vector(t, n, out, valid));
+}
+/** Divides `x * 10^p` by `y` digit by digit, for when the scaled `x` does not fit. The quotient still can, and tells where it does not. */
+function longDivide(x: bigint, y: bigint, p: number, lim: bigint): bigint {
+  const abs = (v: bigint): bigint => { if (v < -lim) throw arrowErr(`Arithmetic overflow: Overflow happened on: - ${v}`); return v < 0n ? -v : v; };
+  const a = abs(x), b = abs(y);
+  if (b === 0n) throw divByZero();
+  let quotient = a / b, rest = a % b;
+  for (let k = 0; k < p; k++) {
+    rest *= 10n;
+    const digit = rest / b, moved = quotient * 10n;
+    if (moved > lim) throw overflow(quotient.toString(), '*', '10');
+    if (moved + digit > lim) throw overflow(moved.toString(), '+', digit.toString());
+    quotient = moved + digit;
+    rest %= b;
+  }
+  return x < 0n !== y < 0n ? -quotient : quotient;
 }
 function maxAbs(d: Datum): number {
   if (d instanceof Scalar) return Math.abs(Number(d.value));

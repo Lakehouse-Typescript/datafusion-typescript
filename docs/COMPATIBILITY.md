@@ -47,6 +47,9 @@ engine keeps the order of the input; DataFusion does not promise one.
 **Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
 a batch without rows too, for example above a join that finds nothing, and then the query fails there.
 
+**`min` and `max` of lists of maps** order the maps by their entries. DataFusion does not compare maps: it fails with an internal
+error, or keeps the first value of a moving window.
+
 **Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits on one partition; with several, the last digits depend on
 which rows meet first, in both engines. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
 negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's

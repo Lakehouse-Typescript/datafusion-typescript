@@ -29,6 +29,7 @@ const decimal = (p: number, scale: number): Make => (r) => {
   if (v > max || v < -max) v %= max;
   return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v;
 };
+const near: Make = (r) => (r.chance(0.5) ? r.range(-9, 9) : r.pick([5e15, 5e15 + 1, 2 ** 53 - 1, 2 ** 52 + 1, -5e15, 1 - 2 ** 53]));
 const scaled = (pool: readonly number[], per: number, frac: boolean): Make => (r) => { const x = BigInt(r.pick(pool)) * BigInt(per) + (frac && r.chance(0.4) ? BigInt(r.pick([1, 123, 500, 999])) * BigInt(per / 1000) : 0n); return x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x; };
 const NS_SECS = SECS.filter((s) => Math.abs(s) < 9e9);
 const str: Make = (r) => r.pick(STRINGS), date: Make = (r) => (r.chance(0.6) ? r.pick(DAYS) : 19700 + r.int(60)), bytes: Make = (r) => (r.chance(0.3) ? new Uint8Array(r.pick([[], [0], [255, 254], [0xc3, 0x28], [1, 2, 3, 4, 5]])) : new Uint8Array(Buffer.from(r.pick(STRINGS))));
@@ -38,6 +39,8 @@ export const makers: Record<string, [string, DataType, Make]> = {
   u8: ['int', D.UInt8, ints(0n, 255n)], u16: ['int', D.UInt16, ints(0n, 65535n)], u32: ['int', D.UInt32, ints(0n, 4294967295n)], u64: ['int', D.UInt64, ints(0n, 2n ** 64n - 1n)],
   f16: ['float', D.Float16, (r) => { for (;;) { const x = r.pick(FLOATS); if (f16.has(x)) return x; } }], f32: ['float', D.Float32, (r) => r.pick(FLOATS)], f64: ['float', D.Float64, (r) => (r.chance(0.5) ? r.pick(FLOATS) : r.range(-40, 40) / 8)], fx: ['xfloat', D.Float64, (r) => r.pick(EXTREME)],
   d1: ['dec', D.Decimal128(10, 2), decimal(10, 2)], d2: ['dec', D.Decimal128(38, 10), decimal(38, 10)], d3: ['dec', D.Decimal256(50, 5), decimal(50, 5)], d4: ['dec', D.Decimal32(5, 1), decimal(5, 1)], d5: ['dec', D.Decimal64(15, 3), decimal(15, 3)], d6: ['dec', D.Decimal128(20, 0), decimal(20, 0)],
+  // Each value fits into a double, but sums and products of them do not.
+  near: ['int', D.Int64, near], dnear: ['dec', D.Decimal128(38, 2), near],
   b: ['bool', D.Boolean, (r) => r.chance(0.5)], s: ['str', D.Utf8, str], sv: ['str', D.Utf8View, str], sl: ['str', D.LargeUtf8, str],
   dt: ['date', D.Date32, date], dt64: ['date', D.Date64, (r) => (date(r) as number) * 86400000],
   ts_s: ['ts', D.Timestamp('Second'), scaled(SECS, 1, false)], ts_ms: ['ts', D.Timestamp('Millisecond'), scaled(SECS, 1e3, true)], ts_us: ['ts', D.Timestamp('Microsecond'), scaled(SECS, 1e6, true)], ts_ns: ['ts', D.Timestamp('Nanosecond'), scaled(NS_SECS, 1e9, true)],
@@ -76,7 +79,7 @@ function table(r: Rng, name: string, rows: number, cols: readonly string[], part
 export function makeTables(seed: number): Table[] {
   const r = new Rng(seed * 7919 + 13);
   return [
-    table(r, 'nums', 40, ['i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f16', 'f32', 'f64', 'fx', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'b', 's', 'sv', 'sl'], 3),
+    table(r, 'nums', 40, ['i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f16', 'f32', 'f64', 'fx', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'b', 's', 'sv', 'sl', 'near', 'dnear'], 3),
     table(r, 'times', 35, ['i32', 'dt', 'dt64', 'ts_s', 'ts_ms', 'ts_us', 'ts_ns', 'tz_utc', 'tz_ny', 'tz_off', 'tm_s', 'tm', 'iv_ym', 'iv_dt', 'iv', 'du', 'du_ns', 'x', 'xl', 'xv', 'xf', 's'], 2),
     table(r, 'nested', 30, ['i32', 'li', 'lf', 'ls', 'll', 'lli', 'lf3', 'li2', 'ld', 'ldec', 'st', 'lst', 'm', 'mi', 'ds', 'dl', 'di', 'ddt', 're', 'nul', 'sv'], 2),
     table(r, 'empty', 0, ['i32', 'i64', 'f64', 'd1', 's', 'sv', 'dt', 'ts_ns', 'li', 'b', 'st'], 1),

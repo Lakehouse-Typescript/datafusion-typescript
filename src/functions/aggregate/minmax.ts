@@ -9,13 +9,13 @@ import { cls, perKey } from '../../util/specialize.ts';
 import { room, widthOf } from '../../arrow/size.ts';
 import { ObjectBytes, doc, fit, fitWith, fromDoubles, whereNonZero } from './state.ts';
 
-/** Orders values the way MIN and MAX do: -0.0 before 0.0, NaN last, nulls last inside lists and ignored inside structs. */
+/** Orders values the way MIN and MAX do: -0.0 before 0.0, NaN last, nulls last inside lists and ignored inside structs and run-end encoded lists. */
 export function order(t: DataType, a: Raw, b: Raw): number {
   if (a === 0 && b === 0) return Object.is(a, b) ? 0 : Object.is(a, -0) ? -1 : 1;
   if (a instanceof Vector) {
     const v = b as Vector, n = Math.min(a.length, v.length);
     for (let i = 0; i < n; i++) {
-      const x = a.get(i), y = v.get(i), c = x === null || y === null ? (x === y ? 0 : x === null ? 1 : -1) : order(a.type, x, y);
+      const x = a.get(i), y = v.get(i), c = x === null || y === null ? (x === y || a.type.kind === 'RunEndEncoded' ? 0 : x === null ? 1 : -1) : order(a.type, x, y);
       if (c !== 0) return c;
     }
     return a.length - v.length;

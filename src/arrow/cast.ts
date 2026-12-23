@@ -3,7 +3,7 @@ import { Vector, Scalar, type Datum, type Raw, type NumData, allocNum, andValidi
 import { formatter, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
 import { castErr, execErr, arrowErr, planErr, DataFusionError } from '../util/errors.ts';
 import { MAX_SAFE, I64_MAX, I64_MIN, U64_MAX, decimalToFloat, divRoundHalfUp, f16round, floatToDecimal, formatDecimal, norm, parseDecimal, parseFloatStrict, parseInteger, pow10, pow10n, powi, rustFloatDebug } from '../util/num.ts';
-import { IntervalValue, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, parseDate, parseInterval, parseTime, parseTimestamp, resolveLocal, toNanos } from '../util/time.ts';
+import { IntervalValue, MAX_DAY, MIN_DAY, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, parseDate, parseInterval, parseTime, parseTimestamp, resolveLocal, toNanos } from '../util/time.ts';
 import { utf8Error } from '../util/utf8.ts';
 import { TICK_NS, decimalLimit, mapWide, overDict } from './arith.ts';
 import { canCast } from './coercion.ts';
@@ -378,15 +378,30 @@ function temporal(v: Vector, t: DataType, opts: CastOptions): Vector {
       if (t.kind === 'Timestamp') return tsToTs(v, f, t, opts, rescale);
       if (t.kind === 'Date32' || t.kind === 'Date64') {
         const zone = f.tz === null ? null : getZone(f.tz), sec = NS_PER_SEC / TICK_NS[f.unit], day = DAY_IN(f.unit), per = t.kind === 'Date32' ? 1 : 86400000;
+        // With a zone the instant has to be in the calendar, without one its day only has to fit the type.
+        const [first, last] = zone ? [MIN_DAY, MAX_DAY] : t.kind === 'Date32' ? [-2147483648, 2147483647] : [-Infinity, Infinity];
+        const outside = (x: number | bigint): undefined => {
+          if (opts.safe) return undefined;
+          throw arrowErr(`Cast error: Cannot convert arrow_array::types::Timestamp${f.unit}Type ${x} to ${t.kind}`);
+        };
         return map((x) => {
           if (typeof x === 'number') {
             let y = x;
-            if (zone) y += zone.offsetAtUtc(Math.floor(x / Number(sec))) * Number(sec);
-            return Math.floor(y / Number(day)) * per;
+            if (zone) {
+              const d = Math.floor(x / Number(day));
+              if (d < first || d > last) return outside(x);
+              y += zone.offsetAtUtc(Math.floor(x / Number(sec))) * Number(sec);
+            }
+            const d = Math.floor(y / Number(day));
+            if (d < first || d > last) return outside(x);
+            const ms = d * per;
+            return Math.abs(ms) <= MAX_SAFE ? ms : BigInt(d) * BigInt(per);
           }
-          let y = x;
-          if (zone) y += BigInt(zone.offsetAtUtc(Number(floorDivBig(x, sec)))) * sec;
-          return Number(floorDivBig(y, day)) * per;
+          let d = floorDivBig(x, day);
+          if (d < first || d > last) return outside(x);
+          if (zone) d = floorDivBig(x + BigInt(zone.offsetAtUtc(Number(floorDivBig(x, sec)))) * sec, day);
+          const y = d * BigInt(per);
+          return y > I64_MAX || y < I64_MIN ? outside(x) : t.kind === 'Date32' ? Number(y) : y;
         });
       }
       if (t.kind === 'Time32' || t.kind === 'Time64') {

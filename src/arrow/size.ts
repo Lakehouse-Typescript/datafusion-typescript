@@ -78,10 +78,13 @@ export function sizeExact(columns: readonly Vector[]): void { for (const v of co
 function overhead(v: Vector): number {
   const inner = v.children.reduce((s, c) => s + overhead(c), 0);
   switch (v.type.kind) {
-    case 'Null': return 32;
+    case 'Null': return 8;
     case 'Boolean': return 88;
     case 'Utf8': case 'Binary': case 'LargeUtf8': case 'LargeBinary': return 120;
-    case 'Utf8View': case 'BinaryView': case 'List': case 'Map': case 'Struct': case 'LargeList': return 112 + inner;
+    case 'Utf8View': case 'BinaryView': case 'List': case 'LargeList': case 'FixedSizeBinary': return 112 + inner;
+    case 'Struct': case 'FixedSizeList': return 104 + inner;
+    case 'Map': return 200 + inner;
+    case 'RunEndEncoded': return 80 + (v.dict === null ? 0 : overhead(v.dict));
     case 'Dictionary': return 144 + (v.dict === null ? 0 : overhead(v.dict));
     default: return 96 + inner;
   }
@@ -127,6 +130,10 @@ export function sliceBytes(v: Vector): number {
     case 'Dictionary': return n * (widthOf(t.key) ?? 4) + (v.dict === null ? 0 : sliceBytes(v.dict)) + nulls;
     case 'List': case 'Map': return (n + 1) * 4 + inner() + nulls;
     case 'LargeList': return (n + 1) * 8 + inner() + nulls;
+    case 'RunEndEncoded': {
+      const starts = Array.from({ length: n }, (_, i) => i).filter((i) => i === 0 || v.get(i) !== v.get(i - 1));
+      return starts.length * widthOf(t.runEnds.type)! + sliceBytes(v.plain().take(Int32Array.from(starts)));
+    }
     default: return inner() + nulls;
   }
 }
@@ -198,15 +205,15 @@ function measure(v: Vector, grown = false): number {
   if (width !== null) return 96 + (grown ? Math.max(room(n) * width, 8) : n * width) + nulls;
   const inner = (): number => v.children.reduce((s, c) => s + measure(c, true), 0);
   switch (t.kind) {
-    case 'Null': return 32;
+    case 'Null': return 8;
     case 'Boolean': return 88 + (grown ? bits : Math.ceil(n / 64) * 8) + nulls;
     // Kernels write texts with a builder that has room for 1024 of them at first.
     case 'Utf8': case 'Binary': return 120 + 4 * (grown ? room(n + 1) : Math.max(1025, n + 1)) + doubled(textBytes(v), 1024) + nulls;
     case 'LargeUtf8': case 'LargeBinary': return 120 + 8 * (grown ? room(n + 1) : Math.max(1025, n + 1)) + doubled(textBytes(v), 1024) + nulls;
     case 'Utf8View': case 'BinaryView': return 112 + (grown ? room(n) : n) * 16 + blocks(textBytes(v, 12)) + nulls;
-    case 'FixedSizeBinary': return 96 + n * t.size + nulls;
+    case 'FixedSizeBinary': return 112 + n * t.size + nulls;
     case 'Dictionary': return 144 + n * (widthOf(t.key) ?? 4) + (v.dict === null ? 0 : arrowSize(v.dict)) + nulls;
     case 'List': case 'Map': return 112 + room(n + 1) * 4 + inner() + nulls;
-    default: return 112 + inner() + nulls;
+    default: return 104 + inner() + nulls;
   }
 }

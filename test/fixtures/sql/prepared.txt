@@ -71,3 +71,16 @@ PREPARE p11(BIGINT) AS SELECT sum(column1 + $1) AS a, sum(column1 + $1) + 1 AS b
 EXECUTE p11(2)
 ----
 7 | 8
+
+PREPARE empty_text AS SELECT (SELECT concat('p', max(u.b)) FROM (VALUES (1, 2)) u(a, b) WHERE u.a = t.a) r, $1 x FROM (VALUES (1), (2)) t(a)
+
+EXECUTE empty_text(3)
+----
+p | 3
+p2 | 3
+
+PREPARE typed_nulls AS SELECT concat('p', arrow_cast(NULL, 'Int64'), arrow_cast('x', 'Utf8View')) r, $1 x
+
+EXECUTE typed_nulls(3)
+----
+px | 3
