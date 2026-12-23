@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "module": "NodeNext", "moduleResolution": "NodeNext", "lib": ["ES2023", "ESNext.Disposable"],
+    "types": ["node"], "strict": true, "noImplicitOverride": true, "noFallthroughCasesInSwitch": true, "noImplicitReturns": true,
+    "erasableSyntaxOnly": true, "verbatimModuleSyntax": true, "allowImportingTsExtensions": true, "rewriteRelativeImportExtensions": true,
+    "skipLibCheck": true, "noEmit": true, "isolatedModules": true
+  },
+  "include": ["src", "test", "bench"]
+}

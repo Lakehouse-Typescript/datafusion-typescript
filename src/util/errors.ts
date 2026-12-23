@@ -1,0 +1,41 @@
+/** Which part of the engine raised an error. Mirrors DataFusion's error variants. */
+export type ErrorCode =
+  | 'SQL_PARSE' | 'PLAN' | 'SCHEMA' | 'EXECUTION' | 'ARROW' | 'NOT_IMPLEMENTED' | 'CONFIGURATION' | 'INTERNAL'
+  | 'RESOURCES' | 'IO' | 'EXTERNAL' | 'OPTIMIZER' | 'PARQUET' | 'CANCELLED' | 'SUBSTRAIT';
+
+const PREFIX: Record<ErrorCode, string> = {
+  SQL_PARSE: 'SQL error: ', PLAN: 'Error during planning: ', SCHEMA: 'Schema error: ', EXECUTION: 'Execution error: ',
+  ARROW: 'Arrow error: ', NOT_IMPLEMENTED: 'This feature is not implemented: ', CONFIGURATION: 'Invalid or Unsupported Configuration: ',
+  INTERNAL: 'Internal error: ', RESOURCES: 'Resources exhausted: ', IO: 'IO error: ', EXTERNAL: 'External error: ', OPTIMIZER: '',
+  PARQUET: 'Parquet error: ', CANCELLED: 'Cancelled: ', SUBSTRAIT: 'Substrait error: ',
+};
+
+/** Every error the engine throws on purpose. `code` is stable and safe to branch on; `detail` is the message without its prefix. */
+export class DataFusionError extends Error {
+  readonly code: ErrorCode;
+  readonly detail: string;
+  constructor(code: ErrorCode, detail: string, options?: { cause?: unknown }) {
+    super(PREFIX[code] + detail, options);
+    this.name = 'DataFusionError';
+    this.code = code;
+    this.detail = detail;
+  }
+  /** Wraps the error with a line of context, keeping its code. */
+  context(description: string): DataFusionError {
+    const e = new DataFusionError(this.code, this.detail, { cause: this });
+    e.message = `${description}\ncaused by\n${this.message}`;
+    return e;
+  }
+}
+
+export const planErr = (m: string): DataFusionError => new DataFusionError('PLAN', m);
+export const execErr = (m: string): DataFusionError => new DataFusionError('EXECUTION', m);
+export const schemaErr = (m: string): DataFusionError => new DataFusionError('SCHEMA', m);
+export const arrowErr = (m: string): DataFusionError => new DataFusionError('ARROW', m);
+export const castErr = (m: string): DataFusionError => new DataFusionError('ARROW', `Cast error: ${m}`);
+export const computeErr = (m: string): DataFusionError => new DataFusionError('ARROW', `Compute error: ${m}`);
+export const notImpl = (m: string): DataFusionError => new DataFusionError('NOT_IMPLEMENTED', m);
+export const configErr = (m: string): DataFusionError => new DataFusionError('CONFIGURATION', m);
+export const internalErr = (m: string): DataFusionError => new DataFusionError('INTERNAL',
+  `${m}.\nThis issue was likely caused by a bug in datafusion-typescript's code. Please help us to resolve this by filing a bug report in our issue tracker.`);
+export const sqlErr = (m: string): DataFusionError => new DataFusionError('SQL_PARSE', `ParserError("${m}")`);

@@ -1,0 +1,41 @@
+import { Schema, type Field } from './datatype.ts';
+import { Vector, concat } from './vector.ts';
+import { prettyTable, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
+
+/** A slice of a table: equal-length columns plus their schema. */
+export class RecordBatch {
+  readonly schema: Schema;
+  readonly columns: readonly Vector[];
+  readonly numRows: number;
+  constructor(schema: Schema, columns: readonly Vector[], numRows = columns[0]?.length ?? 0) {
+    this.schema = schema;
+    this.columns = columns;
+    this.numRows = numRows;
+  }
+  static empty(schema: Schema): RecordBatch { return new RecordBatch(schema, schema.fields.map((f: Field) => Vector.empty(f.type)), 0); }
+  get numColumns(): number { return this.columns.length; }
+  column(name: string): Vector | undefined { const i = this.schema.indexOf(name); return i < 0 ? undefined : this.columns[i]; }
+  slice(start: number, length = this.numRows - start): RecordBatch {
+    return start === 0 && length === this.numRows ? this : new RecordBatch(this.schema, this.columns.map((c) => c.slice(start, length)), length);
+  }
+  take(idx: Int32Array, nullable = false): RecordBatch { return new RecordBatch(this.schema, this.columns.map((c) => c.take(idx, nullable)), idx.length); }
+  project(cols: readonly number[]): RecordBatch { return new RecordBatch(this.schema.project(cols), cols.map((i) => this.columns[i]!), this.numRows); }
+  withSchema(schema: Schema): RecordBatch { return new RecordBatch(schema, this.columns, this.numRows); }
+  byteSize(): number { let n = 0; for (const c of this.columns) n += c.byteSize(); return n; }
+  toString(): string { return formatBatches([this], this.schema); }
+}
+
+export function concatBatches(schema: Schema, batches: readonly RecordBatch[]): RecordBatch {
+  if (batches.length === 1) return batches[0]!;
+  if (batches.length === 0) return RecordBatch.empty(schema);
+  let n = 0;
+  for (const b of batches) n += b.numRows;
+  return new RecordBatch(schema, schema.fields.map((f, i) => concat(batches.map((b) => b.columns[i]!), f.type)), n);
+}
+
+/** Prints batches as an ASCII table, the way DataFusion's `show()` does. */
+export function formatBatches(batches: readonly RecordBatch[], schema: Schema, opts: FormatOptions = DEFAULT_FORMAT): string {
+  const b = concatBatches(schema, batches);
+  if (schema.fields.length === 0) return '++\n++';
+  return prettyTable(schema.names(), b.columns, opts);
+}

@@ -1,0 +1,55 @@
+{
+  "name": "datafusion-typescript",
+  "version": "0.1.0",
+  "description": "Apache DataFusion's query engine in TypeScript: SQL and DataFrames over columnar data, with zero dependencies",
+  "keywords": [
+    "datafusion",
+    "sql",
+    "query-engine",
+    "dataframe",
+    "arrow",
+    "parquet",
+    "olap",
+    "analytics",
+    "typescript"
+  ],
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./arrow": {
+      "types": "./dist/arrow/index.d.ts",
+      "default": "./dist/arrow/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "datafusion-ts": "./dist/cli/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "slt": "node test/slt/run.ts",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
+}
