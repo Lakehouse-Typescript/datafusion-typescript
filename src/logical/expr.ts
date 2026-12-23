@@ -539,7 +539,7 @@ export function literal(v: IntoExpr | Scalar): LiteralExpr {
     case 'bigint': return new LiteralExpr(v > 9223372036854775807n ? Scalar.uint64(v) : Scalar.int64(v));
     case 'number': return new LiteralExpr(Number.isSafeInteger(v) ? Scalar.int64(v) : Scalar.float64(v));
     default:
-      if (v instanceof Date) return new LiteralExpr(new Scalar(D.Timestamp('Nanosecond'), norm(BigInt(v.getTime()) * 1_000_000n)));
+      if (v instanceof Date) return new LiteralExpr(new Scalar(D.Timestamp('Nanosecond', 'UTC'), norm(BigInt(v.getTime()) * 1_000_000n)));
       if (v instanceof Uint8Array) return new LiteralExpr(new Scalar(D.Binary, v));
       if (v instanceof LiteralExpr) return v;
       throw planErr('literal() takes a JavaScript value, not an expression');

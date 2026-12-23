@@ -39,13 +39,23 @@ export type TypeKind = DataType['kind'];
 declare const VALUE: unique symbol;
 /** Marks a type with the JavaScript value it stands for. Only the compiler sees it. */
 export interface Typed<out V> { readonly [VALUE]?: V }
+declare const MARK: unique symbol;
+/**
+ * A decimal in a row: text with all its digits, such as `'12.50'`. It can be used as any string. The mark tells TypeScript that the
+ * column is a number, which can be summed and compared with numbers. For a query in SQL, write it in the type of the rows: `{ price: Decimal }`.
+ */
+export type Decimal = string & { readonly [MARK]: 'decimal' };
+/** A span of time in a row, as text such as `'1 days'`. It can be used as any string, and columns of it can be added to dates. */
+export type Interval = string & { readonly [MARK]: 'interval' };
 /** The JavaScript value that rows hold for an Arrow type: `ValueOf<typeof DataType.Int64>` is `number`. */
 export type ValueOf<D> =
   typeof VALUE extends keyof D ? Exclude<D[typeof VALUE & keyof D], undefined>
   : D extends { readonly kind: infer K } ?
     K extends 'Boolean' ? boolean
     : K extends 'Int8' | 'Int16' | 'Int32' | 'Int64' | 'UInt8' | 'UInt16' | 'UInt32' | 'UInt64' | 'Float16' | 'Float32' | 'Float64' ? number
-    : K extends 'Utf8' | 'LargeUtf8' | 'Utf8View' | DecimalKind | 'Time32' | 'Time64' | 'Duration' | 'Interval' ? string
+    : K extends 'Utf8' | 'LargeUtf8' | 'Utf8View' | 'Time32' | 'Time64' ? string
+    : K extends DecimalKind ? Decimal
+    : K extends 'Duration' | 'Interval' ? Interval
     : K extends 'Date32' | 'Date64' | 'Timestamp' ? Date
     : K extends 'Binary' | 'LargeBinary' | 'BinaryView' | 'FixedSizeBinary' ? Uint8Array
     : K extends 'Null' ? null
@@ -95,6 +105,7 @@ export class Schema {
   field(name: string): Field | undefined { return this.fields.find((f) => f.name === name); }
   names(): string[] { return this.fields.map((f) => f.name); }
   project(indices: readonly number[]): Schema { return new Schema(indices.map((i) => this.fields[i]!), this.metadata); }
+  toString(): string { return `{ ${this.fields.map((f) => `${f.name}: ${f.nullable ? '' : 'non-null '}${typeToString(f.type)}`).join(', ')} }`; }
   equals(o: Schema): boolean {
     return this === o || (this.fields.length === o.fields.length && this.fields.every((f, i) => f.equals(o.fields[i]!)) && metaEquals(this.metadata, o.metadata));
   }
@@ -277,6 +288,18 @@ export const isUnsigned = (t: DataType): boolean => UNSIGNED.has(t.kind);
 export const isInteger = (t: DataType): boolean => SIGNED.has(t.kind) || UNSIGNED.has(t.kind);
 /** Whether a type is a floating-point number. */
 export const isFloat = (t: DataType): boolean => FLOATS.has(t.kind);
+/** Whether there are floating-point numbers in the values of a type. */
+export function hasFloat(t: DataType): boolean {
+  switch (t.kind) {
+    case 'List': case 'LargeList': case 'FixedSizeList': case 'ListView': case 'LargeListView': return hasFloat(t.item.type);
+    case 'Struct': return t.fields.some((f) => hasFloat(f.type));
+    case 'Union': return t.fields.some(([, f]) => hasFloat(f.type));
+    case 'Map': return hasFloat(t.entries.type);
+    case 'Dictionary': return hasFloat(t.value);
+    case 'RunEndEncoded': return hasFloat(t.values.type);
+    default: return isFloat(t);
+  }
+}
 /** Whether a type is a decimal of any width. */
 export const isDecimal = (t: DataType): t is DecimalType => DECIMALS.has(t.kind);
 /** Whether a type is an integer, a floating-point number or a decimal. */

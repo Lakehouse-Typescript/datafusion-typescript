@@ -1,13 +1,13 @@
 /* Tables of your own: rows that are made when a query reads them. */
 import { RecordBatch } from '../arrow/batch.ts';
-import type { Schema } from '../arrow/datatype.ts';
+import type { Schema, Typed } from '../arrow/datatype.ts';
 import type { FilterSupport, ScanRequest, TableProvider } from '../catalog/provider.ts';
 import { type PartitionStream, StreamingTableExec } from '../exec/stream.ts';
 import type { Expr as Node } from '../logical/expr.ts';
 import type { ExecutionPlan, SessionState, TaskContext } from '../physical/plan.ts';
 import { DataFusionError, execErr } from '../util/errors.ts';
 import { rowsToBatches, vectorValues } from './rows.ts';
-import { type RowOf, type SchemaLike, toSchema } from './types.ts';
+import { type InputRow, type Row, type RowOf, type SchemaLike, toSchema } from './types.ts';
 
 /** What a column must be like in the rows that a query wants. */
 export type Condition =
@@ -22,8 +22,8 @@ export interface TableScanRequest {
   readonly where: readonly Condition[];
   /** Enough rows, or null if all are needed. It is only set when no condition remains to be checked. */
   readonly limit: number | null;
-  /** Aborted when the query is. */
-  readonly signal: AbortSignal | null;
+  /** Aborted when nobody wants the rows any more: the query was aborted, failed or has all it needs. */
+  readonly signal: AbortSignal;
 }
 /** Rows of a table, one by one or many at a time. */
 export type TableRows<T> = AsyncIterable<T | readonly T[] | RecordBatch> | Iterable<T | readonly T[] | RecordBatch>;
@@ -31,10 +31,15 @@ export type TableRows<T> = AsyncIterable<T | readonly T[] | RecordBatch> | Itera
 export interface TableDefinition<S extends SchemaLike> {
   readonly schema: S;
   /** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more. */
-  readonly scan: (request: TableScanRequest) => TableRows<Partial<RowOf<S>>>;
-  /** The rows may never end. Queries that would wait for the last one, such as a sort, are then an error. */
-  readonly unbounded?: boolean;
+  readonly scan: (request: TableScanRequest) => TableRows<Partial<InputRow<S>>>;
+  /**
+   * The rows may never end. Queries that would wait for the last one, such as a sort, are then an error. Filters and joins pass
+   * rows on at once, where they otherwise gather some thousand first.
+   */
+  readonly unbounded?: boolean | undefined;
 }
+/** A table whose rows are of type `T`. */
+export interface Table<T extends object = Row> extends TableProvider { readonly rowType?: Typed<T> }
 
 const OPS = new Set(['=', '!=', '<', '<=', '>', '>=']);
 const FLIP: Record<string, '=' | '!=' | '<' | '<=' | '>' | '>='> = { '=': '=', '!=': '!=', '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
@@ -62,34 +67,67 @@ class DefinedTable implements TableProvider {
   scan(_: SessionState, { projection, filters, limit }: ScanRequest): Promise<ExecutionPlan> {
     const out = projection === null ? this.schema : this.schema.project(projection), { scan, unbounded = false } = this.rows;
     const request = { columns: out.names(), where: filters.flatMap((f) => condition(f) ?? []), limit };
-    const stream: PartitionStream = { schema: out, open: (ctx) => batches(out, ctx, scan({ ...request, signal: ctx.signal })) };
+    const stream: PartitionStream = { schema: out, open: (ctx) => batches(out, ctx, (signal) => scan({ ...request, signal })) };
     return Promise.resolve(new StreamingTableExec(out, [stream], { infinite: unbounded, fetch: limit }));
   }
 }
-/** Gathers rows into batches. */
-async function* batches(schema: Schema, ctx: TaskContext, rows: TableRows<object>): AsyncGenerator<RecordBatch, void, undefined> {
-  let held: object[] = [];
+/** How long rows wait for others to make a batch with, in milliseconds. */
+const PATIENCE = 5;
+/** Gathers rows into batches: full ones if rows come quickly, and otherwise what there is, so that no row waits for the next page of a slow source. */
+async function* batches(schema: Schema, ctx: TaskContext, scan: (signal: AbortSignal) => TableRows<object>): AsyncGenerator<RecordBatch, void, undefined> {
+  let held: object[] = [], done = false;
   const flush = (): RecordBatch[] => { const all = held; held = []; return all.length === 0 ? [] : rowsToBatches(all, schema).batches; };
   const add = function* (x: object | readonly object[] | RecordBatch): Generator<RecordBatch, void, undefined> {
     if (x instanceof RecordBatch) {
       yield* flush();
+      x.checked();
       yield schema.fields.length === x.schema.fields.length && schema.equals(x.schema) ? x : x.project(schema.fields.map((f) => { const i = x.schema.indexOf(f.name); if (i < 0) throw execErr(`A batch of the table lacks the column ${JSON.stringify(f.name)}`); return i; })).withSchema(schema);
       return;
     }
     if (Array.isArray(x)) for (const r of x as readonly object[]) held.push(r); else held.push(x);
     if (held.length >= ctx.batchSize) yield* flush();
   };
-  if (isAsync(rows)) for await (const x of rows) yield* add(x); else for (const x of rows) yield* add(x);
-  yield* flush();
+  // The source learns when nobody wants its rows any more, also while it waits for the next ones.
+  const stop = new AbortController();
+  ctx.atEnd(() => { if (!done) stop.abort(); });
+  const rows = scan(ctx.signal === null ? stop.signal : AbortSignal.any([ctx.signal, stop.signal]));
+  if (!isAsync(rows)) { for (const x of rows) yield* add(x); yield* flush(); done = true; return; }
+  const it = rows[Symbol.asyncIterator]();
+  let timer: NodeJS.Timeout | undefined, late: Promise<null> | null = null, waiting = false;
+  try {
+    for (;;) {
+      const next = it.next();
+      waiting = true;
+      if (held.length > 0) {
+        late ??= new Promise((resolve) => { timer = setTimeout(resolve, PATIENCE, null); });
+        if (await Promise.race([next, late]) === null) yield* flush();
+      }
+      if (held.length === 0) { clearTimeout(timer); late = null; }
+      const r = await next;
+      waiting = false;
+      if (r.done === true) { done = true; break; }
+      yield* add(r.value);
+    }
+    yield* flush();
+  } finally {
+    clearTimeout(timer);
+    if (!done) {
+      if (waiting) stop.abort();
+      const end = it.return?.();
+      if (waiting) void end?.catch(() => undefined); else await end;
+    }
+  }
 }
 /**
  * A table whose rows come from a function, such as pages of a web service.
  *
  * ```ts
- * ctx.register('tickets', defineTable({
+ * const tickets = defineTable({
  *   schema: { id: DataType.Int64, status: DataType.Utf8 },
  *   async *scan({ signal }) { for (let page = 1; ; page++) { const rows = await fetchPage(page, signal); if (rows.length === 0) return; yield rows; } },
- * }));
+ * });
+ * await ctx.fromTable(tickets).filter((t) => t.status.eq('open')).count();
+ * ctx.register('tickets', tickets); // then in SQL: SELECT * FROM tickets
  * ```
  */
-export const defineTable = <const S extends SchemaLike>(definition: TableDefinition<S>): TableProvider => new DefinedTable(definition as unknown as TableDefinition<SchemaLike>);
+export const defineTable = <const S extends SchemaLike>(definition: TableDefinition<S>): Table<RowOf<S>> => new DefinedTable(definition as unknown as TableDefinition<SchemaLike>);

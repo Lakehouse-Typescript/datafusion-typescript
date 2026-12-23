@@ -132,6 +132,8 @@ describe('the program', { concurrency: 4 }, () => {
     assert.match((await cli(['-f', 'nope.sql'])).err, /Invalid file 'nope\.sql'/);
   });
   test('reads statements from standard input', async () => {
+    const mixed = await cli(['-q', '--format', 'csv'], 'select 1 as a;\nselect nope;\nselect 2 as b;\n');
+    assert.deepEqual([mixed.out, mixed.code], ['a\n1\nb\n2\n', 1], 'goes on after an error, but says that there was one');
     const r = await cli([], "create table t as values (1, 'a'), (null, 'b');\nselect *\nfrom t;\n\\q\nselect 9;");
     assert.match(r.out, /^DataFusion TypeScript CLI v\d+\.\d+\.\d+\n0 row\(s\) fetched\. \nElapsed [\d.]+ seconds\.\n\n\+-+\+-+\+\n\| column1 \| column2 \|\n\+-+\+-+\+\n\| 1 {7}\| a {7}\|\n\| NULL {4}\| b {7}\|\n\+-+\+-+\+\n2 row\(s\) fetched\. \nElapsed [\d.]+ seconds\.\n\n$/);
     assert.deepEqual([r.err, r.code], ['', 0]);

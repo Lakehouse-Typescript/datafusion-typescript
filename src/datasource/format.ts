@@ -14,7 +14,7 @@ import { type Statistics, unknownStatistics } from '../physical/statistics.ts';
 import type { Config } from '../session/config.ts';
 import { DataFusionError, internalErr, notImpl } from '../util/errors.ts';
 import { AvroWriter, inferAvroSchema } from './avro.ts';
-import { type Compression, compressedSink, compressionExtension, decompress, sourceChunks } from './compression.ts';
+import { type Compression, compressedSink, compressionExtension, compressionOfPath, decompress, sourceChunks } from './compression.ts';
 import { CsvWriter, inferCsvSchema } from './csv.ts';
 import { IpcFileReader, IpcStreamReader, IpcWriter, type IpcWriteOptions, isIpcFile } from './ipc.ts';
 import { JsonWriter, inferJsonSchema } from './json.ts';
@@ -227,6 +227,12 @@ export class ParquetFormat extends FileFormat {
 }
 const SETTINGS = 'datafusion.execution.parquet.';
 
+/** Options of CSV and JSON files with the compression that all their names end with, unless one is given: `gzip` for `orders.csv.gz`. */
+export function withCompression(type: string, options: Readonly<Record<string, string>>, files: readonly string[]): Readonly<Record<string, string>> {
+  if (!/^(csv|(nd)?json)$/i.test(type) || Object.keys(options).some((k) => /^(format\.)?compression$/i.test(k))) return options;
+  const all = new Set(files.map(compressionOfPath)), [kind] = all;
+  return all.size !== 1 || kind === 'uncompressed' ? options : { ...options, 'format.compression': kind! };
+}
 /** The format for a file name extension, or null if there is none. Options have names such as `format.delimiter`. */
 export function formatFor(extension: string, options: Readonly<Record<string, string>>, state: SessionState): FileFormat | null {
   switch (extension.toLowerCase()) {

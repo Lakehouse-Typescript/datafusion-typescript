@@ -17,7 +17,6 @@ array_any_value a:List -> ^a?
 array_append a:List element:Any -> =a!
 array_avg a:List -> number?
 array_compact a:List -> =a
-array_concat ...arrays:List -> any[]
 array_dims a:List -> number[]?
 array_distance a:List b:List -> number?
 array_distinct a:List -> =a
@@ -96,11 +95,9 @@ exp x:Num -> number
 factorial x:Int -> number
 file_row_index -> number
 find_in_set str:Text strlist:Text -> number
-flatten a:List -> any[]
 floor x:Num -> =x
 from_unixtime seconds:Int timezone?:Text -> Date
 gcd x:Int y:Int -> number
-generate_series start:Any stop?:Any step?:Any -> any[]
 initcap str:Text -> string
 inner_product a:List b:List -> number?
 input_file_name -> string
@@ -118,10 +115,6 @@ lpad str:Text n:Int padding?:Text -> string
 ltrim str:Text trimStr?:Text -> string
 make_date year:Int month:Int day:Int -> Date
 make_time hour:Int minute:Int second:Int -> string
-map_entries map:Any -> Record<string, any>[]
-map_extract map:Any key:Any -> any[]
-map_keys map:Any -> any[]
-map_values map:Any -> any[]
 md5 value:Bytes -> string
 nanvl x:Num y:Num -> number
 now -> Date
@@ -132,7 +125,6 @@ pi -> number
 power base:Num exponent:Num -> number
 radians x:Num -> number
 random -> number
-range start:Any stop?:Any step?:Any -> any[]
 regexp_count str:Text regexp:Text start?:Int flags?:Text -> number
 regexp_instr str:Text regexp:Text start?:Int n?:Int flags?:Text subexpr?:Int -> number
 regexp_like str:Text regexp:Text flags?:Text -> boolean
@@ -189,7 +181,7 @@ any_value x:Any -> =x?
 approx_distinct x:Any -> number!
 approx_median x:Num -> =x?
 array_agg x:Any -> =x[]?
-avg x:Num -> =x?
+avg x:Sum -> =x?
 bit_and x:Int -> number?
 bit_or x:Int -> number?
 bit_xor x:Int -> number?
@@ -217,7 +209,7 @@ regr_syy y:Num x:Num -> number?
 stddev x:Num -> number?
 stddev_pop x:Num -> number?
 string_agg x:Text delimiter:Text -> string?
-sum x:Num -> =x?
+sum x:Sum -> =x?
 var x:Num -> number?
 var_pop x:Num -> number?
 `;
@@ -240,11 +232,23 @@ const OWN: Record<string, string> = {
   named_struct: `export const namedStruct = <const F extends Readonly<Record<string, Any>>>(members: F): Expr<Flat<{ -readonly [K in keyof F]: ValueIn<F[K]> }>> => call('named_struct', Object.entries(members).flat());`,
   get_field: `export const getField = (value: Expr, ...path: readonly [string | number, ...(string | number)[]]): Expr => call('get_field', [value, ...path]);`,
   map: `export const map = <const K extends Any, const V extends Any>(keys: readonly K[] | Expr<readonly ValueIn<K>[] | null>, values: readonly V[] | Expr<readonly ValueIn<V>[] | null>): Expr<Map<ValueIn<K>, ValueIn<V>>> => call('map', [arrayOf(keys), arrayOf(values)]);`,
+  array_concat: `export const arrayConcat = <const A extends readonly List[]>(...arrays: A): Expr<NonNullable<ValueIn<A[number]>>> => call('array_concat', [...arrays]);`,
+  flatten: `export const flatten = <const X extends List>(array: X): Expr<(NonNullable<Item<X>> extends readonly (infer E)[] ? E : Item<X>)[] | Nulls<X>> => call('flatten', [array]);`,
+  generate_series: `export const generateSeries = <const X extends Any>(start: X, stop?: Any, step?: Any): Expr<NonNullable<ValueIn<X>>[] | null> => call('generate_series', [start, stop, step]);`,
+  range: `export const range = <const X extends Any>(start: X, stop?: Any, step?: Any): Expr<NonNullable<ValueIn<X>>[] | null> => call('range', [start, stop, step]);`,
+  map_entries: `export const mapEntries = <const M extends Expr>(map: M): Expr<{ key: Entry<M>[0]; value: Entry<M>[1] | null }[] | Nulls<M>> => call('map_entries', [map]);`,
+  map_extract: `export const mapExtract = <const M extends Expr>(map: M, key: Any): Expr<(Entry<M>[1] | null)[] | Nulls<M>> => call('map_extract', [map, key]);`,
+  map_keys: `export const mapKeys = <const M extends Expr>(map: M): Expr<Entry<M>[0][] | Nulls<M>> => call('map_keys', [map]);`,
+  map_values: `export const mapValues = <const M extends Expr>(map: M): Expr<(Entry<M>[1] | null)[] | Nulls<M>> => call('map_values', [map]);`,
   array_transform: `export const arrayTransform = <A extends List, const R extends Any>(array: A, change: (element: Expr<Item<A>>, index: Expr<number>) => R): Expr<ValueIn<R>[] | Nulls<A>> => higher('array_transform', array, change);`,
   array_filter: `export const arrayFilter = <A extends List>(array: A, keep: (element: Expr<Item<A>>, index: Expr<number>) => Expr<boolean | null>): Expr<ValueIn<A>> => higher('array_filter', array, keep);`,
   array_any_match: `export const arrayAnyMatch = <A extends List>(array: A, test: (element: Expr<Item<A>>, index: Expr<number>) => Expr<boolean | null>): Expr<boolean | null> => higher('array_any_match', array, test);`,
   array_first: `export const arrayFirst = <A extends List>(array: A, test: (element: Expr<Item<A>>, index: Expr<number>) => Expr<boolean | null>): Expr<Item<A> | null> => higher('array_first', array, test);`,
-  count: `export const count = (x: Any = 1): Expr<number> => aggregate('count', [x]);`,
+  count: `export const count = (x: Any = 1): Expr<number> => aggregate('count', [x]);
+/**
+ * Counts different values that are not null: \`count(DISTINCT x)\`. The same as \`count(x).distinct()\`.
+ */
+export const countDistinct = (x: Any): Expr<number> => aggregate('count', [x]).distinct();`,
   approx_percentile_cont: `export const approxPercentileCont = <const X extends Num>(x: X, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont', x, [percentile, centroids]);`,
   approx_percentile_cont_with_weight: `export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<ValueIn<X> | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);`,
   percentile_cont: `export const percentileCont = <const X extends Num>(x: X, percentile: number): Expr<ValueIn<X> | null> => within('percentile_cont', x, [percentile]);`,
@@ -298,12 +302,14 @@ const aliases = [registry.scalar, registry.higherOrder, registry.aggregate, regi
 export const text = `// Generated by scripts/functions.ts from Apache DataFusion's documentation (Apache-2.0). Do not edit it by hand.
 /* The built-in SQL functions. */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import type { Decimal, Interval } from '../arrow/datatype.ts';
 import type { Expr, Literal, ValueIn } from './expr.ts';
 import { aggregate, arrayOf, call, higher, window, within } from './calls.ts';
 import type { Flat } from './types.ts';
 
 type Text = string | Expr<string | null>;
-type Num = number | bigint | Expr<number | string | null>;
+type Num = number | bigint | Expr<number | Decimal | null>;
+type Sum = Num | Expr<Interval | null>;
 type Int = number | bigint | Expr<number | null>;
 type Bool = boolean | Expr<boolean | null>;
 type When = Date | Expr<Date | null>;
@@ -314,6 +320,8 @@ type Any = Literal | Expr;
 type Nulls<X> = Extract<ValueIn<X>, null>;
 /** What the elements of an array stand for. */
 type Item<X> = NonNullable<ValueIn<X>> extends readonly (infer E)[] ? E : any;
+/** Key and value of a map. */
+type Entry<X> = NonNullable<ValueIn<X>> extends ReadonlyMap<infer K, infer V> ? [K, V] : [any, any];
 type Coalesced<A extends readonly unknown[]> = A extends readonly [infer Last] ? ValueIn<Last> : A extends readonly [infer First, ...infer Rest] ? NonNullable<ValueIn<First>> | Coalesced<Rest> : ValueIn<A[number]>;
 
 ${out.join('\n')}

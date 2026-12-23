@@ -102,6 +102,7 @@ test('columns and batches', async () => {
   assert.throws(() => ctx.fromBatches([]), /needs a schema/);
   assert.throws(() => ctx.fromColumns({ a: [1], b: [1, 2] }), /same length|2 values|lengths/i);
   assert.throws(() => ctx.fromRows([{ a: 1 }, { a: 'x' }]), /a/);
+  // @ts-expect-error null in a column without nulls
   assert.throws(() => ctx.fromRows([{ a: null }], { a: notNull(DataType.Int64) }), /null/);
 });
 test('queries stop when they are aborted, left early or the session closes', async () => {

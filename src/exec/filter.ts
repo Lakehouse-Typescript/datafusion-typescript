@@ -113,7 +113,7 @@ export class FilterExec extends ExecutionPlan {
     return { handled, plan: predicate.equals(this.predicate) ? null : this.with({ predicate }) };
   }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-    const { predicate, projection, fetch } = this, ready = new Coalescer(this.schema, ctx.batchSize, fetch);
+    const { predicate, projection, fetch } = this, ready = new Coalescer(this.schema, ctx.batchSize, fetch), endless = this.input.isUnbounded;
     const share = ctx.analyze ? ctx.metrics(this).ratio('selectivity', partition, { level: 'summary' }) : null;
     for await (const b of this.input.execute(partition, ctx)) {
       const m = test(predicate, b), all = m instanceof Scalar;
@@ -122,6 +122,8 @@ export class FilterExec extends ExecutionPlan {
       if (all ? m.value === true : true) {
         const p = projection === null ? b : b.project(projection), rows = all ? null : maskToIndices(m as Vector);
         ready.push(rows === null || rows.length === b.numRows ? p : p.take(rows));
+        // Rows do not wait for others that may come much later.
+        if (endless) ready.finish();
       }
       for (let r = ready.take(); r !== null; r = ready.take()) { share?.addRatio(r.numRows, 0); yield r; }
       if (ready.isFull) break;

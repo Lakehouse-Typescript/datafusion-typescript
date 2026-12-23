@@ -1,10 +1,10 @@
 /* The types that tie JavaScript rows to Arrow columns. */
-import { type DataType, Field, Schema, type ValueOf } from '../arrow/datatype.ts';
+import { type DataType, type Decimal, Field, type Interval, Schema, type ValueOf } from '../arrow/datatype.ts';
 
 /** A row whose columns are not known to the compiler. */
 export type Row = Record<string, unknown>;
-/** Shows a computed object type with its members. */
-export type Flat<T> = { [K in keyof T]: T[K] };
+/** Shows a computed object type with its members, in editors and in declaration files. */
+export type Flat<T> = { [K in keyof T]: T[K] } & {};
 
 declare const REQUIRED: unique symbol;
 /** A column type without nulls. Make one with `notNull`. */
@@ -26,6 +26,7 @@ export type Stored<V> =
   unknown extends V ? unknown
   : V extends undefined | null ? null
   : V extends bigint ? number
+  : V extends Decimal | Interval ? string
   : V extends string | number | boolean | Date ? V
   : V extends Uint8Array | ArrayBuffer ? Uint8Array
   : V extends ReadonlyMap<infer K, infer W> ? Map<Stored<K>, Stored<W>>
@@ -34,13 +35,30 @@ export type Stored<V> =
   : V extends object ? StoredRow<V>
   : V;
 /** The row that a frame made of rows of type `T` has: fields that may be `undefined` can be null. */
-export type StoredRow<T> = { -readonly [K in keyof T]-?: Stored<T[K]> };
+export type StoredRow<T> = { -readonly [K in keyof T]-?: Stored<T[K]> } & {};
+
+/** What can be stored in a column whose rows hold `V`: a decimal can be given as a number, for example, and a date as text. */
+export type Input<V> =
+  unknown extends V ? unknown
+  : V extends Decimal ? string | number | bigint
+  : V extends Interval ? string | number | bigint
+  : V extends number ? number | bigint
+  : V extends Date ? Date | string
+  : V extends Uint8Array ? Uint8Array | ArrayBuffer
+  : V extends string | boolean | null ? V
+  : V extends ReadonlyMap<infer K, infer W> ? ReadonlyMap<Input<K>, Input<W>> | (K extends string ? { readonly [name: string]: Input<W> } : never)
+  : V extends readonly (infer E)[] ? ArrayLike<Input<E>>
+  : V extends object ? { readonly [K in keyof V]?: Input<V[K]> | undefined }
+  : V;
+/** A row that a table with this schema takes. Columns that can be null may be missing. */
+export type InputRow<S extends SchemaLike> = S extends Schema ? object
+  : { readonly [K in keyof S as S[K] extends NotNull ? K : never]: S[K] extends NotNull<infer D> ? Input<ValueOf<D>> : never } & { readonly [K in keyof S as S[K] extends NotNull ? never : K]?: Input<ValueOf<S[K]>> | null | undefined };
 
 /** How rows show values that JavaScript has no exact counterpart for. */
 export interface RowOptions {
   /**
    * 64-bit integers as `number` (the default) or as `bigint`. As numbers, a value beyond 2^53 is an error rather than a
-   * slightly different number.
+   * slightly different number. TypeScript cannot tell such columns from others with numbers, so with `bigint` all are `number | bigint`.
    */
   readonly integers?: 'number' | 'bigint';
   /** Decimals as text with all their digits (the default) or as the closest `number`. */
@@ -51,7 +69,8 @@ export interface RowOptions {
 type Converted<V, O extends RowOptions> =
   unknown extends V ? unknown
   : V extends number ? (O extends { readonly integers: 'bigint' } ? number | bigint : V)
-  : V extends string ? (O extends { readonly decimals: 'number' } ? string | number : V)
+  : V extends Decimal ? (O extends { readonly decimals: 'number' } ? number : V)
+  : V extends string ? V
   : V extends Date ? (O extends { readonly dates: 'string' } ? string : V)
   : V extends null | boolean | Uint8Array ? V
   : V extends ReadonlyMap<infer K, infer W> ? Map<Converted<K, O>, Converted<W, O>>
@@ -59,4 +78,6 @@ type Converted<V, O extends RowOptions> =
   : V extends object ? { [K in keyof V]: Converted<V[K], O> }
   : V;
 /** Rows of type `T` as the options show them. */
-export type RowsAs<T, O extends RowOptions> = RowOptions extends O ? T : { [K in keyof T]: Converted<T[K], O> };
+export type RowsAs<T, O extends RowOptions> = RowOptions extends O ? T : { [K in keyof T]: Converted<T[K], O> } & {};
+/** Makes a misspelled option an error where options are generic. */
+export type Only<O, Known> = O & { readonly [K in Exclude<keyof O, keyof Known>]: never };

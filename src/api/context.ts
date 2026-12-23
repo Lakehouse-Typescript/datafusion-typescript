@@ -13,37 +13,40 @@ import type { MemoryPool } from '../exec/memory.ts';
 import { MOST_THREADS, Pool } from '../exec/parallel/pool.ts';
 import { scan } from '../logical/builder.ts';
 import { LiteralExpr } from '../logical/expr.ts';
-import { replaceParameters } from '../logical/params.ts';
+import { Bindings, replaceParameters } from '../logical/params.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
-import { TableRef } from '../logical/schema.ts';
+import { PATHLESS, TableRef } from '../logical/schema.ts';
 import { Config, type SettingKey } from '../session/config.ts';
 import { Engine } from '../session/engine.ts';
 import { SessionState } from '../session/state.ts';
 import type { Statement } from '../sql/ast.ts';
 import { DataFusionError, execErr, planErr } from '../util/errors.ts';
-import { DataFrame, type ExplainOptions, type FrameHost, type RunOptions } from './dataframe.ts';
+import { DataFrame, type FrameHost } from './dataframe.ts';
 import { type Literal, literalNode } from './expr.ts';
 import { type CsvReadOptions, type JsonReadOptions, type ReadOptions, externalTable } from './files.ts';
 import { type ColumnValues, columnsToBatches, rowsToBatches } from './rows.ts';
-import { type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, toSchema } from './types.ts';
+import { Query } from './query.ts';
+import { inZoneOf } from './resolve.ts';
+import type { Table } from './tables.ts';
+import { type InputRow, type Row, type RowOf, type SchemaLike, type Stored, type StoredRow, toSchema } from './types.ts';
 import type { AnyFunction } from './udf.ts';
 
 /** What a session can be made with. */
 export interface SessionOptions {
   /** Settings by name, as SET takes them: `{ 'execution.time_zone': 'Europe/Paris' }`. */
-  readonly settings?: { readonly [K in SettingKey]?: string | number | boolean };
+  readonly settings?: { readonly [K in SettingKey]?: string | number | boolean | undefined } | undefined;
   /** Whose functions SQL finds. `spark` adds those that behave as in Apache Spark, in place of others of the same name. */
-  readonly functions?: 'datafusion' | 'spark';
+  readonly functions?: 'datafusion' | 'spark' | undefined;
   /** Lets queries read files by name: `SELECT * FROM 'orders.parquet'`. Leave it off when others write the queries. */
-  readonly filesAsTables?: boolean;
+  readonly filesAsTables?: boolean | undefined;
   /** Memory for queries, to share a limit between sessions. The setting `runtime.memory_limit` limits one session. */
-  readonly memoryPool?: MemoryPool;
+  readonly memoryPool?: MemoryPool | undefined;
   /**
    * How many worker threads run queries; `'auto'` takes one per core. With 1, the default, everything runs on the thread of the
-   * session. Small queries and those with functions or tables of your own run there in any case. The setting
+   * session. Small queries and those with functions of your own run there in any case. The setting
    * `execution.target_partitions` is the same number unless it is given.
    */
-  readonly threads?: number | 'auto';
+  readonly threads?: number | 'auto' | undefined;
 }
 function threadsOf(n: number | 'auto'): number {
   if (n === 'auto') return Math.min(MOST_THREADS, availableParallelism());
@@ -53,43 +56,13 @@ function threadsOf(n: number | 'auto'): number {
 /** Values for the placeholders of a query: a list for `$1`, `$2`, …, or an object for `$name`. */
 export type Parameters = readonly Literal[] | Readonly<Record<string, Literal>>;
 
-/** A query that is being planned. Await it for a `DataFrame`, or call one of these to run it at once. */
-export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> {
-  private readonly frame: Promise<DataFrame<T>>;
-  constructor(frame: Promise<DataFrame<T>>) { this.frame = frame; }
-  then<A = DataFrame<T>, B = never>(done?: ((df: DataFrame<T>) => A | PromiseLike<A>) | null, failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> { return this.frame.then(done, failed); }
-  catch<B = never>(failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<DataFrame<T> | B> { return this.frame.catch(failed); }
-  finally(f?: (() => void) | null): Promise<DataFrame<T>> { return this.frame.finally(f); }
-  /** Runs the query and gives all rows. */
-  async toRows<const O extends RowOptions & RunOptions = RowOptions>(options?: O): Promise<RowsAs<T, O>[]> { return (await this.frame).toRows(options); }
-  /** Runs the query and gives the first row, or undefined if there is none. */
-  async first<const O extends RowOptions & RunOptions = RowOptions>(options?: O): Promise<RowsAs<T, O> | undefined> { return (await this.frame).first(options); }
-  /** Runs the query and gives the values of every column. */
-  async toColumns<const O extends RowOptions & RunOptions = RowOptions>(options?: O): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> { return (await this.frame).toColumns(options); }
-  /** Runs the query and gives all rows in Arrow batches. */
-  async collect(options?: RunOptions): Promise<RecordBatch[]> { return (await this.frame).collect(options); }
-  /** Runs the query and gives the rows in Arrow's own format. */
-  async toArrow(options?: RunOptions & { readonly format?: 'stream' | 'file' }): Promise<Uint8Array> { return (await this.frame).toArrow(options); }
-  /** Runs the query and gives the number of rows. */
-  async count(options?: RunOptions): Promise<number> { return (await this.frame).count(options); }
-  /** Runs the query and gives the first rows as a table of text. */
-  async toText(limit?: number, options?: RunOptions): Promise<string> { return (await this.frame).toText(limit, options); }
-  /** Runs the query and prints the first rows. */
-  async show(limit?: number, options?: RunOptions): Promise<void> { return (await this.frame).show(limit, options); }
-  /** Text of the logical and the physical plan. */
-  async explain(options?: ExplainOptions): Promise<string> { return (await this.frame).explain(options); }
-  /** Runs the query and gives its rows in Arrow batches, as they are computed. */
-  async *batches(options?: RunOptions): AsyncGenerator<RecordBatch, void, undefined> { yield* (await this.frame).batches(options); }
-  /** Runs the query and gives its rows one by one, as they are computed. Leaving the loop stops the query. */
-  async *rows<const O extends RowOptions & RunOptions = RowOptions>(options?: O): AsyncGenerator<RowsAs<T, O>, void, undefined> { yield* (await this.frame).rows(options); }
-  [Symbol.asyncIterator](): AsyncGenerator<T, void, undefined> { return this.rows() as AsyncGenerator<T, void, undefined>; }
-}
 /** A frame whose rows can be of any type. */
 export type AnyFrame = DataFrame<any>;
 const isText = (x: unknown): x is TemplateStringsArray => Array.isArray(x) && 'raw' in x;
 /** Statements that change something. They run at once, not when their rows are asked for. */
 const changes = (p: LogicalPlan): boolean => p.kind === 'dml' || p.kind === 'copy';
-const PATHLESS = '?table?';
+/** Statements that only read, so that nothing is lost if they never run. */
+const reads = (s: Statement): boolean => s.k === 'query' || s.k.startsWith('describe') || s.k.startsWith('show') || (s.k === 'explain' && reads(s.statement));
 
 /**
  * Where queries run: it knows the tables, functions and settings.
@@ -126,17 +99,22 @@ export class SessionContext implements AsyncDisposable {
    * Values given either way are never read as SQL.
    *
    * A query runs when its rows are asked for. Statements that change something, such as CREATE TABLE, INSERT or SET, run at once.
-   * Names without quotes are read in lower case: write `"customerId"` for a column with capitals.
+   * Names without quotes are read in lower case: write `"customerId"` for a column with capitals. An array can stand for a list:
+   * ``ctx.sql`SELECT * FROM orders WHERE city IN (${cities})` ``.
    */
   sql<T extends object = Row>(text: string, parameters?: Parameters): Query<T>;
   sql<T extends object = Row>(text: TemplateStringsArray, ...values: readonly Literal[]): Query<T>;
   sql<T extends object = Row>(text: string | TemplateStringsArray, ...rest: readonly unknown[]): Query<T> {
     const tagged = isText(text), sql = tagged ? text.reduce((s, part, i) => `${s}$${i}${part}`) : text;
-    return new Query<T>(this.statement<T>(sql, tagged ? (rest as readonly Literal[]) : (rest[0] as Parameters | undefined)));
+    const parameters = tagged ? (rest as readonly Literal[]) : (rest[0] as Parameters | undefined);
+    let s: Statement | null = null;
+    try { s = this.engine.parseOne(sql); } catch (e) { return this.now(Promise.reject(e as Error)); }
+    const run = (): Promise<DataFrame<T>> => this.statement<T>(s, parameters);
+    return reads(s) ? new Query<T>(run) : this.now(run());
   }
   /** Runs statements separated by `;` one after the other, and gives the result of the last. */
   script<T extends object = Row>(text: string): Query<T> {
-    return new Query<T>((async () => {
+    return this.now((async () => {
       this.open();
       let last: DataFrame<T> | null = null;
       for (const s of this.state.parse(text)) last = await this.statement<T>(s);
@@ -144,13 +122,13 @@ export class SessionContext implements AsyncDisposable {
       return last;
     })());
   }
-  private async statement<T extends object>(s: string | Statement, parameters?: Parameters): Promise<DataFrame<T>> {
+  /** A query for something that has begun. */
+  private now<T extends object>(frame: Promise<DataFrame<T>>): Query<T> { return new Query<T>(() => frame); }
+  private async statement<T extends object>(s: Statement, parameters?: Parameters): Promise<DataFrame<T>> {
     this.open();
-    let plan = await this.state.plan(typeof s === 'string' ? this.engine.parseOne(s) : s);
-    if (parameters !== undefined) {
-      const value = (v: Literal): LiteralExpr => new LiteralExpr(literalNode(v).value);
-      plan = replaceParameters(plan, Array.isArray(parameters) ? (parameters as readonly Literal[]).map(value) : new Map(Object.entries(parameters as Readonly<Record<string, Literal>>).map(([k, v]) => [k, value(v)])));
-    }
+    const literalOf = (v: Literal): LiteralExpr => literalNode(v), given = parameters === undefined ? null : new Bindings(Array.isArray(parameters) ? (parameters as readonly Literal[]).map(literalOf) : new Map(Object.entries(parameters as Readonly<Record<string, Literal>>).map(([k, v]) => [k, literalOf(v)])), (v, t) => inZoneOf(v, t) as LiteralExpr);
+    let plan = await this.state.plan(s, given);
+    if (given !== null) { plan = replaceParameters(plan, given); given.checkUsed(); }
     const df = this.frame<T>(await this.engine.begin(plan));
     return changes(df.plan) ? df.cache() : df;
   }
@@ -164,7 +142,7 @@ export class SessionContext implements AsyncDisposable {
       if (t === null) throw planErr(`table '${this.state.resolve(ref)}' not found`);
       return this.frame<T>(scan(ref, t));
     };
-    return new Query<T>(find());
+    return new Query<T>(find);
   }
   /**
    * Gives a name in SQL to a table or a query, or makes a function known: `ctx.register('paid', orders.filter((o) => o.paid))`, `ctx.register(initials)`.
@@ -205,19 +183,25 @@ export class SessionContext implements AsyncDisposable {
 
   // ---- rows from JavaScript ----
   private memory<T extends object>(schema: Schema, batches: readonly RecordBatch[]): DataFrame<T> { this.open(); return this.frame<T>(scan(new TableRef(PATHLESS), new MemTable(schema, [batches]))); }
-  /** A table of row objects. Column types are found in the values, or given by a schema: `ctx.fromRows(rows, { id: DataType.Int64 })`. */
+  /**
+   * A table of row objects. Give a schema, `ctx.fromRows(rows, { id: DataType.Int64, note: DataType.Utf8 })`, if there may be no rows or
+   * no values in some column. Without it, columns and types are found in the values: numbers are `Int64` if all in the column are
+   * whole and `Float64` otherwise, and dates are timestamps in UTC.
+   */
   fromRows<T extends object>(rows: readonly T[]): DataFrame<StoredRow<T>>;
-  fromRows<const S extends SchemaLike>(rows: readonly object[], schema: S): DataFrame<RowOf<S>>;
+  fromRows<const S extends SchemaLike>(rows: readonly InputRow<NoInfer<S>>[], schema: S): DataFrame<RowOf<S>>;
   fromRows(rows: readonly object[], schema?: SchemaLike): DataFrame<any> { const r = rowsToBatches(rows, schema === undefined ? null : toSchema(schema)); return this.memory(r.schema, r.batches); }
   /** A table of columns, which can be typed arrays: `ctx.fromColumns({ x: new Float64Array(1000) })`. */
-  fromColumns<const C extends Readonly<Record<string, ColumnValues>>>(columns: C): DataFrame<{ -readonly [K in keyof C]: Stored<C[K][number]> }>;
-  fromColumns<const S extends SchemaLike>(columns: Readonly<Record<string, ColumnValues>>, schema: S): DataFrame<RowOf<S>>;
+  fromColumns<C extends Readonly<Record<string, ColumnValues>>>(columns: C): DataFrame<{ -readonly [K in keyof C]: Stored<C[K][number]> }>;
+  fromColumns<const S extends SchemaLike>(columns: S extends Schema ? Readonly<Record<string, ColumnValues>> : { readonly [K in keyof NoInfer<S>]: ColumnValues }, schema: S): DataFrame<RowOf<S>>;
   fromColumns(columns: Readonly<Record<string, ColumnValues>>, schema?: SchemaLike): DataFrame<any> { const r = columnsToBatches(columns, schema === undefined ? null : toSchema(schema)); return this.memory(r.schema, r.batches); }
+  /** A table of your own as a query: `ctx.fromTable(defineTable({ … }))`. To give it a name in SQL, use `register`. */
+  fromTable<T extends object = Row>(table: Table<T>): DataFrame<T> { this.open(); return this.frame<T>(scan(new TableRef(PATHLESS), table)); }
   /** A table of Arrow batches, which must have the same schema. The schema is needed when there are none. */
   fromBatches<T extends object = Row>(batches: readonly RecordBatch[], schema?: Schema): DataFrame<T> {
     const s = schema ?? batches[0]?.schema;
     if (s === undefined) throw planErr('A table without batches needs a schema');
-    for (const b of batches) if (!b.schema.equals(s)) throw planErr(`The batches have different schemas: ${b.schema} and ${s}`);
+    for (const b of batches) if (!b.schema.equals(s)) throw planErr(`The batches have different schemas: ${b.schema} and ${s}`); else b.checked();
     return this.memory<T>(s, batches);
   }
   /** A table in Arrow's own format, a stream or a file, as other libraries write it: `tableToIPC(table)` of apache-arrow, for example. */
@@ -228,9 +212,9 @@ export class SessionContext implements AsyncDisposable {
 
   // ---- files ----
   private files<T extends object>(type: string, paths: string | readonly string[], options: ReadOptions): Query<T> {
-    return new Query<T>((async () => { this.open(); const ref = new TableRef(PATHLESS); return this.frame<T>(scan(ref, await this.engine.externalTable(externalTable(ref, paths, type, options)))); })());
+    return new Query<T>(async () => { this.open(); const ref = new TableRef(PATHLESS); return this.frame<T>(scan(ref, await this.engine.externalTable(externalTable(ref, paths, type, options)))); });
   }
-  private named<T extends object>(name: string, q: Query<T>): Query<T> { return new Query<T>(q.then((df) => { this.register(name, df); return this.table<T>(name); })); }
+  private named<T extends object>(name: string, q: Query<T>): Query<T> { return this.now(q.then((df) => { this.register(name, df); return this.table<T>(name); })); }
   /** Reads CSV files: a file, a folder, a pattern such as `logs/*.csv`, or a list of these. Columns and types are found in the files, or given by `schema`. */
   readCsv<const S extends SchemaLike>(paths: string | readonly string[], options: CsvReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   readCsv<T extends object = Row>(paths: string | readonly string[], options?: CsvReadOptions): Query<T>;

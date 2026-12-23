@@ -11,71 +11,79 @@ export type MoreOptions = Readonly<Record<string, string | number | boolean>>;
 
 /** What all formats have in common when files are read. */
 export interface ReadOptions {
-  /** Columns of the files. Without it, they are found in the files. */
-  readonly schema?: SchemaLike;
+  /**
+   * Columns of the files. Without it, they are found in the files. In Parquet, JSON, Arrow and Avro they are matched by name, and a
+   * column that a file does not have is null. In CSV files they are matched by position: the names in the first line are not looked at.
+   */
+  readonly schema?: SchemaLike | undefined;
   /** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them. */
-  readonly partitionedBy?: readonly string[];
+  readonly partitionedBy?: readonly string[] | undefined;
   /** Order in which the rows of every file are. It saves sorting them again; it is not checked. */
-  readonly sortedBy?: readonly (Expr | SortExpr)[];
-  readonly options?: MoreOptions;
+  readonly sortedBy?: readonly (Expr | SortExpr)[] | undefined;
+  readonly options?: MoreOptions | undefined;
 }
 /** What CSV and JSON have in common when files are read. */
 export interface TextReadOptions extends ReadOptions {
-  readonly compression?: FileCompression;
+  /** The default is what the names of the files say: `gzip` for `orders.csv.gz`, for example. */
+  readonly compression?: FileCompression | undefined;
   /** Rows to look at to find the columns. The default is 1000. */
-  readonly inferRows?: number;
+  readonly inferRows?: number | undefined;
 }
 /** How CSV files are read. */
 export interface CsvReadOptions extends TextReadOptions {
   /** The first line has the names of the columns. The default is true. */
-  readonly header?: boolean;
+  readonly header?: boolean | undefined;
   /** Character between values. The default is a comma. */
-  readonly delimiter?: string;
-  readonly quote?: string;
-  readonly escape?: string;
+  readonly delimiter?: string | undefined;
+  readonly quote?: string | undefined;
+  readonly escape?: string | undefined;
   /** Lines that start with this character are left out. */
-  readonly comment?: string;
+  readonly comment?: string | undefined;
   /** Texts that match this regular expression are null. */
-  readonly nullRegex?: string;
+  readonly nullRegex?: string | undefined;
   /** Quoted values may contain line breaks. Files are then not read in parallel. */
-  readonly newlinesInValues?: boolean;
+  readonly newlinesInValues?: boolean | undefined;
   /** Rows may have fewer values than there are columns. The missing ones are null. */
-  readonly truncatedRows?: boolean;
+  readonly truncatedRows?: boolean | undefined;
 }
 /** How JSON files are read. */
 export interface JsonReadOptions extends TextReadOptions {
   /** `lines` for one object in each line (the default), `array` for one array of objects. */
-  readonly layout?: 'lines' | 'array';
+  readonly layout?: 'lines' | 'array' | undefined;
 }
 
 /** What all formats have in common when files are written. */
 export interface WriteOptions {
   /** Columns to divide the files by. Each value gets a folder such as `year=2024`, and the files leave the column out. */
-  readonly partitionBy?: readonly string[];
+  readonly partitionBy?: readonly string[] | undefined;
   /** Write one file, or a folder with one file or more. Without it, a path with an ending such as `.csv` is one file. */
-  readonly singleFile?: boolean;
-  readonly options?: MoreOptions;
+  readonly singleFile?: boolean | undefined;
+  readonly options?: MoreOptions | undefined;
 }
 /** How CSV files are written. */
 export interface CsvWriteOptions extends WriteOptions {
-  readonly compression?: FileCompression;
-  readonly header?: boolean;
-  readonly delimiter?: string;
-  readonly quote?: string;
+  /** The default is what the name of the file says: `gzip` for `orders.csv.gz`, for example. */
+  readonly compression?: FileCompression | undefined;
+  readonly header?: boolean | undefined;
+  readonly delimiter?: string | undefined;
+  readonly quote?: string | undefined;
   /** Text for null. The default is empty. */
-  readonly nullValue?: string;
+  readonly nullValue?: string | undefined;
 }
 /** How JSON files are written: one object in each line. */
-export interface JsonWriteOptions extends WriteOptions { readonly compression?: FileCompression }
+export interface JsonWriteOptions extends WriteOptions {
+  /** The default is what the name of the file says: `gzip` for `orders.json.gz`, for example. */
+  readonly compression?: FileCompression | undefined;
+}
 /** How Parquet files are written. */
 export interface ParquetWriteOptions extends WriteOptions {
   /** The default is `zstd(3)`. */
-  readonly compression?: 'uncompressed' | 'snappy' | 'zstd' | `zstd(${number})` | 'gzip' | `gzip(${number})` | 'brotli' | `brotli(${number})` | 'lz4' | 'lz4_raw';
+  readonly compression?: 'uncompressed' | 'snappy' | 'zstd' | `zstd(${number})` | 'gzip' | `gzip(${number})` | 'brotli' | `brotli(${number})` | 'lz4' | 'lz4_raw' | undefined;
   /** Most rows in a row group. The default is 1048576. */
-  readonly rowGroupRows?: number;
+  readonly rowGroupRows?: number | undefined;
 }
 /** How files in Arrow's IPC format are written. */
-export interface ArrowWriteOptions extends WriteOptions { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' }
+export interface ArrowWriteOptions extends WriteOptions { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' | undefined }
 
 const NAMES: Record<string, string> = {
   header: 'has_header', inferRows: 'schema_infer_max_rec', nullRegex: 'null_regex', newlinesInValues: 'newlines_in_values', truncatedRows: 'truncated_rows', nullValue: 'null_value', rowGroupRows: 'max_row_group_size',

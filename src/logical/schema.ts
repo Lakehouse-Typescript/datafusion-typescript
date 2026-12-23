@@ -5,6 +5,8 @@ const BARE = /^[a-z_][a-z0-9_]*$/;
 /** Quotes an identifier unless it can be written bare. */
 export const quoteIdent = (s: string): string => (BARE.test(s) ? s : `"${s.replaceAll('"', '""')}"`);
 
+/** Name of tables that were not given one, such as rows from JavaScript. */
+export const PATHLESS = '?table?';
 /** A possibly qualified table name. */
 export class TableRef {
   readonly table: string;
@@ -177,7 +179,8 @@ function levenshtein(a: string, b: string): number {
 }
 const flat = (q: TableRef | null, n: string): string => (q === null ? n : `${q}.${n}`);
 /** `No field named x. Did you mean y?`, in DataFusion's words. */
-export function fieldNotFound(q: TableRef | null, name: string, valid: readonly { q: TableRef | null; name: string }[]): Error {
+export function fieldNotFound(q: TableRef | null, name: string, fields: readonly { q: TableRef | null; name: string }[]): Error {
+  const valid = fields.map((f) => (f.q?.table === PATHLESS ? { q: null, name: f.name } : f));
   const targets = [name.toLowerCase(), flat(q, name).toLowerCase()];
   let best: { d: number; len: number; v: { q: TableRef | null; name: string } } | null = null;
   for (const v of valid) {

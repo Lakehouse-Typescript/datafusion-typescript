@@ -37,7 +37,7 @@ export class AsyncFuncExec extends ExecutionPlan {
       for (const c of calls) extra.push(toVector(await c.call.evaluateAsync(b), b.numRows));
       return new RecordBatch(out, [...b.columns, ...extra], b.numRows);
     };
-    for await (const b of input.execute(partition, ctx)) { ready.push(b); for (let r = ready.take(); r !== null; r = ready.take()) yield await compute(r); }
+    for await (const b of input.execute(partition, ctx)) { ready.push(b); if (input.isUnbounded) ready.finish(); for (let r = ready.take(); r !== null; r = ready.take()) yield await compute(r); }
     ready.finish();
     for (let r = ready.take(); r !== null; r = ready.take()) yield await compute(r);
   }

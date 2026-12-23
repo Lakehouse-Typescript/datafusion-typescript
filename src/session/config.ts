@@ -31,11 +31,11 @@ function oneOf(s: string, all: Readonly<Record<string, string>>, message: (s: st
 const same = (...names: readonly string[]): Record<string, string> => Object.fromEntries(names.map((n) => [n, n]));
 const LEVELS: Record<string, readonly [number, number] | null> = { uncompressed: null, snappy: null, gzip: [0, 9], brotli: [0, 11], lz4: null, zstd: [0, 22], lz4_raw: null };
 const SIZES: Record<string, number> = { K: 1024, M: 1024 ** 2, G: 1024 ** 3 };
-/** Bytes in a size such as `512K`, `1.5G` or `0`. */
+/** Bytes in a size such as `512K`, `1.5G` or `256MB`. Without a unit, it is a number of bytes. */
 export function parseSize(name: string, s: string): number {
   if (s.trim() === '') throw planErr(`Empty limit value found for '${name}'`);
-  if (s === '0') return 0;
-  const chars = [...s], unit = chars[chars.length - 1]!, n = parseFloatStrict(chars.slice(0, -1).join(''));
+  if (/^\d+$/.test(s)) return Number(s);
+  const chars = [...(/[KMG]B$/.test(s) ? s.slice(0, -1) : s)], unit = chars[chars.length - 1]!, n = parseFloatStrict(chars.slice(0, -1).join(''));
   if (n === null) throw planErr(`Failed to parse number from '${name}', limit '${s}'`);
   if (n < 0 || Object.is(n, -0) || n === Infinity) throw planErr(`Limit value should be positive finite number for '${name}'`);
   if (SIZES[unit] === undefined) throw planErr(`Unsupported unit '${unit}' in '${name}', limit '${s}'. Unit must be one of: 'K', 'M', 'G'`);

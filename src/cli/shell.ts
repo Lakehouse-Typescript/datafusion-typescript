@@ -46,6 +46,8 @@ export class Shell {
   private running: AbortController | null = null;
   /** Whether `\q` was read. */
   done = false;
+  /** Whether a statement or command failed. */
+  failed = false;
   constructor(ctx: SessionContext, out: Output, options: ShellOptions) {
     this.ctx = ctx; this.engine = new Engine(ctx.state); this.out = out; this.format = options.format; this.quiet = options.quiet; this.maxRows = options.maxRows; this.stdin = options.stdin;
     if (options.stdin !== null) ctx.registerStore('stdin://', new StdinStore(options.stdin));
@@ -82,7 +84,7 @@ export class Shell {
   }
   /** Runs statements of a text one by one. Errors are printed, and the next statement runs. */
   private async each(sql: string): Promise<void> { for (const s of statements(sql)) await this.attempt(() => this.execute(s)); }
-  private async attempt(f: () => Promise<void>): Promise<void> { try { await f(); } catch (e) { await this.out.error(`${errorText(e)}\n`); } }
+  private async attempt(f: () => Promise<void>): Promise<void> { try { await f(); } catch (e) { this.failed = true; await this.out.error(`${errorText(e)}\n`); } }
 
   /** Takes one line of input. Statements run when their semicolon has come, commands at once. */
   async line(text: string): Promise<void> {

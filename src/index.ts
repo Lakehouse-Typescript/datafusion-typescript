@@ -1,11 +1,12 @@
 /* What `import ... from 'datafusion-typescript'` gives. */
-export { type AnyFrame, type Parameters, Query, SessionContext, type SessionOptions } from './api/context.ts';
-export { type Columns, DataFrame, type ExplainOptions, type Joined, type JoinKind, type JoinOptions, type RunOptions, type Selected, type Selection } from './api/dataframe.ts';
-export { CaseBuilder, Expr, type Literal, type Operand, SortExpr, type ValueIn, col, exists, following, interval, lit, preceding, scalarSubquery, when } from './api/expr.ts';
+export { type AnyFrame, type Parameters, SessionContext, type SessionOptions } from './api/context.ts';
+export { type Other, Query } from './api/query.ts';
+export { type Columns, DataFrame, type ExplainOptions, type Either, type Joined, type JoinedByName, type JoinedOn, type JoinKind, type JoinOptions, type RowIn, type RunOptions, type Selected, type Selection, type Unnested } from './api/dataframe.ts';
+export { CaseBuilder, type Computed, Expr, type Literal, type Operand, SortExpr, type ValueIn, col, exists, following, interval, lit, preceding, scalarSubquery, when } from './api/expr.ts';
 export type { ArrowWriteOptions, CsvReadOptions, CsvWriteOptions, FileCompression, JsonReadOptions, JsonWriteOptions, MoreOptions, ParquetWriteOptions, ReadOptions, TextReadOptions, WriteOptions } from './api/files.ts';
 export * as f from './api/functions.ts';
-export { type Condition, type TableDefinition, type TableRows, type TableScanRequest, defineTable } from './api/tables.ts';
-export { type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, notNull } from './api/types.ts';
+export { type Condition, type Table, type TableDefinition, type TableRows, type TableScanRequest, defineTable } from './api/tables.ts';
+export { type Flat, type Input, type InputRow, type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, notNull } from './api/types.ts';
 export { type AnyFunction, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
 export { RecordBatch } from './arrow/batch.ts';
 export { Vector } from './arrow/vector.ts';
@@ -17,6 +18,8 @@ export type { ByteSink, ByteSource } from './datasource/source.ts';
 export { FairSpillPool, GreedyMemoryPool, type MemoryPool } from './exec/memory.ts';
 export type { LogicalPlan } from './logical/plan.ts';
 export type { ExecutionPlan } from './physical/plan.ts';
-export { DataType, Field, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
+export type { TableFunction } from './functions/registry.ts';
+export type { AggregateFunction, ScalarFunction, WindowFunction } from './functions/types.ts';
+export { DataType, type Decimal, Field, type Interval, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
 export { DataFusionError, type ErrorCode } from './util/errors.ts';
 export type { SettingKey } from './session/config.ts';

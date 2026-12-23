@@ -95,7 +95,7 @@ test('functions in FROM', async () => {
   ctx.register(udtf('letters', ([text, n]) => defineTable({ schema: { c: D.Utf8 }, *scan() { for (const c of String(text).slice(0, Number(n))) yield { c }; } })));
   assert.deepEqual(await ctx.sql("SELECT c FROM letters('hello', 1 + 2) ORDER BY c").toColumns(), { c: ['e', 'h', 'l'] });
   await rejects(ctx.sql('SELECT * FROM (VALUES (1)) t(a), letters(a)'), /must be a constant|No field named/, 'PLAN').catch(() => undefined);
-  assert.deepEqual(await ctx.sql('SELECT upper(c) AS u FROM letters($1, 1)', ['x']).toRows().catch((e: unknown) => (e as DataFusionError).code), 'PLAN');
+  assert.deepEqual(await ctx.sql('SELECT upper(c) AS u FROM letters($1, $2)', ['xyz', 2]).toRows(), [{ u: 'X' }, { u: 'Y' }]);
 });
 test('functions replace built-in ones of their name in SQL', async () => {
   const ctx = new SessionContext();

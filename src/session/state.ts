@@ -14,6 +14,7 @@ import { sparkFunctions, sparkFunctionsFor, sparkPlanner } from '../functions/sp
 import type { FunctionSession, ScalarFunction, SyntaxFunctions } from '../functions/types.ts';
 import type { Expr } from '../logical/expr.ts';
 import type { ExtensionType } from '../logical/extension-types.ts';
+import type { Bindings } from '../logical/params.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
 import { createContext } from '../optimizer/context.ts';
@@ -52,8 +53,11 @@ export class SessionState {
   physicalRules: readonly PhysicalRule[] | null = null;
   /** Whether the name of a table that does not exist may be the location of files. */
   urlTables = false;
-  /** On how many threads queries run, and how many values one has to read so that others help. */
-  parallel: { readonly threads: number; readonly smallest: number } = { threads: 1, smallest: 3e6 };
+  /**
+   * On how many threads queries run, and how many values one has to read so that others help. If memory is limited, `memory` is
+   * the least that there must be for each thread, since all of them need some.
+   */
+  parallel: { readonly threads: number; readonly smallest: number; readonly memory: number } = { threads: 1, smallest: 3e6, memory: 1 << 24 };
   /** What this session's queries have on disk, for lack of memory. */
   readonly disk = new DiskUsage();
   /** Gives queries their memory. Set it to share a limit between sessions; `datafusion.runtime.memory_limit` replaces it. */
@@ -111,7 +115,7 @@ export class SessionState {
   /** Plans an expression in SQL over the columns of `schema`. It cannot have subqueries over tables. */
   expression(sql: string, schema: DFSchema): Expr {
     const { expr, alias } = new Parser(sql, dialectOf(this.config.get('sql_parser.dialect')!) ?? GENERIC, this.config.num('sql_parser.recursion_limit')).singleExpr();
-    const planner = new StatementPlanner(new SessionSource(this, new Map())), e = planner.checked(expr, schema, new Scope());
+    const planner = new StatementPlanner(new SessionSource(this, new Map(), null)), e = planner.checked(expr, schema, new Scope());
     return alias === null ? e : e.alias(planner.ident(alias));
   }
   /** Makes the date and time functions follow the session time zone, except those a user replaced. */
@@ -134,11 +138,11 @@ export class SessionState {
     this.syntax = sparkPlanner;
     this.zoned = { zone, functions: [...functions, ...own], make: (z) => [...make(z), ...sparkFunctionsFor(z)] };
   }
-  /** Plans a statement without optimizing it. */
-  async plan(s: Statement): Promise<LogicalPlan> {
+  /** Plans a statement without optimizing it. Values for its parameters are only needed for functions in FROM, which are called while planning. */
+  async plan(s: Statement, parameters: Bindings | null = null): Promise<LogicalPlan> {
     this.followTimeZone();
     const tables = new Map<string, TableProvider>();
-    const source = new SessionSource(this, tables), planner = new StatementPlanner(source);
+    const source = new SessionSource(this, tables, parameters), planner = new StatementPlanner(source);
     for (const n of tableNames(s, (i) => planner.ident(i))) {
       if (n.length > 3) continue;
       const r = this.resolve(planner.tableRef(n)), k = r.toString();
@@ -152,7 +156,8 @@ export class SessionState {
 class SessionSource implements PlanSource {
   private readonly state: SessionState;
   private readonly tables: ReadonlyMap<string, TableProvider>;
-  constructor(state: SessionState, tables: ReadonlyMap<string, TableProvider>) { this.state = state; this.tables = tables; }
+  private readonly parameters: Bindings | null;
+  constructor(state: SessionState, tables: ReadonlyMap<string, TableProvider>, parameters: Bindings | null) { this.state = state; this.tables = tables; this.parameters = parameters; }
   table(name: TableRef): TableProvider {
     const r = this.state.resolve(name), t = this.tables.get(r.toString());
     if (t === undefined) throw planErr(`table '${r}' not found`);
@@ -162,7 +167,7 @@ class SessionSource implements PlanSource {
     const f = this.state.functions.table.get(name);
     if (f === undefined) throw planErr(`table function '${name}' not found`);
     const s = DFSchema.empty(), ctx = createContext(this.state), coercer = new Coercer(s, this.state.config.get('execution.time_zone'));
-    return f.call(args.map((a) => simplifyExpr(coercer.expr(a), s, ctx)), ctx.session);
+    return f.call(args.map((a) => simplifyExpr(coercer.expr(this.parameters === null ? a : this.parameters.into(a)), s, ctx)), ctx.session);
   }
   scalar(name: string): ReturnType<PlanSource['scalar']> { return this.state.functions.scalar.get(name); }
   higherOrder(name: string): ReturnType<PlanSource['higherOrder']> { return this.state.functions.higherOrder.get(name); }

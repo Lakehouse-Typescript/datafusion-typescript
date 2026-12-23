@@ -2,7 +2,7 @@
 import { DataType, Field, type ValueOf } from '../arrow/datatype.ts';
 import { type Datum, Scalar, Vector, toVector } from '../arrow/vector.ts';
 import type { TableProvider } from '../catalog/provider.ts';
-import { type Volatility, sig, signature } from '../functions/signature.ts';
+import { type Volatility, coerceArguments, sig, signature } from '../functions/signature.ts';
 import type { TableFunction } from '../functions/registry.ts';
 import type { Accumulator, AggregateFunction, FunctionDoc, FunctionSession, ScalarFunction, WindowFunction, WindowPartition } from '../functions/types.ts';
 import { perPartition } from '../functions/window.ts';
@@ -24,13 +24,13 @@ type Operands<A extends Types> = { readonly [I in keyof A]: Operand<ValueOf<A[I]
 export interface FunctionInfo<A extends Types, R extends DataType> {
   /** Name in SQL. It should be in lower case, since SQL reads names without quotes that way. */
   readonly name: string;
-  readonly aliases?: readonly string[];
+  readonly aliases?: readonly string[] | undefined;
   /** Types of the arguments. Others are converted if SQL allows it. */
   readonly args: A;
   /** Names of the arguments, for calls such as `f(width => 3)`. */
-  readonly argNames?: readonly string[];
+  readonly argNames?: readonly string[] | undefined;
   readonly returns: R;
-  readonly description?: string;
+  readonly description?: string | undefined;
 }
 /** A function that can be called on expressions, and registered to be used in SQL. */
 export interface UserFunction<A extends Types, R extends DataType, F> {
@@ -42,10 +42,16 @@ export interface UserFunction<A extends Types, R extends DataType, F> {
 function documented(i: FunctionInfo<Types, DataType>): { readonly doc?: FunctionDoc } {
   return i.description === undefined ? {} : { doc: { description: i.description, syntax: `${i.name}(${(i.argNames ?? i.args.map((_, k) => `arg${k + 1}`)).join(', ')})` } };
 }
-function common(i: FunctionInfo<Types, DataType>, volatility: Volatility): Pick<ScalarFunction, 'name' | 'aliases' | 'signature' | 'doc'> {
+/** Points in time are given to the function as a Date, so a timestamp can have any time zone. */
+function anyZone({ name, args }: FunctionInfo<Types, DataType>): (types: Types) => DataType[] {
+  const inZoneOf = (t: DataType, given: DataType | undefined): DataType => (t.kind === 'Timestamp' && given?.kind === 'Timestamp' ? DataType.Timestamp(t.unit, given.tz) : t);
+  return (types) => coerceArguments({ name, signature: signature(sig.exact(...args.map((t, i) => inZoneOf(t, types[i])))) }, types);
+}
+function common(i: FunctionInfo<Types, DataType>, volatility: Volatility): Pick<ScalarFunction, 'name' | 'aliases' | 'signature' | 'coerceTypes' | 'doc'> {
   if (i.name === '') throw planErr('A function needs a name');
   if (i.argNames !== undefined && i.argNames.length !== i.args.length) throw planErr(`${i.name} has ${i.args.length} arguments but ${i.argNames.length} names for them`);
-  return { name: i.name, aliases: i.aliases ?? [], signature: signature(i.args.length === 0 ? sig.nullary : sig.exact(...i.args), volatility, i.argNames), ...documented(i) };
+  const timed = i.args.some((t) => t.kind === 'Timestamp') ? anyZone(i) : null;
+  return { name: i.name, aliases: i.aliases ?? [], signature: signature(timed !== null ? sig.userDefined : i.args.length === 0 ? sig.nullary : sig.exact(...i.args), volatility, i.argNames), ...(timed !== null && { coerceTypes: timed }), ...documented(i) };
 }
 /** Says in which function an error happened. */
 function failed(name: string, e: unknown): unknown { return e instanceof DataFusionError ? e : new DataFusionError('EXTERNAL', `The function ${name} failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e }); }
@@ -70,12 +76,12 @@ function over(args: readonly Datum[], n: number, type: DataType, run: (vs: reado
 /** Defines a function of single rows, for `udf`. */
 export interface UdfOptions<A extends Types, R extends DataType, N extends boolean, O extends RowOptions> extends FunctionInfo<A, R>, RowOptions {
   /** Call the function for nulls too. Without it, the result is null when an argument is, and `run` never sees one. */
-  readonly nulls?: N;
+  readonly nulls?: N | undefined;
   /**
    * `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out.
    * `stable`: that is so within a query. `volatile`: every call counts, as for random numbers.
    */
-  readonly volatility?: Volatility;
+  readonly volatility?: Volatility | undefined;
   /** Computes the result of one row. */
   readonly run: (...args: Values<A, O, N extends true ? null : never>) => Result<R>;
 }
@@ -109,7 +115,7 @@ export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends 
   /** Computes the result of one row. */
   readonly run: (...args: Values<A, O, N extends true ? null : never>) => PromiseLike<Result<R>>;
   /** Most calls at a time. The default is 16. */
-  readonly concurrency?: number;
+  readonly concurrency?: number | undefined;
 }
 /** A function of one row that has to be awaited, such as a call to a service. */
 export function asyncUdf<const A extends Types, const R extends DataType, const N extends boolean = false, const O extends RowOptions = RowOptions>(options: AsyncUdfOptions<A, R, N, O> & O): UserFunction<A, R, ScalarFunction> {
@@ -129,7 +135,7 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
 }
 /** Defines a function of whole columns, for `columnUdf`. */
 export interface ColumnUdfOptions<A extends Types, R extends DataType> extends FunctionInfo<A, R> {
-  readonly volatility?: Volatility;
+  readonly volatility?: Volatility | undefined;
   /** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. */
   readonly run: (columns: { readonly [I in keyof A]: Vector }, rows: number) => Vector | ArrayLike<Result<R>>;
 }
@@ -156,14 +162,14 @@ export interface UdafOptions<A extends Types, R extends DataType, S, O extends R
   /** The result of a group. The state must not change, since windows ask for the result again after adding more rows. */
   readonly result: (state: S) => Result<R>;
   /** Call `update` for nulls too. */
-  readonly nulls?: boolean;
+  readonly nulls?: boolean | undefined;
   /**
    * Type of the state, if a column can hold it. Together with `merge`, partitions can then compute states of their own
    * that are put together at the end. Without them, the engine sends all rows of a group to one place.
    */
-  readonly state?: DataType;
+  readonly state?: DataType | undefined;
   /** Adds the rows that went into another state. */
-  readonly merge?: (state: S, other: S) => S | void;
+  readonly merge?: ((state: S, other: S) => S | void) | undefined;
 }
 /**
  * A function of many rows, such as `sum`. It can be called with GROUP BY and as a window function.

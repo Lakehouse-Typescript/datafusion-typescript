@@ -166,10 +166,10 @@ test('subqueries', async () => {
 test('expressions', async () => {
   const one = ctx.fromRows([{ n: 7, s: 'Hello', d: day('2024-03-31'), z: null as number | null }]);
   assert.deepEqual(await one.select((o) => ({
-    a: o.n.add(1).sub(2).mul(3).div(2), b: o.n.mod(4), c: o.n.neg(), d: o.n.bitAnd(3).bitOr(8), e: o.s.concat('!'), g: o.s.ilike('hel%'), h: o.s.notLike('x%'), i: when(o.n.gt(5), 'big').when(o.n.gt(2), 'mid').end(),
-    j: o.d.add(interval('1 month')), k: o.z.isNull(), l: f.coalesce(o.z, 5), m: lit(1).add(o.n), n: o.n.cast(DataType.Float64).div(2), o: o.s.tryCast(DataType.Int64), p: o.n.gt(1).not(), q: o.n.div(2),
-  })).first(), { a: 9, b: 3, c: -7, d: 11, e: 'Hello!', g: true, h: true, i: 'big', j: day('2024-04-30'), k: true, l: 5, m: 8, n: 3.5, o: null, p: false, q: 3 });
-  await assert.rejects(one.select((o) => ({ x: o.n.div(0) })).toRows(), (e: unknown) => e instanceof DataFusionError && e.code === 'ARROW' && /Divide by zero/.test(e.message));
+    a: o.n.add(1).sub(2).mul(3).intDiv(2), b: o.n.mod(4), c: o.n.neg(), d: o.n.bitAnd(3).bitOr(8), e: o.s.concat('!'), g: o.s.ilike('hel%'), h: o.s.notLike('x%'), i: when(o.n.gt(5), 'big').when(o.n.gt(2), 'mid').end(),
+    j: o.d.add(interval('1 month')), k: o.z.isNull(), l: f.coalesce(o.z, 5), m: lit(1).add(o.n), n: o.n.cast(DataType.Float64).div(2), o: o.s.tryCast(DataType.Int64), p: o.n.gt(1).not(), q: o.n.div(2), r: o.n.intDiv(2),
+  })).first(), { a: 9, b: 3, c: -7, d: 11, e: 'Hello!', g: true, h: true, i: 'big', j: day('2024-04-30'), k: true, l: 5, m: 8, n: 3.5, o: null, p: false, q: 3.5, r: 3 });
+  await assert.rejects(one.select((o) => ({ x: o.n.intDiv(0) })).toRows(), (e: unknown) => e instanceof DataFusionError && e.code === 'ARROW' && /Divide by zero/.test(e.message));
 });
 test('values come back as they went in', async () => {
   const rows = [{ i: 1, f: 1.5, s: 'ä€😀', b: true, d: new Date(1234567890123), u: new Uint8Array([0, 255]), n: null, big: 9007199254740991 }, { i: -2, f: -0.25, s: '', b: false, d: new Date(-1), u: new Uint8Array(), n: null, big: -9007199254740991 }];
@@ -180,7 +180,7 @@ test('values come back as they went in', async () => {
   const dec = ctx.fromRows([{ p: '12345678901234567890.12' }], { p: DataType.Decimal128(30, 2) });
   assert.deepEqual(await dec.toRows(), [{ p: '12345678901234567890.12' }]);
   assert.deepEqual(await dec.toRows({ decimals: 'number' }), [{ p: 12345678901234567890.12 }]);
-  assert.deepEqual(await orders.select('day').limit(1).toRows({ dates: 'string' }), [{ day: '2024-01-03T00:00:00' }]);
+  assert.deepEqual(await orders.select('day').limit(1).toRows({ dates: 'string' }), [{ day: '2024-01-03T00:00:00Z' }]);
   fails(() => orders.join(orders, { on: 'id', suffix: '_x' }).select([col('city'), col('city_x').as('city')]), /require unique expression names/);
 });
 test('running: columns, batches, rows one by one, text, Arrow bytes', async () => {

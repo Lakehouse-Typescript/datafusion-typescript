@@ -3,7 +3,7 @@ import {
 } from './datatype.ts';
 import { IntervalValue } from '../util/time.ts';
 import { norm, MAX_SAFE, f16round } from '../util/num.ts';
-import { internalErr } from '../util/errors.ts';
+import { arrowErr, internalErr } from '../util/errors.ts';
 import { perKey, cls } from '../util/specialize.ts';
 
 /** The value of a union slot. */
@@ -84,6 +84,12 @@ export const isBig = (d: Data): d is BigData => !(d instanceof Float64Array);
 /** The element type of a list-like type; a map's elements are its key/value entries. */
 export function elementField(t: DT): Field { return t.kind === 'Map' ? t.entries : (t as ListType).item; }
 
+interface Kinds { string: string; number: number }
+/** A value that a column can hold, or an error if it is something else. */
+function given<K extends keyof Kinds>(type: DT, v: unknown, kind: K): Kinds[K] {
+  if (typeof v === kind) return v as Kinds[K];
+  throw arrowErr(`Invalid argument error: a column of ${typeToString(type)} is made of ${kind}s, got ${v instanceof Date ? 'a Date. Use vectorOf for JavaScript values' : `${typeof v} ${String(v)}`}`);
+}
 /** An immutable column of values of one Arrow type. */
 export class Vector {
   readonly type: DT;
@@ -179,7 +185,10 @@ export class Vector {
     }
   }
 
-  /** Builds a column from engine-level values. */
+  /**
+   * Builds a column from values as columns hold them: a timestamp is the number of its units since 1970, a decimal the number
+   * without its point, a struct the list of its values. For JavaScript values, with dates and objects, use `vectorOf`.
+   */
   static from(type: DT, values: ArrayLike<Raw>): Vector {
     const n = values.length;
     const s = storageOf(type);
@@ -193,7 +202,7 @@ export class Vector {
     }
     const ok = (i: number): boolean => validity === null || validity[i] === 1;
     switch (s) {
-      case 'str': { const d = new Array<string>(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? (values[i] as string) : ''; return new Vector(type, n, d, validity); }
+      case 'str': { const d = new Array<string>(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? given(type, values[i], 'string') : ''; return new Vector(type, n, d, validity); }
       case 'bin': { const d = new Array<Uint8Array>(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? (values[i] as Uint8Array) : EMPTY_BYTES; return new Vector(type, n, d, validity); }
       case 'interval': { const d = new Array<IntervalValue>(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? (values[i] as IntervalValue) : ZERO_INTERVAL; return new Vector(type, n, d, validity); }
       case 'wide': {
@@ -201,6 +210,7 @@ export class Vector {
         for (let i = 0; i < n; i++) {
           if (!ok(i)) continue;
           let v = values[i] as number | bigint;
+          if (typeof v !== 'number' && typeof v !== 'bigint') given(type, v, 'number');
           if (typeof v === 'bigint') v = norm(v);
           if (typeof v === 'bigint') return Vector.fromBig(type, values, validity);
           d[i] = v;
@@ -249,8 +259,8 @@ export class Vector {
         return encodeAs(type, Vector.from(vt, values));
       }
       case 'bool': { const d = new Uint8Array(n); for (let i = 0; i < n; i++) d[i] = values[i] ? 1 : 0; return new Vector(type, n, d, validity); }
-      case 'f16': { const d = new Float32Array(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? f16round(values[i] as number) : 0; return new Vector(type, n, d, validity); }
-      default: { const d = allocNum(s, n); for (let i = 0; i < n; i++) d[i] = ok(i) ? (values[i] as number) : 0; return new Vector(type, n, d, validity); }
+      case 'f16': { const d = new Float32Array(n); for (let i = 0; i < n; i++) d[i] = ok(i) ? f16round(given(type, values[i], 'number')) : 0; return new Vector(type, n, d, validity); }
+      default: { const d = allocNum(s, n); for (let i = 0; i < n; i++) d[i] = ok(i) ? given(type, values[i], 'number') : 0; return new Vector(type, n, d, validity); }
     }
   }
   private static fromBig(type: DT, values: ArrayLike<Raw>, validity: Uint8Array | null): Vector {

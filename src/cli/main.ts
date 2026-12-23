@@ -50,13 +50,15 @@ async function run(ctx: SessionContext, o: CliOptions): Promise<void> {
     process.on('SIGINT', () => { shell.cancel(); process.exitCode = 130; });
     for (const f of o.files) await shell.file(f);
     for (const c of o.commands) await shell.execute(c);
+    if (shell.failed) process.exitCode ??= 1;
     return;
   }
   const home = join(homedir(), '.datafusionrc');
   for (const f of o.startup ?? (existsSync(home) ? [home] : [])) await shell.file(f);
   if (process.stdin.isTTY && process.stdout.isTTY) return prompt(shell);
-  for await (const l of createInterface({ input: process.stdin, crlfDelay: Infinity })) { await shell.line(l); if (shell.done) return; }
-  await shell.end();
+  for await (const l of createInterface({ input: process.stdin, crlfDelay: Infinity })) { await shell.line(l); if (shell.done) break; }
+  if (!shell.done) await shell.end();
+  if (shell.failed) process.exitCode ??= 1;
 }
 // A reader that has enough, such as `head`, closes the pipe.
 process.stdout.on('error', (e: NodeJS.ErrnoException) => { process.exit(e.code === 'EPIPE' ? 0 : 1); });

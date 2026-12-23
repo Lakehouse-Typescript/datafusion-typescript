@@ -1,4 +1,5 @@
-import { Schema, type Field } from './datatype.ts';
+import { arrowErr } from '../util/errors.ts';
+import { Schema, type Field, typeEquals, typeToString } from './datatype.ts';
 import { Vector, concat } from './vector.ts';
 import { prettyTable, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
 
@@ -11,6 +12,18 @@ export class RecordBatch {
     this.schema = schema;
     this.columns = columns;
     this.numRows = numRows;
+  }
+  /** Fails if the columns do not fit the schema, which the constructor does not look at. Gives the batch itself. */
+  checked(): this {
+    const { schema: { fields }, columns, numRows } = this, bad = (why: string): Error => arrowErr(`Invalid argument error: ${why}`);
+    if (columns.length !== fields.length) throw bad(`The schema has ${fields.length} columns, but the batch has ${columns.length}`);
+    fields.forEach((f, i) => {
+      const c = columns[i]!;
+      if (c.length !== numRows) throw bad(`Column ${JSON.stringify(f.name)} has ${c.length} values, but the batch has ${numRows} rows`);
+      if (!typeEquals(c.type, f.type)) throw bad(`Column ${JSON.stringify(f.name)} should be ${typeToString(f.type)}, but it is ${typeToString(c.type)}`);
+      if (!f.nullable && c.nullCount > 0) throw bad(`Column '${f.name}' is declared as non-nullable but contains null values`);
+    });
+    return this;
   }
   static empty(schema: Schema): RecordBatch { return new RecordBatch(schema, schema.fields.map((f: Field) => Vector.empty(f.type)), 0); }
   get numColumns(): number { return this.columns.length; }

@@ -88,6 +88,7 @@ export function checkRowNames(s: Schema): void {
     seen.add(name);
   }
 }
+/** The rows of a batch as objects. */
 export function batchRows(b: RecordBatch, o: RowOptions = {}): Record<string, unknown>[] {
   const names = b.schema.names(), columns = b.columns.map((c, i) => vectorValues(c, o, names[i])), out = new Array<Record<string, unknown>>(b.numRows), k = names.length;
   if (names.includes('__proto__')) for (let i = 0; i < b.numRows; i++) { const r: Record<string, unknown> = {}; for (let j = 0; j < k; j++) put(r, names[j]!, columns[j]![i]); out[i] = r; }
@@ -148,7 +149,7 @@ function typeFor(g: Guess, widest: () => bigint[]): DataType {
     case 'float': return D.Float64;
     case 'bigint': { const [low, high] = widest(); return high! <= 9223372036854775807n && low! >= -9223372036854775808n ? D.Int64 : low! >= 0n && high! <= 18446744073709551615n ? D.UInt64 : D.Decimal256(76, 0); }
     case 'string': return D.Utf8;
-    case 'date': return D.Timestamp('Millisecond');
+    case 'date': return D.Timestamp('Millisecond', 'UTC');
     case 'binary': return D.Binary;
     case 'list': return D.List(typeFor(g.item, widest));
     case 'map': return D.Map(typeFor(g.key, widest), typeFor(g.value, widest));
@@ -204,7 +205,9 @@ function rawOf(t: DataType, path: string): ((v: unknown) => Raw) | null {
     default: return null;
   }
 }
-/** Makes a column of a type from JavaScript values. */
+/** Makes a column of a type from JavaScript values: the same ones that rows have, with dates, objects and arrays. */
+export const vectorOf = (type: DataType, values: ArrayLike<unknown>): Vector => encode(type, values, 'the column');
+/** Makes a column, with the name for errors. */
 export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nullable = true): Vector {
   const n = values.length, isNull = (v: unknown): boolean => v === null || v === undefined;
   if (!nullable) for (let i = 0; i < n; i++) if (isNull(values[i])) throw schemaErr(`${path} must not have nulls, but the value of row ${i} is missing`);

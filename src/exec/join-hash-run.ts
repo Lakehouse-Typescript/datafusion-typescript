@@ -226,6 +226,7 @@ async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: Tas
       const part = probe.next();
       stop?.();
       if (part !== null) out.push(part);
+      if (plan.right.isUnbounded) out.finish();
       for (let r = out.take(); r !== null; r = out.take()) yield r;
       if (out.isFull) { out.finish(); for (let r = out.take(); r !== null; r = out.take()) yield r; return; }
       await ctx.breathe();

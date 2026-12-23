@@ -10,7 +10,7 @@ import { columnsOf } from '../logical/expr.ts';
 import type { CreateExternalTable } from '../logical/plan.ts';
 import type { SessionState } from '../physical/plan.ts';
 import { arrowErr, configErr, execErr, planErr } from '../util/errors.ts';
-import { formatFor } from './format.ts';
+import { formatFor, withCompression } from './format.ts';
 
 const TYPES = new Set(['PARQUET', 'CSV', 'JSON', 'NDJSON', 'AVRO', 'ARROW']);
 export async function createExternalTable(op: CreateExternalTable, state: SessionState): Promise<TableProvider> {
@@ -21,7 +21,7 @@ export async function createExternalTable(op: CreateExternalTable, state: Sessio
 const sameFields = (a: Schema, b: Schema): boolean => a.fields.length === b.fields.length && a.fields.every((f, i) => { const g = b.fields[i]!; return f.name === g.name && f.nullable === g.nullable && typeEquals(f.type, g.type); });
 
 async function listingTable(op: CreateExternalTable, state: SessionState): Promise<ListingTable> {
-  const format = formatFor(op.fileType, op.options, state);
+  const format = formatFor(op.fileType, withCompression(op.fileType, op.options, op.locations), state);
   if (format === null) throw configErr(`Unable to create table with format ${op.fileType}! Could not find FileFormat.`);
   let urls = op.locations.map((l) => TableUrl.parse(l));
   const first = urls[0];

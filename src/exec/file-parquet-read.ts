@@ -86,7 +86,7 @@ function constantsOf({ rows, columns }: Statistics, s: Schema): ReadonlyMap<stri
     const { min, max, nulls } = columns[i]!;
     if (min?.exact === true && max?.exact === true && nulls?.exact === true && nulls.value === 0 && !min.value.isNull && cmpScalar(min.value, max.value) === 0) {
       try { out.set(f.name, cast(min.value, f.type) as Scalar); } catch (e) { if (!(e instanceof DataFusionError)) throw e; }
-    } else if (rows?.exact === true && nulls?.exact === true && nulls.value === rows.value) out.set(f.name, Scalar.null(f.type));
+    } else if (rows?.exact === true && nulls?.exact === true && nulls.value === rows.value && f.nullable) out.set(f.name, Scalar.null(f.type));
   });
   return out;
 }

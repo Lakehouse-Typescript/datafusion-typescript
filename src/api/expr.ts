@@ -1,7 +1,8 @@
 /* Expressions, the way queries are written in TypeScript. */
 import type { Operator } from '../arrow/coercion.ts';
-import { DataType, Field, type Typed, type ValueOf } from '../arrow/datatype.ts';
+import { DataType, type Decimal, Field, type Interval, type Typed, type ValueOf } from '../arrow/datatype.ts';
 import { Scalar } from '../arrow/vector.ts';
+import { arrayFunctions } from '../functions/array.ts';
 import { coreFunctions } from '../functions/core.ts';
 import { AggregateExpr, AliasExpr, BetweenExpr, BinaryExpr, type Bound, CaseExpr, CastExpr, ColumnExpr, type Expr as Node, ExistsExpr, InListExpr, InSubqueryExpr, LikeExpr, LiteralExpr, type NullTreatment, ScalarFnExpr, ScalarSubqueryExpr, SortKey, SubqueryPlan, UnaryExpr, type UnaryKind, WindowExpr, type WindowFunc, WindowFrame, exprKey, literal, walk } from '../logical/expr.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
@@ -13,6 +14,8 @@ import { encode, inferType } from './rows.ts';
 
 /** JavaScript values that can stand in a query. Arrays become lists and plain objects structs. */
 export type Literal = string | number | bigint | boolean | Date | Uint8Array | null | readonly Literal[] | { readonly [name: string]: Literal };
+/** What can be computed: a constant, an expression, or an object or array of these, `{ name: o.name, at: [o.x, o.y] }`. */
+export type Computed = Expr | Literal | readonly Computed[] | { readonly [name: string]: Computed };
 /** Null, if values of the type can be null. */
 export type NullOf<T> = unknown extends T ? null : Extract<T, null>;
 /** What an operand or a member of a selection stands for. */
@@ -28,7 +31,8 @@ export type ValueIn<X> =
 type Same<T> =
   unknown extends T ? unknown
   : T extends null ? never
-  : T extends number | string ? number | string | null
+  : T extends number | Decimal ? number | Decimal | null
+  : T extends string ? string | null
   : T extends Date ? Date | string | null
   : T extends boolean ? boolean | null
   : T extends Uint8Array ? Uint8Array | string | null
@@ -37,7 +41,8 @@ type Plain<T> =
   unknown extends T ? Exclude<Literal, null>
   : T extends null ? never
   : T extends number ? number | bigint
-  : T extends string ? string | number | bigint
+  : T extends Decimal ? string | number | bigint
+  : T extends string ? string
   : T extends Date ? Date | string
   : T extends boolean ? boolean
   : T extends Uint8Array ? Uint8Array
@@ -45,16 +50,18 @@ type Plain<T> =
 /** What a value of type `T` can be compared with: a plain value, or an expression of a type that SQL compares it with. */
 export type Operand<T> = Plain<T> | Expr<Same<T>>;
 /** What can be added to a value: spans of time to dates, numbers to numbers. */
-type Addend<T> = unknown extends T ? Operand<T> : NonNullable<T> extends Date ? Date | Expr<Date | string | null> : Operand<T>;
-/** Result of arithmetic. Decimals are text in rows, and whether their mix with other numbers is a decimal depends on the types. */
+type Addend<T> = unknown extends T ? Operand<T> : NonNullable<T> extends Date ? Date | Expr<Date | Interval | null> : NonNullable<T> extends Interval ? Expr<Date | Interval | null> : Operand<T>;
+type Numeric = number | Decimal | null;
+/** Result of arithmetic. Whether a mix of decimals with other numbers is a decimal depends on the Arrow types. */
 type Arith<T, U> =
   unknown extends T ? T
   : unknown extends U ? U
   : NullOf<T> | NullOf<U> | (
-    NonNullable<T> extends Date ? (NonNullable<U> extends Date ? string : Date)
+    NonNullable<T> extends Date ? (NonNullable<U> extends Date ? Interval : Date)
     : NonNullable<U> extends Date ? Date
-    : NonNullable<T> extends number ? (NonNullable<U> extends number ? number : number | string)
-    : NonNullable<U> extends string ? string : string | number);
+    : NonNullable<T> extends Interval ? Interval
+    : NonNullable<T> extends number ? (NonNullable<U> extends number ? number : number | Decimal)
+    : NonNullable<T> extends Decimal ? (NonNullable<U> extends Decimal ? Decimal : number | Decimal) : number | Decimal);
 
 /** ORDER BY key: an expression with a direction. Made by `expr.asc()` and `expr.desc()`. */
 export class SortExpr {
@@ -104,7 +111,10 @@ function frameOf(o: WindowOptions, keys: SortKey[]): WindowFrame {
   if (units === 'GROUPS' && keys.length === 0) throw planErr('GROUPS requires an ORDER BY clause');
   return f;
 }
+/** Divisions that keep the fraction also between whole numbers. The types of the operands are known only when a frame uses them. */
+export const divisions = new WeakSet<Node>();
 const core = (name: string): (typeof coreFunctions)[number] => coreFunctions.find((f) => f.name === name)!;
+const makeArray = arrayFunctions.find((f) => f.name === 'make_array')!;
 const byName = new Map(windowFunctions.map((f) => [f.name, f]));
 
 type MemberName<T> = unknown extends T ? string | number : NonNullable<T> extends ReadonlyMap<infer K, unknown> ? K : keyof NonNullable<T> & string;
@@ -113,17 +123,13 @@ type MemberValue<T, K> = unknown extends T ? T : NonNullable<T> extends Readonly
 export interface Subquery { readonly plan: LogicalPlan }
 const isSubquery = (v: unknown): v is Subquery => v !== null && typeof v === 'object' && 'plan' in v && 'schema' in v;
 
-/**
- * A value that is computed for every row. `T` is what rows hold for it.
- *
- * Expressions do nothing by themselves: pass them to methods of a `DataFrame`.
- * Combine them with methods, `o.price.mul(o.quantity).gt(100)`, or with the functions in `f`.
- */
 // An expression whose type is not known is an Expr<any>, which fits wherever another is expected. Rows show such values as unknown.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 /**
- * An expression over the columns of a row. `T` is the JavaScript type of its value, with `null` if it can be null. Expressions
- * never change: every method gives a new one. Columns come from the callbacks of a frame, or from `col`.
+ * An expression over the columns of a row. `T` is the JavaScript type of its value, with `null` if it can be null.
+ *
+ * Expressions do nothing by themselves: pass them to methods of a `DataFrame`. They never change: every method gives a new one.
+ * Columns come from the callbacks of a frame, or from `col`. Combine them with methods, `o.price.mul(o.quantity).gt(100)`, or with
+ * the functions in `f`.
  */
 export class Expr<out T = any> {
   declare readonly value: Typed<T>;
@@ -171,37 +177,46 @@ export class Expr<out T = any> {
   isFalse(): Expr<boolean> { return this.is('isFalse'); }
 
   // ---- logic ----
-  and(other: Operand<boolean>): Expr<boolean | null> { return this.op('AND', other); }
-  or(other: Operand<boolean>): Expr<boolean | null> { return this.op('OR', other); }
-  not(): Expr<T> { return new Expr<T>(new UnaryExpr('not', this.node)); }
+  /** Both conditions. JavaScript's own `&&` does not work here: `a && b` is just `b`. */
+  and(this: Expr<boolean | null>, other: Operand<boolean>): Expr<boolean | null> { return this.op('AND', other); }
+  /** Either condition, or both. JavaScript's own `||` does not work here: `a || b` is just `a`. */
+  or(this: Expr<boolean | null>, other: Operand<boolean>): Expr<boolean | null> { return this.op('OR', other); }
+  /** True for false, false for true, null for null. */
+  not<V extends boolean | null>(this: Expr<V>): Expr<V> { return new Expr<V>(new UnaryExpr('not', this.node)); }
 
   // ---- arithmetic ----
   /** `+`. Dates take `interval('1 day')`. Whole numbers wrap at the end of their range, as in DataFusion. */
-  add<V, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('+', other); }
-  /** `-` */
-  sub<V, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('-', other); }
+  add<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('+', other); }
+  /** `-`. The difference of two dates is a span of time. */
+  sub<V extends Numeric | Date | Interval, const U extends Addend<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('-', other); }
   /** `*` */
-  mul<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('*', other); }
-  /** `/`. Between whole numbers it leaves out the fraction, as in SQL. */
-  div<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('/', other); }
+  mul<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('*', other); }
+  /**
+   * Division as in JavaScript: 7 divided by 2 is 3.5, also between columns of whole numbers. Unlike `/` in SQL, which leaves out the
+   * fraction there; see `intDiv`. Decimals stay decimals.
+   */
+  div<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { const e = this.op<Arith<V, ValueIn<U>>>('/', other); divisions.add(e.node); return e; }
+  /** `/` as in SQL: between whole numbers it leaves out the fraction, so 7 divided by 2 is 3. Dividing by 0 is then an error. */
+  intDiv<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('/', other); }
   /** Remainder of a division, with the sign of the first value. */
-  mod<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('%', other); }
-  neg(): Expr<T> { return new Expr<T>(new UnaryExpr('negative', this.node)); }
-  bitAnd<V>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('&', other); }
-  bitOr<V>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('|', other); }
-  bitXor<V>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('BIT_XOR', other); }
-  shiftLeft(bits: number | Expr<number | null>): Expr<T> { return this.op('<<', bits); }
-  shiftRight(bits: number | Expr<number | null>): Expr<T> { return this.op('>>', bits); }
+  mod<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, ValueIn<U>>> { return this.op('%', other); }
+  /** The value with the other sign. */
+  neg<V extends Numeric | Interval>(this: Expr<V>): Expr<V> { return new Expr<V>(new UnaryExpr('negative', this.node)); }
+  bitAnd<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('&', other); }
+  bitOr<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('|', other); }
+  bitXor<V extends number | null>(this: Expr<V>, other: Operand<V>): Expr<V> { return this.op('BIT_XOR', other); }
+  shiftLeft<V extends number | null>(this: Expr<V>, bits: number | Expr<number | null>): Expr<V> { return this.op('<<', bits); }
+  shiftRight<V extends number | null>(this: Expr<V>, bits: number | Expr<number | null>): Expr<V> { return this.op('>>', bits); }
 
   // ---- text ----
-  /** `||`: joins texts, or arrays. */
-  concat(other: string | number | Expr): Expr<T> { return this.op('||', other); }
+  /** `||`: joins texts, or arrays. Null if one of them is null; `f.concat` leaves nulls out. */
+  concat<V extends string | readonly unknown[] | null>(this: Expr<V>, other: string | number | Expr): Expr<V> { return this.op('||', other); }
   /** `%` stands for any text and `_` for one character. */
-  like<V>(this: Expr<V>, pattern: string | Expr<string | null>, options: { /** Character that takes the meaning from a `%` or `_` after it. */ readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, false, options.escape); }
-  notLike<V>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, false, options.escape); }
+  like<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { /** Character that takes the meaning from a `%` or `_` after it. */ readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, false, options.escape); }
+  notLike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, false, options.escape); }
   /** `like` without regard to upper and lower case. */
-  ilike<V>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, true, options.escape); }
-  notIlike<V>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, true, options.escape); }
+  ilike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, false, true, options.escape); }
+  notIlike<V extends string | null>(this: Expr<V>, pattern: string | Expr<string | null>, options: { readonly escape?: string } = {}): Expr<boolean | NullOf<V>> { return this.matches(pattern, true, true, options.escape); }
   private matches(p: unknown, negated: boolean, ignoreCase: boolean, escape: string | undefined): Expr { return new Expr(new LikeExpr(this.node, toNode(p), negated, escape ?? null, ignoreCase)); }
 
   // ---- types ----
@@ -252,14 +267,23 @@ export class Expr<out T = any> {
   pipe<R>(change: (e: this) => R): R { return change(this); }
   /** How plans print the expression. */
   toString(): string { return this.node.toString(); }
+  /** `a > 5` or `a + 1` in JavaScript would work with the text of an expression, so it is an error. */
+  [Symbol.toPrimitive](hint: string): string {
+    if (hint === 'string') return this.toString();
+    throw planErr(`JavaScript operators do not work on expressions such as ${this.node}. Use methods: a.gt(5), a.add(1), a.eq(b)`);
+  }
 }
 
 /** The key for something to sort by. */
 export function sortKeyOf(k: Expr | SortExpr): SortKey { return k instanceof SortExpr ? k.key : new SortKey(k.node); }
+const isObject = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !(v instanceof Date) && !(v instanceof Uint8Array) && !(v instanceof Map);
+const hasExpr = (v: unknown): boolean => v instanceof Expr || (Array.isArray(v) ? v.some(hasExpr) : isObject(v) && Object.values(v).some(hasExpr));
 /** Any value as a node of a logical plan. Plain values become literals. */
 export function toNode(v: unknown): Node {
   if (v instanceof Expr) return v.node;
   if (v instanceof SortExpr) throw planErr('An order such as desc() can only be used to sort');
+  if (v instanceof CaseBuilder) throw planErr('A when() needs otherwise() or end() after its last condition');
+  if (hasExpr(v)) return Array.isArray(v) ? new ScalarFnExpr(makeArray, v.map(toNode)) : new ScalarFnExpr(core('named_struct'), Object.entries(v as object).flatMap(([k, x]) => [literal(k), toNode(x)]));
   return literalNode(v);
 }
 export function literalNode(v: unknown, type?: DataType): LiteralExpr {
@@ -275,13 +299,9 @@ export function literalNode(v: unknown, type?: DataType): LiteralExpr {
 }
 
 /**
- * A column. The name is taken as it is written, upper and lower case included. If no column has it and there is a dot in
- * it, what comes before the dot is the table: `col('orders.id')`.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-/**
- * A column by name: `col('price')`, or `col('price', 'orders')` if several tables have it. Capital letters matter. The callbacks
- * of a frame give the same with types: `df.filter((r) => r.price.gt(5))`.
+ * A column by name: `col('price')`, or `col('price', 'orders')` if several tables have it. Capital letters matter. If no column has
+ * the name and there is a dot in it, what comes before the dot is the table: `col('orders.id')`. The callbacks of a frame give the
+ * same with types: `df.filter((r) => r.price.gt(5))`.
  */
 export const col = <T = any>(name: string, table?: string): Expr<T> => new Expr<T>(new ColumnExpr(table === undefined ? null : TableRef.parse(table), name));
 /** A constant. Plain values can be used in place of expressions almost everywhere, so this is only needed to start an expression or to choose a type. */
@@ -289,7 +309,7 @@ export function lit<const D extends DataType>(value: Literal | Date, type: D): E
 export function lit<V extends Literal>(value: V): Expr<ValueIn<V>>;
 export function lit(value: unknown, type?: DataType): Expr { return new Expr(literalNode(value, type)); }
 /** A span of time, such as `interval('1 month 2 days')`. Add it to a date or timestamp. */
-export const interval = (text: string): Expr<string> => new Expr(new LiteralExpr(new Scalar(DataType.Interval('MonthDayNano'), parseInterval(text, 'Second'))));
+export const interval = (text: string): Expr<Interval> => new Expr(new LiteralExpr(new Scalar(DataType.Interval('MonthDayNano'), parseInterval(text, 'Second'))));
 
 /** CASE: the value of the first condition that is true. Made by `when`. */
 export class CaseBuilder<out T> {

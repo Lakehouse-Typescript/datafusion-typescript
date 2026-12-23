@@ -5,6 +5,7 @@ export {
   isBinary, isDecimal, isFloat, isInteger, isList, isNested, isNumeric, isString, isTemporal, typeEquals, typeToString,
 } from './datatype.ts';
 export { type Data, type Datum, type Raw, Scalar, UnionValue, Vector, concat, take } from './vector.ts';
+export { batchRows, vectorOf, vectorValues } from '../api/rows.ts';
 export { IntervalValue } from '../util/time.ts';
 export { type CastOptions, cast, castVector } from './cast.ts';
 export { type CmpOp, and, compare, distinctFrom, not, or } from './compare.ts';
