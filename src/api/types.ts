@@ -60,11 +60,11 @@ export interface RowOptions {
    * 64-bit integers as `number` (the default) or as `bigint`. As numbers, a value beyond 2^53 is an error rather than a
    * slightly different number. TypeScript cannot tell such columns from others with numbers, so with `bigint` all are `number | bigint`.
    */
-  readonly integers?: 'number' | 'bigint';
+  readonly integers?: 'number' | 'bigint' | undefined;
   /** Decimals as text with all their digits (the default) or as the closest `number`. */
-  readonly decimals?: 'string' | 'number';
+  readonly decimals?: 'string' | 'number' | undefined;
   /** Dates and timestamps as `Date` (the default), which counts milliseconds, or as ISO text with all digits. A timestamp without a time zone is taken as UTC. */
-  readonly dates?: 'date' | 'string';
+  readonly dates?: 'date' | 'string' | undefined;
 }
 type Converted<V, O extends RowOptions> =
   unknown extends V ? unknown
