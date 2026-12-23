@@ -50,6 +50,9 @@ a batch without rows too, for example above a join that finds nothing, or while 
 **`min` and `max` of lists of structs or maps** compare what is in them. DataFusion cannot: it fails with an internal error, or keeps
 the first value of a moving window.
 
+**`date_trunc` of a column without a type**, such as `last_value(NULL)`, is null here, as it is for a plain `NULL` in both engines. DataFusion fails
+once the column has rows.
+
 **Dictionaries with small keys.** `Dictionary(Int8, …)` can hold any number of different values while a query runs. DataFusion fails once
 there are more than its keys can count, 128 for `Int8`. Here, only writing them as Arrow data does.
 
