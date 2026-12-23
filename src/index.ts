@@ -8,6 +8,15 @@ export { type Condition, type TableDefinition, type TableRows, type TableScanReq
 export { type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, notNull } from './api/types.ts';
 export { type AnyFunction, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
 export { RecordBatch } from './arrow/batch.ts';
+export { Vector } from './arrow/vector.ts';
+export { IntervalValue } from './util/time.ts';
+export type { CatalogProvider, SchemaProvider } from './catalog/catalog.ts';
+export type { TableProvider } from './catalog/provider.ts';
+export type { FileInfo, FileStore } from './datasource/store.ts';
+export type { ByteSink, ByteSource } from './datasource/source.ts';
+export { FairSpillPool, GreedyMemoryPool, type MemoryPool } from './exec/memory.ts';
+export type { LogicalPlan } from './logical/plan.ts';
+export type { ExecutionPlan } from './physical/plan.ts';
 export { DataType, Field, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
 export { DataFusionError, type ErrorCode } from './util/errors.ts';
 export type { SettingKey } from './session/config.ts';

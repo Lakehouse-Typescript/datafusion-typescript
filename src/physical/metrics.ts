@@ -11,16 +11,21 @@ export type MetricKind = 'rows' | 'time' | 'bytes' | 'batches' | 'spills' | 'spi
 const ORDER: Record<MetricKind, number> = { rows: 0, time: 1, bytes: 2, batches: 3, pruning: 9, spills: 10, spilledBytes: 11, spilledRows: 12, memory: 13, peak: 13, count: 14, gauge: 15, subset: 16, ratio: 17, start: 18, end: 19 };
 const PRUNING = ['files_ranges_pruned_statistics', 'row_groups_pruned_statistics', 'row_groups_pruned_bloom_filter', 'page_index_pages_pruned', 'page_index_rows_pruned'];
 
+/** A number with so many decimals. Halves go to the even digit, where `toFixed` rounds them up. */
+function fixed(x: number, digits: number): string {
+  const s = x.toFixed(digits), last = Number(s.at(-1));
+  return (x * 2 ** (digits + 1)) % 2 === 1 && last % 2 === 1 ? s.slice(0, -1) + String(last - 1) : s;
+}
 export function readableSize(n: number): string {
-  for (const [unit, size] of [['TB', 2 ** 40], ['GB', 2 ** 30], ['MB', 2 ** 20], ['KB', 1024]] as const) if (n >= 2 * size) return `${(n / size).toFixed(1)} ${unit}`;
+  for (const [unit, size] of [['TB', 2 ** 40], ['GB', 2 ** 30], ['MB', 2 ** 20], ['KB', 1024]] as const) if (n >= 2 * size) return `${fixed(n / size, 1)} ${unit}`;
   return `${n.toFixed(1)} B`;
 }
 export function readableCount(n: number): string {
-  for (const [unit, size] of [['T', 1e12], ['B', 1e9], ['M', 1e6], ['K', 1e3]] as const) if (n >= size) { const v = n / size; return `${v.toFixed(v >= 100 ? 1 : 2)} ${unit}`; }
+  for (const [unit, size] of [['T', 1e12], ['B', 1e9], ['M', 1e6], ['K', 1e3]] as const) if (n >= size) { const v = n / size; return `${fixed(v, v >= 100 ? 1 : 2)} ${unit}`; }
   return String(n);
 }
 export function readableDuration(ns: number): string {
-  for (const [unit, size] of [['s', 1e9], ['ms', 1e6], ['µs', 1e3]] as const) if (ns >= size) return `${(ns / size).toFixed(2)}${unit}`;
+  for (const [unit, size] of [['s', 1e9], ['ms', 1e6], ['µs', 1e3]] as const) if (ns >= size) return `${fixed(ns / size, 2)}${unit}`;
   return `${Math.round(ns)}ns`;
 }
 

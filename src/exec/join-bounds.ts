@@ -4,12 +4,14 @@ import { cmpRaw } from '../arrow/compare.ts';
 import { DataType as D, Field, valueType } from '../arrow/datatype.ts';
 import type { StructType } from '../arrow/datatype.ts';
 import { cmpScalar } from '../arrow/scalar.ts';
+import { batchSize } from '../arrow/size.ts';
 import { type Raw, Scalar, Vector, concat } from '../arrow/vector.ts';
 import { coreFunctions } from '../functions/core.ts';
 import { Binary, Case, FALSE, HashLookup, InList, IsNull, KeyRoute, type KeySet, Literal, type PhysicalExpr, ScalarCall, conjoin, disjoin } from '../physical/expr.ts';
 import { KeyRangeBitmap, type KeyRangePart } from '../physical/key-range.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import type { HashJoinExec } from './join-hash.ts';
+import type { BuildMemory } from './join-memory.ts';
 import type { JoinTable } from './join-table.ts';
 import { keyRouter } from './partition.ts';
 
@@ -39,9 +41,11 @@ export function keyRange(column: Vector): KeyRange {
   return { min: new Scalar(type, min), max: new Scalar(type, max) };
 }
 const asStruct = (keys: readonly Vector[], n: number): Vector => (keys.length === 1 ? keys[0]! : Vector.struct(D.Struct(keys.map((k, i) => new Field(`c${i}`, k.type))) as StructType, keys, n));
-export function summarize(keys: readonly Vector[], n: number, table: JoinTable, ranges: readonly KeyRange[], byPosition: boolean, { config }: TaskContext): KeySummary {
-  const few = n > 0 && table.distinct <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && keys.reduce((s, k) => s + k.byteSize(), 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_size');
-  return { ranges, table, byPosition, list: few ? asStruct(keys, n) : null, bitmap: few || n === 0 || keys.length > 1 ? null : KeyRangeBitmap.of(keys[0]!, ranges[0]!.min, ranges[0]!.max, table.distinct), hasNull: keys.some((k) => k.nullCount > 0) };
+export function summarize(keys: readonly Vector[], n: number, table: JoinTable, ranges: readonly KeyRange[], byPosition: boolean, { config }: TaskContext, memory: BuildMemory): KeySummary {
+  const few = n > 0 && table.distinct <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && batchSize(keys) <= config.num('optimizer.hash_join_inlist_pushdown_max_size');
+  const bitmap = few || n === 0 || keys.length > 1 ? null : KeyRangeBitmap.of(keys[0]!, ranges[0]!.min, ranges[0]!.max, table.distinct);
+  // The bitmap only saves work: without memory for it there is none.
+  return { ranges, table, byPosition, list: few ? asStruct(keys, n) : null, bitmap: bitmap !== null && (!memory.counts || memory.tryTake(Math.ceil(bitmap.bits.length / 8))) ? bitmap : null, hasNull: keys.some((k) => k.nullCount > 0) };
 }
 
 /** Whether one of several tables has a key. */
@@ -70,7 +74,7 @@ const wider = (a: KeyRange, b: KeyRange): KeyRange => {
 };
 function merged(keys: readonly PhysicalExpr[], parts: readonly KeySummary[], ctx: TaskContext): PhysicalExpr {
   const ranges = parts[0]!.ranges.map((r, i) => parts.slice(1).reduce((a, p) => wider(a, p.ranges[i]!), r)), lists = parts.flatMap((p) => (p.list === null ? [] : [p.list])), { config } = ctx;
-  if (lists.length === parts.length && lists.reduce((n, l) => n + l.length, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && lists.reduce((n, l) => n + l.byteSize(), 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_size')) return within(keys, ranges, inList(keys, concat(lists), ctx));
+  if (lists.length === parts.length && lists.reduce((n, l) => n + l.length, 0) <= config.num('optimizer.hash_join_inlist_pushdown_max_distinct_values') && batchSize(lists) <= config.num('optimizer.hash_join_inlist_pushdown_max_size')) return within(keys, ranges, inList(keys, concat(lists), ctx));
   let bitmap: KeyRangeBitmap | null = null;
   if (keys.length === 1 && parts.some((p) => p.bitmap !== null || p.list !== null)) bitmap = KeyRangeBitmap.union(ranges[0]!.min, ranges[0]!.max, parts.map((p): KeyRangePart => p.bitmap ?? (p.list !== null ? { keys: p.list } : p.ranges[0]!)));
   return within(keys, ranges, new HashLookup(keys, new Union(parts.map((p) => p.table)), bitmap));

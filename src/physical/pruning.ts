@@ -9,7 +9,7 @@ import { type Datum, type Raw, Scalar, Vector } from '../arrow/vector.ts';
 import { tryCastLiteral } from '../logical/cast-preimage.ts';
 import { objectId } from '../logical/expr.ts';
 import { DataFusionError, internalErr, planErr } from '../util/errors.ts';
-import { Binary, type Case, Column, type DynamicFilter, FALSE, type HashLookup, type InList, IsNull, Like, Literal, Negative, Not, type PhysicalExpr, PhysicalExprBase, TRUE, columnsOf, isTrue, mapUp, some, walk, widens } from './expr.ts';
+import { Binary, type Case, Cast, Column, type DynamicFilter, FALSE, type HashLookup, type InList, IsNull, Like, Literal, Negative, Not, type PhysicalExpr, PhysicalExprBase, TRUE, columnsOf, isTrue, mapUp, some, walk, widens } from './expr.ts';
 import { type Guarantee, guaranteesOf } from './guarantee.ts';
 import type { KeyRangeBitmap } from './key-range.ts';
 import type { Metric } from './metrics.ts';
@@ -210,7 +210,7 @@ class Rewriter {
       case 'cast': {
         keepsOrder(e.expr.typeOf(this.schema), e.to);
         const [x, o, v] = this.isolate(e.expr, op, value);
-        return [x === e.expr ? e : e.withChildren([x]), o, v];
+        return [e.safe ? e.withChildren([x]) : new Cast(x, e.target, true, false), o, v];
       }
       case 'negative': { const [x, o, v] = this.isolate(e.expr, op, value); return [x, swap(o), new Negative(v)]; }
       case 'not': if (SYMMETRIC.has(op) && e.expr.kind === 'column') return [e.expr, swap(op), new Not(value)];

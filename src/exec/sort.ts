@@ -12,6 +12,7 @@ import { type InputDistributions, UnknownPartitioning } from '../physical/partit
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterAnswer, type FilterOutcome, type FilterPhase, PlanProperties, type TaskContext, answerIfAll, passFilters, refuseFilters } from '../physical/plan.ts';
 import { throughProjection } from '../physical/projection.ts';
 import { type Statistics, type StatisticsOf, limitEach } from '../physical/statistics.ts';
+import { ExternalSorter } from './external-sort.ts';
 import { FilterExec } from './filter.ts';
 import { limited } from './limit.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
@@ -34,7 +35,7 @@ export const sortColumns = (keys: Ordering, b: RecordBatch): SortColumn[] => key
 
 /** Sorts its input, or with `fetch` finds its first rows. */
 export class SortExec extends ExecutionPlan {
-  readonly name = 'SortExec';
+  get name(): string { return this.fetch === null ? 'SortExec' : 'SortExec(TopK)'; }
   readonly keys: Ordering;
   readonly input: ExecutionPlan;
   /** Sorts each partition by itself instead of all rows together. */
@@ -94,19 +95,15 @@ export class SortExec extends ExecutionPlan {
     if (whole) { yield* fetch === null ? rows : limited(rows, 0, fetch); return; }
     if (fetch !== null) {
       const shared = ctx.shared(this, (): SharedThreshold => sharedThreshold(filter!, this.partitioning.count));
-      yield* topK(rows, { keys, prefix: prefix.length, fetch, schema: this.schema, shared, counter: ctx.analyze ? ctx.metrics(this).count('row_replacements', partition) : null }, ctx);
+      yield* topK(rows, { keys, prefix: prefix.length, fetch, schema: this.schema, shared, counter: ctx.analyze ? ctx.metrics(this).count('row_replacements', partition, { category: 'rows' }) : null, memory: ctx.reserve(`TopK[${partition}]`) }, ctx);
       return;
     }
-    if (ctx.analyze) ctx.metrics(this).spills(partition);
-    const all: RecordBatch[] = [];
-    for await (const b of rows) if (b.numRows > 0) all.push(b);
-    if (all.length > 0) yield* sorted(concatBatches(this.schema, all.splice(0)), keys, ctx);
+    const sorter = new ExternalSorter(keys, this.schema, ctx, ctx.spiller(this, this.schema, partition), partition);
+    try {
+      for await (const b of rows) await sorter.insert(b);
+      yield* sorter.finish();
+    } finally { await sorter.close(); }
   }
-}
-/** A sorted copy of the rows, a batch at a time. */
-async function* sorted(b: RecordBatch, keys: Ordering, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-  const order = sortIndices(sortColumns(keys, b), b.numRows);
-  for (let i = 0; i < order.length; i += ctx.batchSize) yield b.take(order.subarray(i, i + ctx.batchSize));
 }
 
 /** Sorts input that already has the first keys in order, one group of equal prefixes after another. */

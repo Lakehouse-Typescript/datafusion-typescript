@@ -19,6 +19,7 @@ import { CsvWriter, inferCsvSchema } from './csv.ts';
 import { IpcFileReader, IpcStreamReader, IpcWriter, type IpcWriteOptions, isIpcFile } from './ipc.ts';
 import { JsonWriter, inferJsonSchema } from './json.ts';
 import { type TextOptions, formatOptions, textOptions } from './options.ts';
+import { uniformDictionaries, withDictionaries } from './parquet/dictionaries.ts';
 import { openTableFile, parquetOrdering, parquetStatistics } from './parquet/files.ts';
 import { ParquetWriter, type ParquetWriteOptions, parseWriteOptions } from './parquet/index.ts';
 import { checkUniqueNames, mergeSchemas } from './schema-merge.ts';
@@ -192,15 +193,17 @@ export class ParquetFormat extends FileFormat {
     return new ParquetFormat(settings, given);
   }
   async inferSchema(files: readonly FileInfo[], store: FileStore, state: SessionState): Promise<Schema> {
-    const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1)), schemas: Schema[] = [];
+    const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1)), dictionaries = this.settings.bool('execution.parquet.enable_rle_to_dictionary');
+    let schemas: readonly Schema[] = [];
     for (let i = 0; i < sorted.length; i += AT_ONCE) {
-      schemas.push(...await Promise.all(sorted.slice(i, i + AT_ONCE).map(async (f) => { const p = await openTableFile(state, store, f, this.settings, null); await p.close(); return p.schema; })));
+      schemas = schemas.concat(await Promise.all(sorted.slice(i, i + AT_ONCE).map(async (f) => { const p = await openTableFile(state, store, f, this.settings, null); await p.close(); return dictionaries ? withDictionaries(p.schema, p.metadata) : p.schema; })));
     }
     for (const [i, s] of schemas.entries()) await inFile('Parquet', sorted[i]!, new Promise<void>((done) => { checkUniqueNames(s); done(); }));
+    if (dictionaries) schemas = uniformDictionaries(schemas);
     const on = (k: 'skip_metadata' | 'binary_as_string' | 'schema_force_view_types'): boolean => this.settings.bool(`execution.parquet.${k}`), sources = on('skip_metadata') ? schemas.map(plain) : schemas;
     let s = mergeSchemas(sources);
     if (schemas.length > 1) s = new Schema(widened(s.fields, schemas.map((x) => x.fields)), s.metadata);
-    if (on('binary_as_string')) s = retyped(s, TO_STRING);
+    if (on('binary_as_string')) s = new Schema(retyped(s, TO_STRING).fields.map((f) => { const t = f.type; return t.kind === 'Dictionary' ? f.withType(D.Dictionary(t.key, TO_STRING[t.value.kind] ?? t.value)) : f; }), s.metadata);
     return on('schema_force_view_types') ? retyped(s, TO_VIEW) : s;
   }
   override async facts(file: FileInfo, store: FileStore, schema: Schema, state: SessionState): Promise<FileFacts> {

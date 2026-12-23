@@ -1,20 +1,23 @@
 // Ported from Apache DataFusion's physical-plan/aggregates (Apache-2.0).
 /* Computing aggregates, for one partition or, where that is the same, for all of them at once. */
-import { RecordBatch } from '../arrow/batch.ts';
+import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { cmpRaw } from '../arrow/compare.ts';
-import { valueType } from '../arrow/datatype.ts';
+import { Schema, valueType } from '../arrow/datatype.ts';
 import { hashRows } from '../arrow/intern.ts';
+import { batchSize, room, sizeExact, sizeFor, widthOf } from '../arrow/size.ts';
 import { Scalar, type Vector } from '../arrow/vector.ts';
 import type { Accumulator } from '../functions/types.ts';
 import type { AggregateFunctionExpr } from '../physical/aggregate.ts';
-import { Binary, Literal, type PhysicalExpr, TRUE, pickRows } from '../physical/expr.ts';
+import { Binary, Literal, type PhysicalExpr, PhysicalSortKey, TRUE, pickRows } from '../physical/expr.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
 import { internalErr } from '../util/errors.ts';
 import { type GroupKeys, RunKeys, RunTracker, SetKeys, TableKeys, WholeInput } from './aggregate-keys.ts';
 import { Timers } from './aggregate-metrics.ts';
+import { SpilledGroups } from './aggregate-spill.ts';
 import { topGroups } from './aggregate-topk.ts';
 import { type AggregateExec, readsState, returnsState } from './aggregate.ts';
 import { mergePartitions, splitBatch } from './batches.ts';
+import type { MemoryReservation } from './memory.ts';
 import { CoalescePartitionsExec, RepartitionExec } from './partition.ts';
 
 type Batches = AsyncGenerator<RecordBatch, void, undefined>;
@@ -56,25 +59,49 @@ function pick(groups: Int32Array, rows: Int32Array): Int32Array {
   return out;
 }
 
+/** What to compute: that of a plan, or just the last part of it if the state of its groups went to disk. */
+interface Step extends Pick<AggregateExec, 'mode' | 'groupBy' | 'clustering' | 'limit' | 'schema'> {
+  /** Schema of the rows to read. */
+  readonly from: Schema;
+}
+const stepOf = ({ mode, groupBy, clustering, limit, schema, input }: AggregateExec): Step => ({ mode, groupBy, clustering, limit, schema, from: input.schema });
+
+/** Functions that return the very lists in which they collect their results, with the room these have. */
+const AS_KEPT = new Set(['count', 'sum', 'avg', 'min', 'max', 'bit_and', 'bit_or', 'bit_xor', 'stddev', 'stddev_pop', 'var', 'var_pop', 'first_value', 'last_value']);
 /** The groups found so far, and what has been computed for them. */
 class Groups {
   readonly keys: GroupKeys;
-  private readonly plan: AggregateExec;
+  private readonly plan: Step;
   private readonly calls: readonly Call[];
   private readonly accumulators: readonly Accumulator[];
   private readonly timers: Timers | null;
-  constructor(plan: AggregateExec, calls: readonly Call[], keys: GroupKeys, ctx: TaskContext, asState: boolean, timers: Timers | null) {
+  private readonly older: boolean;
+  /** Rows of the longest batch. */
+  private longest = 0;
+  /** Groups that lists with a value per group have room for. They at least double when they are full. */
+  private space = 0;
+  private readonly measures: boolean;
+  constructor(plan: Step, calls: readonly Call[], keys: GroupKeys, ctx: TaskContext, asState: boolean, timers: Timers | null) {
     this.plan = plan;
     this.calls = calls;
     this.keys = keys;
     this.timers = timers;
+    this.measures = ctx.measures;
+    this.older = !ctx.config.bool('execution.enable_migration_aggregate');
     this.accumulators = calls.map((c) => c.expr.createAccumulator(ctx.session, asState, !plan.groupBy.isGlobal));
   }
   get size(): number { return this.keys.size; }
   add(b: RecordBatch): void {
+    if (b.numRows > this.longest) this.longest = b.numRows;
     if (readsState(this.plan.mode)) this.addState(b); else this.addRows(b);
-    this.timers?.memory?.max(this.keys.byteSize() + this.accumulators.reduce((n, a) => n + (a.byteSize?.() ?? 0), 0));
+    if (this.size > this.space) this.space = Math.max(4, 2 * this.space, this.size);
+    if (this.timers?.memory != null) this.timers.memory.max(this.oldSize());
   }
+  /** Bytes that DataFusion takes for the same groups, and for sorting them if they may have to go to disk. */
+  byteSize(sorted: boolean): number { return this.older ? this.oldSize() : this.dataSize() + (this.plan.groupBy.isGlobal ? 0 : 8 * this.longest) + (sorted ? 4 * this.size : 0); }
+  private dataSize(): number { return this.accumulators.reduce((n, a) => n + (a.byteSize?.() ?? 0), this.keys.byteSize()); }
+  /** DataFusion's older implementation takes as much again for sorting. */
+  private oldSize(): number { const n = this.dataSize(); return (this.plan.mode === 'Partial' || this.plan.clustering === 'full' ? n : 2 * n) + 8 * this.longest; }
   private addRows(b: RecordBatch): void {
     const { calls, accumulators, timers: t } = this, sets = this.group(b), ready: { readonly args: readonly Vector[]; readonly orderBy: readonly Vector[]; readonly rows: Int32Array | null }[] = [];
     const all = t?.arguments?.time(), selections = new Map<string, Int32Array | null>();
@@ -116,45 +143,102 @@ class Groups {
   /** Adds the groups that exist without any rows. */
   addEmpty(): void { if (this.size === 0) this.keys.addEmpty?.(); }
   /** A row per group, with results or state. */
-  result(asState: boolean): RecordBatch {
+  result(asState: boolean, schema: Schema = this.plan.schema): RecordBatch {
     const { size, timers: t } = this, stop = t?.emitting?.time(), columns = this.keys.columns().slice();
+    if (this.measures && !this.plan.groupBy.isGlobal) for (const c of columns) sizeFor(c, Math.max(128, room(size)));
     this.accumulators.forEach((a, i) => {
-      const one = t?.calls[i]![asState ? 'state' : 'evaluate']?.time();
-      if (asState) columns.push(...a.state!(size)); else columns.push(a.evaluate(size));
+      const one = t?.calls[i]![asState ? 'state' : 'evaluate']?.time(), own = asState ? a.state!(size) : [a.evaluate(size)];
+      if (this.measures) for (const c of own) if (widthOf(c.type) !== null && (asState || AS_KEPT.has(this.calls[i]!.expr.func.name))) sizeFor(c, this.space); else sizeExact([c]);
+      columns.push(...own);
       one?.();
     });
     stop?.();
-    return new RecordBatch(this.plan.schema, columns, size);
+    return new RecordBatch(schema, columns, size);
   }
   /** The result so far of the only group. */
   current(i: number): Scalar { return Scalar.fromVector(this.accumulators[i]!.evaluate(1), 0); }
 }
-const keysFor = (plan: AggregateExec): GroupKeys => { const { groupBy, input } = plan; return groupBy.isGlobal ? new WholeInput() : groupBy.hasGroupingSet ? new SetKeys(groupBy, input.schema) : new TableKeys(groupBy.inputs, input.schema); };
+const keysFor = ({ groupBy, from }: Step): GroupKeys => (groupBy.isGlobal ? new WholeInput() : groupBy.hasGroupingSet ? new SetKeys(groupBy, from) : new TableKeys(groupBy.inputs, from));
 
-/** Keeps all groups until the input ends. */
+/** Schema of the state of a plan's groups. */
+const stateSchema = ({ mode, groupBy, input, aggregates, inputSchema }: AggregateExec): Schema => (readsState(mode) ? input.schema : new Schema([...groupBy.fields(input.schema), ...aggregates.flatMap((a) => a.stateFields)], inputSchema.metadata));
+/** Memory for the groups of one partition, under the name of the operator that has them in DataFusion. */
+function memoryFor(plan: AggregateExec, partition: number, ctx: TaskContext): MemoryReservation {
+  const { mode, clustering, groupBy, aggregates } = plan, step = mode === 'FinalPartitioned' ? 'Final' : mode === 'SinglePartitioned' ? 'Single' : mode, hash = clustering === 'none', at = `[${partition}]`;
+  if (groupBy.isGlobal) return ctx.reserve(`AggregateStream${at}`);
+  if (!ctx.config.bool('execution.enable_migration_aggregate')) return ctx.reserve(`GroupedHashAggregateStream${at} (${aggregates.map((a) => a.name).join(', ')})`, clustering !== 'full');
+  return ctx.reserve(hash ? `${step}HashAggregateStream${at}` : `Clustered${step}AggregateStream${at}`, clustering !== 'full' || step === 'Final');
+}
+/** Where the state of a plan's groups goes when memory runs out. */
+function spillsFor(plan: AggregateExec, partition: number, ctx: TaskContext, timers: Timers | null): SpilledGroups {
+  const { groupBy, mode, clustering } = plan, groups = groupBy.outputs(), first = typeof clustering === 'string' ? [] : clustering, order = plan.equivalence.outputOrdering ?? [];
+  const keys = [...first, ...groups.map((_, i) => i).filter((i) => !first.includes(i))].map((i) => { const e = groups[i]!; return order.find((k) => k.expr.equals(e)) ?? new PhysicalSortKey(e, false, true); });
+  return new SpilledGroups(timers?.spiller ?? ctx.spiller(plan, stateSchema(plan), partition), keys, `${clustering === 'none' ? (readsState(mode) ? 'FinalHash' : 'SingleHash') : readsState(mode) ? 'ClusteredFinal' : 'ClusteredSingle'}AggregateSpill`, ctx);
+}
+/** Returns a batch in pieces and pays for it as long as it is needed, next to `held` bytes. Without the memory for that it goes as a whole. */
+function* handOver(b: RecordBatch, held: number, memory: MemoryReservation, ctx: TaskContext, timers: Timers | null): Generator<RecordBatch, void, undefined> {
+  const n = b.numRows, bytes = memory.limited ? batchSize(b.columns) : 0;
+  if (memory.limited && !memory.tryResize(held + bytes)) { memory.mustResize(held); timers?.reduction?.addRatio(n, 0); yield b; return; }
+  let left = n;
+  for (const out of splitBatch(b, ctx.batchSize)) {
+    left -= out.numRows;
+    if (left === 0) memory.shrink(bytes);
+    timers?.reduction?.addRatio(out.numRows, 0);
+    yield out;
+  }
+}
+
+/** Keeps all groups until the input ends. If memory runs out, state is returned early or goes to disk. */
 async function* hashed(plan: AggregateExec, partition: number, ctx: TaskContext): Batches {
-  const { mode, groupBy, limit } = plan, asState = returnsState(mode), timers = ctx.analyze ? new Timers(plan, partition, ctx) : null, calls = callsOf(plan);
-  const groups = new Groups(plan, calls, keysFor(plan), ctx, asState, timers), probe = mode === 'Partial' && !groupBy.isGlobal && !groupBy.hasGroupingSet ? new Probe(ctx) : null, bounds = boundsFor(plan, ctx);
-  const input = plan.input.execute(partition, ctx);
+  const { mode, groupBy, limit } = plan, step = stepOf(plan), asState = returnsState(mode), timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null, calls = callsOf(plan);
+  const probe = mode === 'Partial' && !groupBy.isGlobal && !groupBy.hasGroupingSet ? new Probe(ctx) : null, bounds = boundsFor(plan, ctx), input = plan.input.execute(partition, ctx);
+  const memory = memoryFor(plan, partition, ctx), { limited } = memory, spills = limited && !asState && !groupBy.isGlobal ? spillsFor(plan, partition, ctx, timers) : null;
+  const fresh = (): Groups => new Groups(step, calls, keysFor(step), ctx, asState || limited, timers), size = (g: Groups): number => g.byteSize(spills !== null);
   try {
-    let skipping = false;
+    let groups = fresh(), skipping = false;
+    if (limited) memory.mustGrow(size(groups));
     for (let r = await input.next(); r.done !== true; r = await input.next()) {
       const b = r.value;
       if (b.numRows === 0) continue;
       timers?.reduction?.addRatio(0, b.numRows);
       groups.add(b);
       bounds?.tighten(groups);
-      if (limit !== null && groups.size >= limit.limit) break;
+      if (limit !== null && groups.size >= limit.limit && spills?.any !== true) break;
       if (probe?.isPointless(b.numRows, groups.size) === true) { skipping = true; break; }
+      if (limited && !memory.tryResize(size(groups))) {
+        if (groupBy.isGlobal) memory.mustResize(size(groups));
+        const state = groups.result(true, spills?.schema);
+        groups = fresh();
+        groups.keys.most = 0;
+        if (spills === null) { timers?.early?.add(1); yield* handOver(state, size(groups), memory, ctx, timers); } else { await spills.add(state); memory.mustResize(size(groups)); }
+      }
       await ctx.breathe();
     }
     if (!skipping) await input.return();
+    if (spills?.any === true) {
+      await spills.add(groups.result(true, spills.schema));
+      groups = fresh();
+      memory.free();
+      yield* replay(plan, spills, partition, ctx, timers);
+      return;
+    }
     if (!readsState(mode)) groups.addEmpty();
-    for (const out of splitBatch(groups.result(asState), ctx.batchSize)) { timers?.reduction?.addRatio(out.numRows, 0); yield out; }
+    const all = groups.result(asState);
+    if (limited && !groupBy.isGlobal && !memory.tryResize(batchSize(all.columns))) {
+      if (!asState) memory.free();
+      if (spills !== null && readsState(mode)) { yield* spills.throughDisk(splitBatch(all, ctx.batchSize), all.schema); return; }
+    }
+    for (const out of splitBatch(all, ctx.batchSize)) { timers?.reduction?.addRatio(out.numRows, 0); yield out; }
+    memory.free();
     if (!skipping) return;
     // Hardly any rows share a group, so the rest goes on as it is. The final step brings groups together.
     for await (const b of input) { if (b.numRows > 0) { timers?.skipped?.add(b.numRows); yield asGroups(plan, calls, b, ctx, timers); } }
-  } finally { await input.return(); }
+  } finally { memory.close(); await spills?.remove(); await input.return(); }
+}
+/** Merges state that went to disk. It is in order there, so that groups can be finished one after the other. */
+async function* replay(plan: AggregateExec, spills: SpilledGroups, partition: number, ctx: TaskContext, timers: Timers | null): Batches {
+  const merging = memoryFor(plan, partition, ctx), memory = memoryFor(plan, partition, ctx);
+  try { yield* inRuns({ mode: 'Final', groupBy: plan.groupBy.asFinal(), clustering: 'full', limit: null, schema: plan.schema, from: spills.schema }, spills.merged(merging), callsOf(plan), ctx, timers, memory, null); } finally { merging.close(); memory.close(); }
 }
 /** State with a group for every row. */
 function asGroups(plan: AggregateExec, calls: readonly Call[], b: RecordBatch, ctx: TaskContext, timers: Timers | null): RecordBatch {
@@ -184,10 +268,13 @@ class Probe {
 class Bounds {
   private readonly plan: AggregateExec;
   private readonly values: Scalar[];
+  /** The first bounds count as new even if there are none yet. */
+  private fresh = true;
   constructor(plan: AggregateExec) { this.plan = plan; this.values = plan.aggregates.map((a) => new Scalar(a.field.type, null)); }
   tighten(groups: Groups): void {
     const { values, plan: { aggregates } } = this;
-    let changed = false;
+    let changed = this.fresh;
+    this.fresh = false;
     aggregates.forEach((a, i) => {
       const now = groups.current(i), old = values[i]!;
       if (now.isNull || (!old.isNull && !(cmpRaw(valueType(now.type), now.value, old.value) * (a.descending! ? 1 : -1) > 0))) return;
@@ -199,30 +286,65 @@ class Bounds {
 }
 const boundsFor = (plan: AggregateExec, ctx: TaskContext): Bounds | null => (plan.dynamicFilters().length > 0 && ctx.config.bool('optimizer.enable_aggregate_dynamic_filter_pushdown') ? ctx.shared(plan, () => new Bounds(plan)) : null);
 
-/** Returns groups as soon as the input has moved on to others. */
+/** For input in which rows of a group are next to each other, or at least those that agree on some of the keys. */
 async function* clustered(plan: AggregateExec, partition: number, ctx: TaskContext): Batches {
-  const { mode, groupBy, clustering, limit, input } = plan, asState = returnsState(mode), timers = ctx.analyze ? new Timers(plan, partition, ctx) : null, calls = callsOf(plan);
+  const { mode, clustering, input } = plan, timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null, memory = memoryFor(plan, partition, ctx);
   if (mode === 'PartialReduce') throw internalErr('PartialReduce aggregation must use GroupClusteringMode::None');
-  const prefix = clustering === 'full' ? groupBy.inputs : (clustering as readonly number[]).map((i) => groupBy.inputs[i]!), runs = new RunTracker(prefix);
-  const fresh = (): Groups => new Groups(plan, calls, clustering === 'full' ? new RunKeys(groupBy.inputs) : keysFor(plan), ctx, asState, timers);
-  let open = fresh(), found = 0;
-  const finish = function* (): Generator<RecordBatch, void, undefined> {
-    if (open.size === 0) return;
-    found += open.size;
-    for (const out of splitBatch(open.result(asState), ctx.batchSize)) { timers?.reduction?.addRatio(out.numRows, 0); yield out; }
-    open = fresh();
-  };
-  for await (const b of input.execute(partition, ctx)) {
+  const spills = memory.limited && !returnsState(mode) && clustering !== 'full' ? spillsFor(plan, partition, ctx, timers) : null;
+  try {
+    yield* inRuns(stepOf(plan), input.execute(partition, ctx), callsOf(plan), ctx, timers, memory, spills);
+    if (spills?.any === true) yield* replay(plan, spills, partition, ctx, timers);
+  } finally { memory.close(); await spills?.remove(); }
+}
+/** Returns groups as soon as the input has moved on to others. If any had to go to disk, all groups after them do so, too. */
+async function* inRuns(step: Step, input: Batches, calls: readonly Call[], ctx: TaskContext, timers: Timers | null, memory: MemoryReservation, spills: SpilledGroups | null): Batches {
+  const { mode, groupBy, clustering, limit, from } = step, asState = returnsState(mode), { limited } = memory, prefix = typeof clustering === 'string' ? groupBy.inputs : clustering.map((i) => groupBy.inputs[i]!), runs = new RunTracker(prefix);
+  const fresh = (): Groups => new Groups(step, calls, clustering === 'full' ? new RunKeys(groupBy.inputs, from) : keysFor(step), ctx, asState || limited, timers), size = (g: Groups): number => g.byteSize(spills !== null);
+  let open = fresh(), done: Groups | null = null, found = 0;
+  const empty = limited ? size(open) : 0;
+  if (limited) memory.mustGrow(empty);
+  for await (const b of input) {
     if (b.numRows === 0) continue;
     timers?.reduction?.addRatio(0, b.numRows);
-    const stop = timers?.groupIds?.time(), cut = runs.lastStart(b);
-    stop?.();
-    if (cut > 0) open.add(b.slice(0, cut));
-    if (cut >= 0) { yield* finish(); open.add(b.slice(cut)); } else open.add(b);
-    if (limit !== null && found + open.size >= limit.limit) break;
+    if (spills?.any === true) open.add(b);
+    else {
+      const stop = timers?.groupIds?.time(), cut = runs.lastStart(b);
+      stop?.();
+      if (cut > 0) open.add(b.slice(0, cut));
+      if (cut >= 0 && open.size > 0) { done = open; open = fresh(); }
+      open.add(cut > 0 ? b.slice(cut) : b);
+    }
+    if (limited) {
+      const bytes = size(open) + (done === null ? 0 : size(done) - empty);
+      if (!memory.tryResize(bytes)) {
+        if (spills !== null) {
+          const state: RecordBatch[] = [...(done === null ? [] : [done]), open].map((g) => g.result(true, spills.schema));
+          done = null;
+          open = fresh();
+          open.keys.most = 0;
+          await spills.add(concatBatches(spills.schema, state));
+          memory.mustResize(size(open));
+        } else if (asState && clustering !== 'full') {
+          // State of a group may come in several parts, so everything can go.
+          if (done !== null) { found += done.size; yield* handOver(done.result(true), size(open), memory, ctx, timers); }
+          done = open;
+          open = fresh();
+          open.keys.most = 0;
+        } else if (done === null) memory.mustResize(bytes);
+      }
+    }
+    if (done !== null) {
+      const out: RecordBatch = done.result(asState);
+      found += done.size;
+      if (open.keys.most !== 0) open.keys.most = Math.max(done.keys.most ?? 0, done.size + open.size);
+      done = null;
+      yield* handOver(out, limited ? size(open) : 0, memory, ctx, timers);
+    }
+    if (limit !== null && found + open.size >= limit.limit && spills?.any !== true) break;
     await ctx.breathe();
   }
-  yield* finish();
+  if (spills?.any === true) { await spills.add(open.result(true, spills.schema)); memory.free(); return; }
+  if (open.size > 0) yield* handOver(open.result(asState), 0, memory, ctx, timers);
 }
 
 /**
@@ -231,9 +353,9 @@ async function* clustered(plan: AggregateExec, partition: number, ctx: TaskConte
  */
 function partialBelow(plan: AggregateExec, ctx: TaskContext): AggregateExec | null {
   const { mode, groupBy, input, limit, clustering } = plan;
-  if ((mode !== 'Final' && mode !== 'FinalPartitioned') || ctx.analyze || clustering !== 'none') return null;
+  if ((mode !== 'Final' && mode !== 'FinalPartitioned') || ctx.measures || clustering !== 'none') return null;
   const partial = mode === 'Final' ? (input instanceof CoalescePartitionsExec && input.fetch === null ? input.input : null) : input instanceof RepartitionExec && input.to.kind === 'hash' && sameKeys(input.to.exprs, groupBy.inputs) ? input.input : null;
-  if (!isStep(partial) || !plan.completes(partial) || partial.limit?.kind === 'top' || (partial.limit !== null) !== (limit !== null) || partial.aggregates.length !== plan.aggregates.length || partial.aggregates.some((a) => a.roundsWhenMerged || (a.preordered && partial.input.partitioning.count > 1))) return null;
+  if (!isStep(partial) || !plan.completes(partial) || partial.limit?.kind === 'top' || (partial.limit !== null) !== (limit !== null) || partial.aggregates.length !== plan.aggregates.length || partial.aggregates.some((a) => a.roundsWhenMerged || (a.trustsOrder && partial.input.partitioning.count > 1))) return null;
   return groupBy.isGlobal && !partial.aggregates.some((a) => a.hasLargeState) ? null : partial;
 }
 const isStep = (p: ExecutionPlan | null): p is AggregateExec => p?.name === 'AggregateExec';
@@ -244,7 +366,7 @@ async function* bothSteps(plan: AggregateExec, partial: AggregateExec, partition
 }
 /** Groups the rows of all partitions. Returns a function that gives each partition the groups that belong there. */
 async function computeAll(plan: AggregateExec, partial: AggregateExec, ctx: TaskContext): Promise<(partition: number) => Iterable<RecordBatch>> {
-  const groups = new Groups(partial, callsOf(partial), keysFor(partial), ctx, false, null), limit = plan.limit?.limit ?? Infinity, count = plan.partitioning.count;
+  const step = stepOf(partial), groups = new Groups(step, callsOf(partial), keysFor(step), ctx, false, null), limit = plan.limit?.limit ?? Infinity, count = plan.partitioning.count;
   let over = false;
   ctx.atEnd(() => { over = true; });
   for await (const b of mergePartitions(partial.input, ctx)) {

@@ -36,14 +36,18 @@ export class Coalescer {
   private add(b: RecordBatch): void { this.waiting.push(b); this.rows += b.numRows; }
   private flush(): void {
     if (this.rows === 0) return;
-    const b = concatBatches(this.schema, this.waiting);
-    if (this.waiting.length > 1) for (const c of b.columns) sizeFor(c, this.size);
+    let b = concatBatches(this.schema, this.waiting);
+    // The columns of a single batch may belong to somebody else, whose size must not change.
+    if (this.waiting.length === 1) b = new RecordBatch(b.schema, b.columns.map((c) => c.withValidity(c.validity)), b.numRows);
+    for (const c of b.columns) sizeFor(c, this.size);
     this.ready.push(b);
     this.waiting = [];
     this.rows = 0;
   }
   finish(): void { this.flush(); }
   take(): RecordBatch | null { return this.ready.shift() ?? null; }
+  /** Everything that is ready. */
+  *drain(): Generator<RecordBatch, void, undefined> { for (let b = this.take(); b !== null; b = this.take()) yield b; }
 }
 
 /** Splits a large batch into batches of at most `size` rows. */
@@ -93,7 +97,7 @@ export class Channel<T> {
     } finally { this.abandon(); }
   }
 }
-const ROWWISE = new Set(['ProjectionExec', 'FilterExec', 'SortExec', 'CooperativeExec']);
+const ROWWISE = new Set(['ProjectionExec', 'FilterExec', 'SortExec', 'SortExec(TopK)', 'CooperativeExec']);
 /** Lets an aggregation below know that it does not matter which partition a group ends up in. */
 export function mixPartitions(p: ExecutionPlan, ctx: TaskContext): void {
   while (ROWWISE.has(p.name) || (p as AggregateExec).mode === 'Partial') p = p.children[0]!;

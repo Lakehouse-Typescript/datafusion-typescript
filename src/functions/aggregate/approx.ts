@@ -1,6 +1,7 @@
 /* approx_distinct. Ported from Apache DataFusion (Apache-2.0). */
 import { DataType as D, Field, type DataType, typeToString, valueType } from '../../arrow/datatype.ts';
 import { PairTable } from '../../arrow/intern.ts';
+import { room } from '../../arrow/size.ts';
 import { Scalar, Vector, storageOf } from '../../arrow/vector.ts';
 import { sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateFunction } from '../types.ts';
@@ -126,7 +127,7 @@ class Sketches implements Accumulator {
     }
     this.add(Int32Array.from(reg), Uint8Array.from(rho), Int32Array.from(g), null);
   }
-  byteSize(): number { return this.table.size * 24 + this.full.reduce((s, r) => s + (r === null ? 8 : M), 0); }
+  byteSize(): number { return this.full.reduce((s, r, g) => s + (this.used[g]! > 256 || (r !== null && this.used[g] === 0) ? M : room(this.used[g]!) * 8), room(this.full.length) * 24); }
 }
 
 /** Types with few possible values are counted exactly. */
@@ -156,7 +157,7 @@ class SmallDistinct implements Accumulator {
     for (let i = 0; i < v.length; i++) for (let j = o[i]!; j < o[i + 1]!; j++) { rows.push(j); g.push(groups[i]!); }
     this.update([v.children[0]!.take(Int32Array.from(rows))], Int32Array.from(g), numGroups);
   }
-  byteSize(): number { return this.table.size * 24 + this.cnt.byteLength; }
+  byteSize(): number { return room(this.table.size) * 16 + this.cnt.length * 160; }
 }
 const isSmall = (t: DataType): boolean => t.kind === 'Boolean' || t.kind === 'Int8' || t.kind === 'UInt8' || t.kind === 'Int16' || t.kind === 'UInt16';
 

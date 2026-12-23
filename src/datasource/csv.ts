@@ -541,7 +541,7 @@ export class CsvWriter {
       const type = c.type;
       if (isNested(valueType(type))) throw csvErr(`Nested type ${typeToString(type)} is not supported in CSV`);
       const f = formatter(type, format), text = trim !== null && isString(type), nul = this.cell(text ? trim!(format.null) : format.null);
-      const value = (v: Raw): string => (v === null ? nul : this.cell(text ? trim!(f(v)) : f(v)));
+      const safe = this.style === 'Necessary' && this.bare(type), value = (v: Raw): string => (v === null ? nul : safe ? f(v) : this.cell(text ? trim!(f(v)) : f(v)));
       const out = new Array<string>(n);
       let i = 0;
       try {
@@ -552,11 +552,19 @@ export class CsvWriter {
       } catch (e) { throw csvErr(`Error processing row ${i + 1}, col ${k + 1}: ${(e as Error).message.replace(/^Arrow error: /, '')}`); }
       return out;
     });
-    const lines = new Array<string>(n + 1);
-    lines[0] = head;
-    const cells = new Array<string>(columns.length);
-    for (let i = 0; i < n; i++) { for (let k = 0; k < cells.length; k++) cells[k] = columns[k]![i]!; lines[i + 1] = this.record(cells); }
-    return Buffer.from(lines.join(''));
+    const { delimiter } = this, first = columns[0] ?? [], width = columns.length;
+    let lines = head;
+    if (width < 2) for (let i = 0; i < n; i++) lines += this.record(columns.map((c) => c[i]!));
+    else for (let i = 0; i < n; i++) { let line = first[i]!; for (let k = 1; k < width; k++) line += delimiter + columns[k]![i]!; lines += line + '\n'; }
+    return Buffer.from(lines);
+  }
+  /** Whether values of a type never need quotes. */
+  private bare(t: DataType): boolean {
+    const { delimiter, quote, format: f } = this;
+    switch (valueType(t).kind) {
+      case 'Utf8': case 'LargeUtf8': case 'Utf8View': case 'Interval': case 'Duration': return false;
+      default: return !/[\w.:+-]/.test(delimiter + quote) && f.dateFormat === null && f.datetimeFormat === null && f.timestampFormat === null && f.timestampTzFormat === null && f.timeFormat === null;
+    }
   }
   /** The header, when nothing was written before. */
   finish(): Uint8Array { return Buffer.from(this.head()); }

@@ -6,7 +6,8 @@ import { sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { execErr, internalErr } from '../../util/errors.ts';
 import { cls, perKey } from '../../util/specialize.ts';
-import { doc, fit, fitWith, fromDoubles, whereNonZero } from './state.ts';
+import { room, widthOf } from '../../arrow/size.ts';
+import { ObjectBytes, doc, fit, fitWith, fromDoubles, whereNonZero } from './state.ts';
 
 /** Orders values the way MIN and MAX do: -0.0 before 0.0, NaN last, nulls last inside lists and ignored inside structs. */
 function order(t: DataType, a: Raw, b: Raw): number {
@@ -68,6 +69,7 @@ class NumberExtreme implements Accumulator {
   private m: Float64Array = new Float64Array(0);
   private seen = new Uint8Array(0);
   private big: BigData | null = null;
+  private readonly bytes = new ObjectBytes();
   constructor(type: DataType, max: boolean) { this.type = type; this.max = max; }
   private resize(n: number): void {
     this.seen = fit(this.seen, n);
@@ -76,6 +78,7 @@ class NumberExtreme implements Accumulator {
   }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
     const v = args[0]!.plain(), valid = v.nullCount === 0 ? null : v.validity, wide = storageOf(this.type) === 'wide';
+    if (this.type.kind === 'Boolean') this.bytes.note(v.length, numGroups);
     if (wide && !(v.data instanceof Float64Array) && this.big === null) {
       const big = allocBig(this.type, numGroups);
       for (let i = 0; i < this.seen.length && i < numGroups; i++) if (this.seen[i] !== 0) big[i] = BigInt(this.m[i]!);
@@ -95,7 +98,8 @@ class NumberExtreme implements Accumulator {
     return v;
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.m.byteLength + this.seen.byteLength + (this.big === null ? 0 : this.big.length * 16); }
+  /** Only booleans have no width: DataFusion has an object per group for them. */
+  byteSize(): number { const { bytes, seen, type } = this; return bytes.groups > 0 ? bytes.of(88) : seen.length * widthOf(type)!; }
 }
 
 /** Characters that JavaScript's `<` may order differently from UTF-8 bytes, though only when compared with one another. */
@@ -106,11 +110,14 @@ class StringExtreme implements Accumulator {
   private readonly best: (string | null)[] = [];
   /** Some kept value has such a character, so `<` is not enough. */
   private odd = false;
+  /** Length of all kept values. */
+  private chars = 0;
   constructor(type: DataType, max: boolean) { this.type = type; this.max = max; }
   private resize(n: number): void { while (this.best.length < n) this.best.push(null); }
   private offer(g: number, s: string): void {
     const b = this.best[g]!;
     if (b !== null && (this.odd ? (this.max ? cmpStr(s, b) <= 0 : cmpStr(s, b) >= 0) : this.max ? s <= b : s >= b)) return;
+    this.chars += b === null ? s.length : s.length - b.length;
     this.best[g] = s;
     if (!this.odd && ODD.test(s)) this.odd = true;
   }
@@ -138,7 +145,7 @@ class StringExtreme implements Accumulator {
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.update(state, groups, numGroups); }
   evaluate(numGroups: number): Vector { this.resize(numGroups); return Vector.from(this.type, this.best.slice(0, numGroups)); }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.best.length * 32; }
+  byteSize(): number { return room(this.best.length) * 24 + this.chars; }
 }
 
 /** Binary, intervals, lists and structs. */
@@ -161,7 +168,7 @@ class RawExtreme implements Accumulator {
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.update(state, groups, numGroups); }
   evaluate(numGroups: number): Vector { this.resize(numGroups); return Vector.from(this.type, this.best.slice(0, numGroups)); }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.best.length * 64; }
+  byteSize(): number { return this.best.length * 96; }
 }
 
 /** The values of a sliding frame that can still become the extreme, best first. */

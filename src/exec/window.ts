@@ -59,6 +59,7 @@ const inOrder = (n: number): number[] => Array.from({ length: n }, (_, i) => i);
 /** Computes window functions that need to see complete partitions. */
 export class WindowAggExec extends WindowExec {
   readonly name = 'WindowAggExec';
+  readonly atOnce = true;
   constructor(calls: readonly WindowCallExpr[], input: ExecutionPlan, canRepartition: boolean) { super(calls, input, canRepartition, input.equivalence.longestPermutation(calls[0]!.partitionBy).indices); }
   withChildren(c: readonly ExecutionPlan[]): ExecutionPlan { return new WindowAggExec(this.calls, c[0]!, true); }
   protected computeProperties(): PlanProperties { return this.windowProperties('final'); }
@@ -73,6 +74,7 @@ export class WindowAggExec extends WindowExec {
 /** Computes window functions as rows come in, keeping only the rows that later results can need. */
 export class BoundedWindowAggExec extends WindowExec {
   readonly name = 'BoundedWindowAggExec';
+  readonly atOnce = false;
   readonly mode: InputOrderMode;
   constructor(calls: readonly WindowCallExpr[], input: ExecutionPlan, mode: InputOrderMode, canRepartition: boolean) {
     const { partitionBy } = calls[0]!, n = partitionBy.length, found = mode === 'Sorted' ? input.equivalence.longestPermutation(partitionBy).indices : [];

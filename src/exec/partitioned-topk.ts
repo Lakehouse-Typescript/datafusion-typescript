@@ -3,6 +3,7 @@
 import { RecordBatch } from '../arrow/batch.ts';
 import { DataType as D, type Field, Schema, valueType } from '../arrow/datatype.ts';
 import { KeyTable } from '../arrow/intern.ts';
+import { batchBytes, rowBytes, sizeExact } from '../arrow/size.ts';
 import { sortIndices } from '../arrow/sort.ts';
 import { type Raw, Vector } from '../arrow/vector.ts';
 import type { Ordering } from '../physical/equivalence.ts';
@@ -11,10 +12,12 @@ import { Column, type PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts'
 import type { InputDistributions } from '../physical/partitioning.ts';
 import { type DisplayFormat, ExecutionPlan, PlanProperties, type TaskContext } from '../physical/plan.ts';
 import { MaxHeap } from '../util/heap.ts';
-import { sortNumbers } from './merge.ts';
-import { type RawOrder, compareRows, gatherRows, rawOrder } from './topk.ts';
+import type { MemoryReservation } from './memory.ts';
+import { type RawOrder, compareRows, gatherRows, keySpace, rawOrder, sortNumbers } from './topk.ts';
 
 export type RankingFunction = 'row_number' | 'rank' | 'dense_rank';
+/** What errors about memory call this operator. */
+const CONSUMER: Record<RankingFunction, string> = { row_number: 'PartitionedTopK', rank: 'PartitionedTopKRank', dense_rank: 'PartitionedTopKDenseRank' };
 
 /** Keeps the rows whose rank within their partition is at most `limit`. */
 export class PartitionedTopKExec extends ExecutionPlan {
@@ -54,9 +57,12 @@ export class PartitionedTopKExec extends ExecutionPlan {
   override inputDistribution(): InputDistributions { return { each: [{ keys: this.keys.slice(0, this.partitionKeys).map((k) => k.expr) }] }; }
   override expressions(): readonly PhysicalExpr[] { return this.keys.map((k) => k.expr); }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-    const top = new Tops(this, ctx.analyze ? ctx.metrics(this).count('row_replacements', partition) : null);
-    for await (const b of this.input.execute(partition, ctx)) { if (b.numRows > 0) top.insert(b); const p = ctx.breathe(); if (p !== undefined) await p; }
-    yield* top.finish(ctx.batchSize);
+    const memory = ctx.reserve(`${CONSUMER[this.func]}[${partition}]`);
+    try {
+      const top = new Tops(this, ctx.analyze ? ctx.metrics(this).count('row_replacements', partition, { category: 'rows' }) : null, memory, ctx.batchSize);
+      for await (const b of this.input.execute(partition, ctx)) { if (b.numRows > 0) top.insert(b); const p = ctx.breathe(); if (p !== undefined) await p; }
+      for (const b of top.finish(ctx.batchSize)) { if (ctx.measures) sizeExact(b.columns); yield b; }
+    } finally { memory.close(); }
   }
 }
 /** Rows kept from one input batch. */
@@ -83,10 +89,17 @@ class Tops {
   private worst = new Float64Array(64).fill(Infinity);
   private live = 0;
   private stored = 0;
-  constructor(plan: PartitionedTopKExec, counter: { add(n: number): void } | null) {
+  private readonly memory: MemoryReservation;
+  private readonly batchSize: number;
+  /** Bytes of the stored rows, and of the keys of a batch. Both are only known with a memory limit. */
+  private storedBytes = 0;
+  private keySpace = 0;
+  constructor(plan: PartitionedTopKExec, counter: { add(n: number): void } | null, memory: MemoryReservation, batchSize: number) {
     const s = plan.input.schema, { keys, partitionKeys: k } = plan;
     this.plan = plan;
     this.counter = counter;
+    this.memory = memory;
+    this.batchSize = batchSize;
     this.by = keys.slice(0, k);
     this.order = keys.slice(k);
     this.orders = this.order.map((o) => rawOrder(o, o.expr.typeOf(s)));
@@ -98,7 +111,7 @@ class Tops {
     return (this.tops[id] ??= { heap: new MaxHeap<Slot>((a, b) => compare(a.keys, b.keys)), ties: [], peers: new MaxHeap<Peers>((a, b) => compare(a.keys, b.keys)) });
   }
   insert(batch: RecordBatch): void {
-    const { order, by, plan } = this, n = batch.numRows, s = plan.input.schema, ids = this.partitions.intern(by.map((k) => k.expr.column(batch)), n), columns = order.map((k) => k.expr.column(batch));
+    const { order, by, plan } = this, n = batch.numRows, s = plan.input.schema, groups = by.map((k) => k.expr.column(batch)), ids = this.partitions.intern(groups, n), columns = order.map((k) => k.expr.column(batch));
     const first = sortNumbers(columns[0]!, order[0]!, valueType(order[0]!.expr.typeOf(s))), rows: number[] = [], from: Kept = { batch }, add = plan.func === 'row_number' ? this.addRow : plan.func === 'rank' ? this.addRanked : this.addPeer;
     if (this.partitions.size > this.worst.length) { const w = new Float64Array(Math.max(this.partitions.size, 2 * this.worst.length)).fill(Infinity); w.set(this.worst); this.worst = w; }
     const { worst } = this;
@@ -114,7 +127,14 @@ class Tops {
       if (first !== null) { const w = this.worstOf(top); if (w !== null) worst[id] = w === slot.keys ? first[i]! : this.numberOf(w[0]!); }
     }
     if (changed > 0) this.counter?.add(changed);
-    if (rows.length > 0) { from.batch = batch.take(Int32Array.from(rows)); this.stored += rows.length; this.compact(); }
+    if (rows.length > 0) { from.batch = batch.take(Int32Array.from(rows)); this.stored += rows.length; if (this.memory.limited) this.storedBytes += batchBytes(from.batch.columns); this.compact(); }
+    if (this.memory.limited) this.reserve(groups, columns, n);
+  }
+  /** Pays for the stored rows, and for the keys of the partitions and of the rows wanted. */
+  private reserve(groups: readonly Vector[], columns: readonly Vector[], n: number): void {
+    const keyBytes = (c: readonly Vector[]): number => rowBytes(c, n) / n - 8, { batchSize } = this;
+    this.keySpace = Math.max(this.keySpace, keySpace(groups, n, batchSize) + keySpace(columns, n, batchSize));
+    this.memory.mustResize(Math.round(1000 + this.keySpace + this.storedBytes + this.partitions.size * (72 + keyBytes(groups)) + this.live * (32 + keyBytes(columns))));
   }
   private numberOf(x: Raw): number { return typeof x === 'number' ? (this.order[0]!.descending ? -x : x) : Infinity; }
   private worstOf(t: Top): readonly Raw[] | null {
@@ -157,6 +177,7 @@ class Tops {
     const all = [...this.slots()], from: Kept = { batch: gatherRows(this.plan.input.schema, all.map((s) => s.from.batch), all.map((s) => s.index)) };
     all.forEach((s, i) => { s.from = from; s.index = i; });
     this.stored = all.length;
+    if (this.memory.limited) this.storedBytes = batchBytes(from.batch.columns);
   }
   /** The rows of a partition in order, each with its rank. */
   private *ranked({ heap, ties, peers }: Top): Generator<[Slot, number]> {

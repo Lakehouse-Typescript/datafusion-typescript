@@ -3,7 +3,7 @@
 import type { Schema } from '../../arrow/datatype.ts';
 import { typeEquals, valueType } from '../../arrow/datatype.ts';
 import { cmpScalar } from '../../arrow/scalar.ts';
-import type { Scalar } from '../../arrow/vector.ts';
+import { Scalar } from '../../arrow/vector.ts';
 import { type Ordering, ordering } from '../../physical/equivalence.ts';
 import { Column, PhysicalSortKey } from '../../physical/expr.ts';
 import type { SessionState } from '../../physical/plan.ts';
@@ -62,7 +62,7 @@ export async function openTableFile(state: SessionState, store: FileStore, file:
   } catch (e) { await source.close?.(); throw e instanceof DataFusionError ? e : new DataFusionError('PARQUET', `Invalid Parquet file. ${(e as Error).message}`); }
 }
 
-/** The best bound of all row groups. Null if a row group that has values does not say. */
+/** The best bound of all row groups: a null value if there are only nulls, and null if a row group that has values does not say. */
 function bound(f: ParquetFile, leaf: number, max: boolean): Precision<Scalar> {
   let best: Scalar | null = null, exact = 0, exactBest = false;
   for (const rg of f.rowGroups) {
@@ -72,7 +72,7 @@ function bound(f: ParquetFile, leaf: number, max: boolean): Precision<Scalar> {
     const c = best === null ? 1 : (cmpScalar(v, best) ?? 0) * (max ? 1 : -1);
     if (c > 0) { best = v; exactBest = sure; } else if (c === 0) exactBest ||= sure;
   }
-  return best === null ? null : { value: best, exact: exact === f.rowGroups.length || exactBest };
+  return best === null ? roughly(Scalar.null(f.leafType(leaf))) : { value: best, exact: exact === f.rowGroups.length || exactBest };
 }
 /** Row groups that must know a column's distinct values for the largest number to count. */
 const ENOUGH = 0.75;

@@ -1,7 +1,8 @@
 // Ported from Apache DataFusion's physical-plan/sorts/merge.rs and sort_preserving_merge.rs (Apache-2.0).
 /* Merging streams that are each sorted already. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
-import { type DataType, type Schema, isFloat, valueType } from '../arrow/datatype.ts';
+import { type DataType, type Schema, valueType } from '../arrow/datatype.ts';
+import { batchBytes, rowBytes, sizeExact } from '../arrow/size.ts';
 import type { Vector } from '../arrow/vector.ts';
 import { internalErr } from '../util/errors.ts';
 import { type Ordering, type OrderingRequirements, hardRequirement, orderingText } from '../physical/equivalence.ts';
@@ -11,20 +12,11 @@ import { type Cardinality, type DisplayFormat, ExecutionPlan, type LimitBehavior
 import { type Statistics, type StatisticsOf, limitStatistics } from '../physical/statistics.ts';
 import { mixPartitions } from './batches.ts';
 import { limited } from './limit.ts';
+import type { MemoryReservation } from './memory.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
 import { keysThroughProjection } from './sort.ts';
-import { type RawOrder, numbersOf, rawOrder } from './topk.ts';
+import { type RawOrder, rawOrder, sortNumbers } from './topk.ts';
 
-/** Numbers that sort in ascending order like the values of a key do, or null if there are none. */
-export function sortNumbers(v: Vector, k: PhysicalSortKey, type: DataType): Float64Array | null {
-  const d = numbersOf(v), n = v.length, valid = v.validity, float = isFloat(type);
-  if (d === null) return null;
-  if (float) for (let i = 0; i < n; i++) { const x = d[i]!; if (x !== x || (x === 0 && Object.is(x, -0)) || (valid !== null && (x === Infinity || x === -Infinity))) return null; }
-  if (valid === null && !k.descending && d instanceof Float64Array) return d;
-  const out = new Float64Array(n), sign = k.descending ? -1 : 1, ofNull = k.nullsFirst ? -Infinity : Infinity;
-  for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? ofNull : sign * d[i]!;
-  return out;
-}
 /** A batch of one input, with its sort keys and the row to read next. */
 class Head {
   readonly batch: RecordBatch;
@@ -33,10 +25,19 @@ class Head {
   at = 0;
   /** First row that is not in an earlier output batch. */
   from = 0;
+  /** Memory for the batch, and for its keys while they are compared. */
+  bytes = 0;
+  keyBytes = 0;
   constructor(batch: RecordBatch, keys: readonly PhysicalSortKey[], types: readonly DataType[]) {
     this.batch = batch;
     this.columns = keys.map((k) => k.expr.column(batch));
     this.numbers = this.columns.map((c, i) => sortNumbers(c, keys[i]!, types[i]!));
+  }
+  reserve(m: MemoryReservation): void {
+    const { batch, columns } = this, bytes = batchBytes(batch.columns), keyBytes = columns.length === 1 ? batchBytes(columns) : rowBytes(columns, batch.numRows);
+    m.mustGrow(bytes + keyBytes);
+    this.bytes = bytes;
+    this.keyBytes = keyBytes;
   }
 }
 /**
@@ -120,8 +121,9 @@ class Gatherer {
   private readonly row: Int32Array;
   private readonly last: (Head | null)[];
   private readonly slot: Int32Array;
+  private readonly memory: MemoryReservation | null;
   size = 0;
-  constructor(schema: Schema, capacity: number, inputs: number) { this.schema = schema; this.source = new Int32Array(capacity); this.row = new Int32Array(capacity); this.last = new Array<Head | null>(inputs).fill(null); this.slot = new Int32Array(inputs); }
+  constructor(schema: Schema, capacity: number, inputs: number, memory: MemoryReservation | null) { this.schema = schema; this.memory = memory; this.source = new Int32Array(capacity); this.row = new Int32Array(capacity); this.last = new Array<Head | null>(inputs).fill(null); this.slot = new Int32Array(inputs); }
   push(input: number, h: Head): void {
     if (this.last[input] !== h) { this.last[input] = h; this.slot[input] = this.heads.length; this.heads.push(h); }
     this.source[this.size] = this.slot[input]!;
@@ -138,7 +140,7 @@ class Gatherer {
       for (let i = 0; i < size; i++) order[i] = row[i]! + shift[source[i]!]!;
       out = concatBatches(this.schema, parts).take(order);
     }
-    heads.forEach((h, i) => { h.from += counts[i]!; });
+    heads.forEach((h, i) => { h.from += counts[i]!; if (h.from === h.batch.numRows) this.memory?.shrink(h.bytes); });
     this.heads = [];
     this.last.fill(null);
     this.size = 0;
@@ -150,30 +152,48 @@ export interface MergeOptions {
   readonly fetch?: number | null;
   /** Takes turns between inputs that offer equal rows, instead of emptying the first one first. */
   readonly fair?: boolean;
+  /** Rows per output batch. */
+  readonly batchSize?: number;
+  /** Ends an output batch early once it has about this many bytes. */
+  readonly maxBytes?: number | null;
+  /** Pays for the batches that are being merged, and is empty afterwards. */
+  readonly memory?: MemoryReservation | null;
 }
 /** Merges sorted streams into one, reading a batch of each at a time. */
-export async function* mergeSorted(inputs: readonly AsyncGenerator<RecordBatch, void, undefined>[], keys: readonly PhysicalSortKey[], schema: Schema, ctx: TaskContext, { fetch = null, fair = true }: MergeOptions): AsyncGenerator<RecordBatch, void, undefined> {
+export async function* mergeSorted(inputs: readonly AsyncGenerator<RecordBatch, void, undefined>[], keys: readonly PhysicalSortKey[], schema: Schema, ctx: TaskContext, { fetch = null, fair = true, batchSize = ctx.batchSize, maxBytes = null, memory: m = null }: MergeOptions): AsyncGenerator<RecordBatch, void, undefined> {
+  const memory = m?.limited === true ? m : null;
   try {
     if (inputs.length === 0 || fetch === 0) return;
-    const types = keys.map((k) => valueType(k.expr.typeOf(schema))), heads: (Head | null)[] = inputs.map(() => null);
+    const types = keys.map((k) => valueType(k.expr.typeOf(schema))), heads: (Head | null)[] = inputs.map(() => null), rowSize = new Float64Array(inputs.length);
     const read = async (i: number): Promise<void> => {
       heads[i] = null;
-      for (;;) { const r = await inputs[i]!.next(); if (r.done) return; if (r.value.numRows > 0) { heads[i] = new Head(r.value, keys, types); return; } }
+      for (;;) {
+        const r = await inputs[i]!.next();
+        if (r.done) return;
+        if (r.value.numRows === 0) continue;
+        const h = new Head(r.value, keys, types);
+        if (memory !== null) h.reserve(memory);
+        if (maxBytes !== null) rowSize[i] = Math.ceil(batchBytes(r.value.columns) / r.value.numRows);
+        heads[i] = h;
+        return;
+      }
     };
     await Promise.all(inputs.map((_, i) => read(i)));
-    const t = new Tournament(heads, keys.map((k, i) => rawOrder(k, types[i]!)), fair), out = new Gatherer(schema, ctx.batchSize, inputs.length);
-    let left = fetch ?? Infinity;
+    const t = new Tournament(heads, keys.map((k, i) => rawOrder(k, types[i]!)), fair), out = new Gatherer(schema, batchSize, inputs.length, memory), most = maxBytes ?? Infinity;
+    const take = (): RecordBatch => { const b = out.take(); if (ctx.measures) sizeExact(b.columns); return b; };
+    let left = fetch ?? Infinity, bytes = 0;
     for (;;) {
       const { winner } = t, h = heads[winner]!;
       if (h === null) break;
       out.push(winner, h);
+      bytes += rowSize[winner]!;
       if (out.size === left) break;
-      if (out.size === ctx.batchSize) { left -= out.size; yield out.take(); }
-      if (++h.at === h.batch.numRows) { t.before[winner] = h; await read(winner); }
+      if (out.size === batchSize || bytes >= most) { left -= out.size; bytes = 0; yield take(); }
+      if (++h.at === h.batch.numRows) { t.before[winner] = h; memory?.shrink(h.keyBytes); await read(winner); }
       t.next();
     }
-    if (out.size > 0) yield out.take();
-  } finally { await Promise.all(inputs.map((g) => g.return())); }
+    if (out.size > 0) yield take();
+  } finally { await Promise.all(inputs.map((g) => g.return())); memory?.free(); }
 }
 
 /** Merges sorted partitions into one sorted partition. */
@@ -208,11 +228,11 @@ export class SortPreservingMergeExec extends ExecutionPlan {
     const keys = keysThroughProjection(this.keys, p);
     return keys === null ? null : new SortPreservingMergeExec(keys, projectionOver(p, this.input), this.fetch);
   }
-  protected run(_partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
+  protected run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const { input, keys, fetch } = this, n = input.partitioning.count;
     if (n === 0) throw internalErr('SortPreservingMergeExec requires at least one input partition');
     if (n === 1) return fetch === null ? input.execute(0, ctx) : limited(input.execute(0, ctx), 0, fetch);
     mixPartitions(input, ctx);
-    return mergeSorted(Array.from({ length: n }, (_, i) => input.execute(i, ctx)), keys, this.schema, ctx, { fetch });
+    return mergeSorted(Array.from({ length: n }, (_, i) => input.execute(i, ctx)), keys, this.schema, ctx, { fetch, memory: ctx.reserve(`SortPreservingMergeExec[${partition}]`) });
   }
 }

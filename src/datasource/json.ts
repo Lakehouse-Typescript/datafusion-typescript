@@ -749,10 +749,10 @@ function floatText(v: number, single: boolean): string {
   if (!Number.isFinite(v)) return 'null';
   if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
   if (single) v = shortSingle(v);
-  const [m, x] = v.toExponential().split('e') as [string, string], exp = Number(x);
-  if (exp > 9 || exp < -5) return `${m.includes('.') ? m : `${m}.0`}e${exp}`;
-  if (Number.isInteger(v)) return `${v}.0`;
-  return exp >= 0 ? String(v) : `${v < 0 ? '-' : ''}0.${'0'.repeat(-exp - 1)}${m.replace(/[-.]/g, '')}`;
+  const size = Math.abs(v);
+  if (size >= 1e-5 && size < 1e10) return Number.isInteger(v) ? `${v}.0` : String(v);
+  const [m, x] = v.toExponential().split('e') as [string, string];
+  return `${m.includes('.') ? m : `${m}.0`}e${Number(x)}`;
 }
 
 type Text = string | null;
@@ -777,14 +777,15 @@ class ColumnWriter {
     return out;
   }
   objects(names: readonly string[], columns: readonly Text[][], n: number, ok: Uint8Array | null): Text[] {
-    const keys = names.map((x) => `${JSON.stringify(x)}:`), out = new Array<Text>(n), { nulls } = this;
+    const keys = names.map((x) => `${JSON.stringify(x)}:`), more = keys.map((k) => `,${k}`), out = new Array<Text>(n), { nulls } = this;
     for (let i = 0; i < n; i++) {
       if (ok !== null && ok[i] === 0) { out[i] = null; continue; }
-      let s = '{';
+      let s = '{', first = true;
       for (let k = 0; k < keys.length; k++) {
         const x = columns[k]![i]!;
         if (x === null && !nulls) continue;
-        s += (s.length > 1 ? ',' : '') + keys[k]! + (x ?? 'null');
+        s += (first ? keys : more)[k]! + (x ?? 'null');
+        first = false;
       }
       out[i] = s + '}';
     }

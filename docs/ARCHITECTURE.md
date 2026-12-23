@@ -65,5 +65,7 @@ Arrow's layout (`src/arrow/size.ts`), so that a limit has the same effect as in 
 - `ctx.spiller(plan, schema, partition)` gives a `Spiller` (`src/exec/spill.ts`) that counts `spill_count`, `spilled_bytes` and
   `spilled_rows` for `EXPLAIN ANALYZE`. `write(batches, what)` makes one `SpillFile`; `start(what)` gives a writer with
   `append`, `finish` and `abort`. A file has `read()`, `consume()` (deletes it afterwards) and `largestBatch`.
+- `mergeSpills(files, keys, ctx, …)` (`src/exec/merge-spills.ts`) merges sorted files, in several rounds if there is not enough
+  memory to read all of them at once.
 - Files are Arrow streams in one folder per query, which is deleted when the query ends, fails or is abandoned.
 - `state.pool` can be set to a pool that several sessions share.

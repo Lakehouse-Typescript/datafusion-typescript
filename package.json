@@ -29,6 +29,14 @@
       "types": "./dist/arrow/index.d.ts",
       "default": "./dist/arrow/index.js"
     },
+    "./files": {
+      "types": "./dist/files.d.ts",
+      "default": "./dist/files.js"
+    },
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "default": "./dist/engine.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {

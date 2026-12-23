@@ -2,6 +2,7 @@
 import {
   DataType, Field, Schema, isList, typeEquals, typeToString, valueType, type DataType as DT, type ListType, type Metadata, type StructType, type TimeUnit,
 } from '../../arrow/datatype.ts';
+import { promotes } from './dictionaries.ts';
 import { decodeArrowSchema } from './flatbuf.ts';
 import {
   arrowSchemaErr, convertedOf, nyiErr, parquetErr, type ConvertedType, type FileMeta, type LeafColumn, type LogicalType, type PhysicalType, type Repetition, type SchemaNode, type TimeUnitName,
@@ -285,6 +286,7 @@ function textLike(want: DT, t: DT, binaryAsString: boolean): DT {
     case 'Utf8': case 'LargeUtf8': return binaryAsString && isBinary(t) ? want : t;
     case 'Utf8View': return t.kind === 'Utf8' || t.kind === 'LargeUtf8' || (binaryAsString && isBinary(t)) ? want : t;
     case 'BinaryView': return isBinary(t) ? want : t;
+    case 'Dictionary': return promotes(t, want) ? want : t;
     default: return t;
   }
 }

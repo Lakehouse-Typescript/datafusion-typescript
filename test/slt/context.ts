@@ -122,6 +122,7 @@ export async function testContext(file: string): Promise<TestContext> {
       break;
     }
     case 'information_schema_table_types.slt': add('temp', { schema: new Schema([]), type: 'temporary', scan: () => { throw new Error('not meant to be read'); } }); break;
+    case 'dynamic_file.slt': state.urlTables = true; break;
     case 'information_schema_columns.slt': manyTypes(state); break;
     case 'map.slt': {
       const type = D.Map(D.Int64, D.Int64);

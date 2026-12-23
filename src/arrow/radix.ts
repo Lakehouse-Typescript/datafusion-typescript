@@ -1,6 +1,6 @@
 /* Sorting by unsigned words. */
 
-/** Sorts positions by the words at them, least significant key first. Equal ones keep their order. May reuse `idx0`. */
+/** Sorts positions by the words at them, least significant key first. Equal ones keep their order. Overwrites `idx0`. */
 export function radix(keys: readonly Uint32Array[], idx0: Int32Array, n: number): Int32Array {
   let idx: Int32Array = idx0, tmp: Int32Array = new Int32Array(n);
   const wide = n > 60000, bits = wide ? 16 : 8, size = 1 << bits, m = size - 1;

@@ -6,7 +6,7 @@ import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts'
 import { notImpl, planErr } from '../../util/errors.ts';
 import { Fraction } from './collect.ts';
 import { NullResult } from './minmax.ts';
-import { allValid, doc, fit, fromDoubles, noDistinct } from './state.ts';
+import { ObjectBytes, allValid, doc, fit, fromDoubles, noDistinct } from './state.ts';
 
 /** Total order: -0.0 before 0.0, NaN last. */
 const total = (x: number, y: number): number => (x < y ? -1 : x > y ? 1 : x !== y ? (x === x ? -1 : y === y ? 1 : 0) : x !== 0 ? 0 : (Object.is(x, -0) ? 0 : 1) - (Object.is(y, -0) ? 0 : 1));
@@ -154,11 +154,12 @@ class Digests implements Accumulator {
   /** Groups with rows in the current batch, where their rows start in `rows`, and per group its place among them plus one. */
   private readonly touched: number[] = [];
   private readonly starts: number[] = [];
+  private readonly bytes = new ObjectBytes();
   private place = new Int32Array(0);
   private rows = new Int32Array(0);
   private values = new Float64Array(0);
   constructor(args: AggregateArgs, size: number, fraction: Fraction | null, weighted = false) { this.args = args; this.size = size; this.fraction = fraction; this.weighted = weighted; }
-  private resize(n: number): void { while (this.digests.length < n) this.digests.push(new Digest(this.size)); this.place = fit(this.place, n); }
+  private resize(n: number, rows = 0): void { if (rows > 0) this.bytes.note(rows, n); while (this.digests.length < n) this.digests.push(new Digest(this.size)); this.place = fit(this.place, n); }
   /** Lays out the rows of a batch group by group, leaving out rows where `valid` is 0. */
   private split(groups: Int32Array, from: number, to: number, valid: Uint8Array | null): void {
     const { place, touched, starts } = this, rows = (this.rows = fit(this.rows, to - from));
@@ -178,7 +179,7 @@ class Digests implements Accumulator {
     for (const g of touched) place[g] = 0;
   }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
-    this.resize(numGroups);
+    this.resize(numGroups, groups.length);
     this.fraction?.read(args[this.weighted ? 2 : 1], groups, numGroups);
     const n = args[0]!.length, valid = allValid(args.slice(0, this.weighted ? 2 : 1)), { touched, starts, digests } = this;
     const x = args[0]!.plain().data as Float64Array, w = this.weighted ? (args[1]!.plain().data as Float64Array) : null;
@@ -217,7 +218,7 @@ class Digests implements Accumulator {
       Vector.list(D.List(D.Float64), offsets, new Vector(D.Float64, cs.length, cs)), this.fraction?.column(numGroups) ?? Vector.constant(D.Float64, 0.5, numGroups)];
   }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
-    this.resize(numGroups);
+    this.resize(numGroups, groups.length);
     this.fraction?.read(state[6], groups, numGroups);
     const [size, , count, max, min] = state.map((v) => v.plain().data as Float64Array), cs = state[5]!.plain(), c = cs.children[0]!.plain().data as Float64Array, o = cs.offsets!;
     this.split(groups, 0, cs.length, null);
@@ -231,7 +232,7 @@ class Digests implements Accumulator {
       this.digests[g] = m.finish(size![this.rows[from]!]!);
     });
   }
-  byteSize(): number { return this.digests.reduce((s, d) => s + 96 + d.mean.length * 16, 0); }
+  byteSize(): number { return this.digests.reduce((s, d) => s + d.mean.length * 16, this.bytes.of(140)); }
 }
 
 const NAME = 'APPROX_PERCENTILE_CONT';

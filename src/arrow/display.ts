@@ -150,8 +150,7 @@ export function prettyTable(names: readonly string[], columns: readonly Vector[]
     }
     return out;
   });
-  const heads = names.map((n) => n.split('\n'));
-  void types;
+  const heads = names.map((n, k) => (types ? `${n}\n${typeToString(columns[k]!.type)}` : n).split('\n'));
   const width = heads.map((h, k) => {
     let w = 0;
     for (const x of h) w = Math.max(w, textWidth(x));
@@ -169,7 +168,7 @@ export function prettyTable(names: readonly string[], columns: readonly Vector[]
   const n = columns[0]?.length ?? 0;
   const out = [rule, line(heads), rule];
   for (let i = 0; i < n; i++) out.push(line(cells.map((c) => c[i]!)));
-  if (n > 0) out.push(rule);
+  out.push(rule);
   return out.join('\n');
 }
 const WIDE = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|[\ud83c-\ud83e][\udc00-\udfff]|[\ud840-\ud87f][\udc00-\udfff]/g;

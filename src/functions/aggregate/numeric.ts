@@ -103,7 +103,7 @@ class SumFloat implements Accumulator {
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(state[0]!, groups, numGroups, 1); }
   evaluate(numGroups: number): Vector { const { of } = this; of.resize(numGroups); return doubles(of.sum, numGroups).withValidity(whereNonZero(of.cnt, numGroups)); }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.of.sum.byteLength * 2; }
+  byteSize(): number { return this.of.sum.byteLength; }
 }
 
 /** Adds rows from `from` on until a sum would no longer be exact, and returns the row it stopped at. */
@@ -191,7 +191,7 @@ class WideSum {
     if (this.hi === null && this.bits !== 32 && this.signed) return new Vector(type, n, this.lo.slice(0, n), valid);
     return collect(type, n, valid, (i) => this.get(i));
   }
-  byteSize(): number { return this.lo.byteLength + (this.hi === null ? 0 : this.hi.length * (this.bits > 64 ? 32 : 8)); }
+  byteSize(): number { return (this.lo.length * this.bits) / 8; }
 }
 /** A column of `f(i)` where valid. */
 function collect(type: DataType, n: number, valid: Uint8Array | null, f: (i: number) => Raw): Vector {
@@ -217,7 +217,7 @@ class SumWide implements Accumulator {
     return this.sums.column(this.type, numGroups, whereNonZero(this.cnt, numGroups));
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.cnt.byteLength + this.sums.byteSize(); }
+  byteSize(): number { return this.sums.byteSize(); }
 }
 
 /** Interval parts are summed separately, each wrapping around at its own width. */
@@ -247,7 +247,7 @@ class SumInterval implements Accumulator {
     return collect(this.type, numGroups, whereNonZero(this.cnt, numGroups), (i) => new IntervalValue(this.months[i]!, this.days[i]!, wrap(this.nanos[i]!)));
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.cnt.length * 24; }
+  byteSize(): number { return this.cnt.length * 16; }
 }
 
 export const sum: AggregateFunction = {

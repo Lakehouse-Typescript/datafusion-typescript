@@ -2,6 +2,7 @@
 /* Every row of one input with every row of the other. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { Schema } from '../arrow/datatype.ts';
+import { sizeFor } from '../arrow/size.ts';
 import { Scalar } from '../arrow/vector.ts';
 import type { InputDistributions } from '../physical/partitioning.ts';
 import { type DisplayFormat, ExecutionPlan, type PlanProperties, type TaskContext } from '../physical/plan.ts';
@@ -9,6 +10,7 @@ import { type ColumnStatistics, type Precision, type Statistics, type Statistics
 import { broadcastPartitioning, joinMetrics, joinOutput, joinShape, oneLeftPartition, projectInputs, restoreOrder } from './join-utils.ts';
 import { type ProjectionExec } from './project.ts';
 import { readBuildSide } from './join-build.ts';
+import { BuildMemory } from './join-memory.ts';
 
 export class CrossJoinExec extends ExecutionPlan {
   readonly name = 'CrossJoinExec';
@@ -37,12 +39,12 @@ export class CrossJoinExec extends ExecutionPlan {
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const { left, right, out } = this;
     oneLeftPartition('CrossJoinExec', left.partitioning.count);
-    const m = joinMetrics(this, partition, ctx), build = await ctx.shared(this, () => readBuildSide(left, 0, ctx, m));
+    const m = joinMetrics(this, partition, ctx), { batch: build } = await ctx.shared(this, () => readBuildSide(left, 0, ctx, m, new BuildMemory(ctx, 'CrossJoinExec', m?.buildMemory ?? null), null, true));
     if (build.numRows === 0) return;
     for await (const b of right.execute(partition, ctx)) {
       if (m !== null) { m.inputBatches.value++; m.inputRows.value += b.numRows; }
       if (b.numRows === 0) continue;
-      for (let i = 0; i < build.numRows; i++) yield new RecordBatch(out, [...build.columns.map((c) => Scalar.fromVector(c, i).toVector(b.numRows)), ...b.columns], b.numRows);
+      for (let i = 0; i < build.numRows; i++) yield new RecordBatch(out, [...build.columns.map((c) => { const v = Scalar.fromVector(c, i).toVector(b.numRows); sizeFor(v, b.numRows); return v; }), ...b.columns], b.numRows);
     }
   }
 }

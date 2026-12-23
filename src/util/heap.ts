@@ -16,7 +16,9 @@ export class MaxHeap<T> {
     while (at > 0) { const up = (at - 1) >> 1; if (cmp(x, items[up]!) <= 0) break; items[at] = items[up]!; at = up; }
     items[at] = x;
   }
-  replaceMax(x: T): void { this.items[0] = x; this.down(0, this.items.length); }
+  replaceMax(x: T): void { this.items[0] = x; this.maxChanged(); }
+  /** Finds the place of the largest item after it got a smaller value. */
+  maxChanged(): void { this.down(0, this.items.length); }
   private down(at: number, end: number): void {
     const { items, cmp } = this, x = items[at]!;
     let child = 2 * at + 1;

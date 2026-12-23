@@ -3,7 +3,7 @@
 import type { RecordBatch } from '../arrow/batch.ts';
 import { DataType as D, Field } from '../arrow/datatype.ts';
 import { type EquivalenceProperties, type Ordering, ordering, orderingText } from '../physical/equivalence.ts';
-import { Column, type PhysicalExpr, type PhysicalSortKey, conjoin, conjunctsOf, mapUp, some } from '../physical/expr.ts';
+import { Cast, Column, type PhysicalExpr, type PhysicalSortKey, conjoin, conjunctsOf, mapUp, some } from '../physical/expr.ts';
 import type { DisplayFormat } from '../physical/plan.ts';
 import type { ProjectionExpr } from '../physical/projection.ts';
 import { PruningPredicate, hasDynamicFilter } from '../physical/pruning.ts';
@@ -60,7 +60,7 @@ export class ParquetSource extends FormatSource {
       table = new TableSchema(file, partition, [new Field(name, D.Int64)]);
       i = all.fields.length;
     }
-    const column = new Column(table.all.fields[i]!.name, i);
+    const column = new Cast(new Column(table.all.fields[i]!.name, i), new Field('file_row_index', D.Int64), true, false);
     return this.with({ projection: ps.map((p) => ({ expr: mapUp(p.expr, (x) => (isRowIndex(x) ? column : x)), name: p.name })) }, table);
   }
   override withFilters(filters: readonly PhysicalExpr[], config: Config): PushedFilters {

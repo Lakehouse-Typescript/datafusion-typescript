@@ -185,6 +185,8 @@ export class TaskContext {
   private readonly held = new Map<ExecutionPlan, Map<string, unknown>>();
   private readonly ctes = new Map<number, CteRows>();
   private readonly recorded: Map<ExecutionPlan, MetricSet>;
+  /** Metrics of scans. Those of other plans that run again and again are not shown. */
+  private readonly lasting: Map<ExecutionPlan, MetricSet>;
   private readonly clock: Clock;
   private readonly cleanups: (() => void)[];
   private readonly memory: MemoryPool;
@@ -198,7 +200,8 @@ export class TaskContext {
     this.signal = o.signal ?? this.parent?.signal ?? null;
     this.analyze = o.analyze ?? this.parent?.analyze ?? false;
     this.workTables = o.workTables ?? this.parent?.workTables ?? new Map();
-    this.recorded = this.parent?.recorded ?? new Map();
+    this.recorded = o.workTables !== undefined ? new Map() : this.parent?.recorded ?? new Map();
+    this.lasting = this.parent?.lasting ?? this.recorded;
     this.clock = this.parent?.clock ?? new Clock();
     this.cleanups = this.parent?.cleanups ?? [];
     this.memory = this.parent?.memory ?? state.memory;
@@ -213,6 +216,8 @@ export class TaskContext {
     if (r.limited) this.atEnd(() => { r.close(); });
     return r;
   }
+  /** Whether anyone asks how many bytes a batch has. */
+  get measures(): boolean { return this.analyze || this.memory.limit !== null; }
   /** Lets an operator write batches of this schema to disk. */
   spiller(plan: ExecutionPlan, schema: Schema, partition: number | null, metrics: MetricSet | null = null): Spiller {
     return new Spiller(schema, this.folder, this.analyze ? (metrics ?? this.metrics(plan)).spills(partition) : null);
@@ -230,8 +235,9 @@ export class TaskContext {
   defineCte(id: number, rows: CteRows): void { this.ctes.set(id, rows); }
   cte(id: number): CteRows | null { return this.ctes.get(id) ?? this.parent?.cte(id) ?? null; }
   metrics(plan: ExecutionPlan): MetricSet {
-    let m = this.recorded.get(plan);
-    if (m === undefined) this.recorded.set(plan, (m = new MetricSet()));
+    const all = plan.name === 'DataSourceExec' ? this.lasting : this.recorded;
+    let m = all.get(plan);
+    if (m === undefined) all.set(plan, (m = new MetricSet()));
     return m;
   }
   recordedFor(plan: ExecutionPlan): MetricSet | null { return this.recorded.get(plan) ?? null; }

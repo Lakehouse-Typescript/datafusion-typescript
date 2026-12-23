@@ -3,12 +3,14 @@
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { cmpNum, cmpRaw, cmpTotal } from '../arrow/compare.ts';
 import { type DataType, type Schema, isFloat, isNested, valueType } from '../arrow/datatype.ts';
+import { SharedBytes, rowBytes, sizeExact } from '../arrow/size.ts';
 import { type Raw, Scalar, type Vector, storageOf } from '../arrow/vector.ts';
 import type { Ordering } from '../physical/equivalence.ts';
 import { Binary, type DynamicFilter, IsNull, Literal, type PhysicalExpr, type PhysicalSortKey, FALSE } from '../physical/expr.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { MaxHeap } from '../util/heap.ts';
 import { splitBatch } from './batches.ts';
+import type { MemoryReservation } from './memory.ts';
 
 export type RawOrder = (a: Raw, b: Raw) => number;
 /** Orders values of a sort key. With `sql`, -0.0 equals 0.0 as in `<` and `=`; sorting puts it first. */
@@ -49,6 +51,16 @@ export function numbersOf(v: Vector): Float64Array | null {
   if (v.codes !== null) return null;
   const s = storageOf(v.type), d = v.data;
   return (s === 'wide' ? d instanceof Float64Array : ArrayBuffer.isView(d) && s !== 'list' && s !== 'struct' && s !== 'union') ? d as Float64Array : null;
+}
+/** Numbers that sort in ascending order like the values of a key do, or null if there are none. */
+export function sortNumbers(v: Vector, k: PhysicalSortKey, type: DataType): Float64Array | null {
+  const d = numbersOf(v), n = v.length, valid = v.validity, float = isFloat(type);
+  if (d === null) return null;
+  if (float) for (let i = 0; i < n; i++) { const x = d[i]!; if (x !== x || (x === 0 && Object.is(x, -0)) || (valid !== null && (x === Infinity || x === -Infinity))) return null; }
+  if (valid === null && !k.descending && d instanceof Float64Array) return d;
+  const out = new Float64Array(n), sign = k.descending ? -1 : 1, ofNull = k.nullsFirst ? -Infinity : Infinity;
+  for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? ofNull : sign * d[i]!;
+  return out;
 }
 export const CHUNK = 1024;
 const HIGH = /[\ud800-\uffff]/;
@@ -109,8 +121,15 @@ export class Scanner {
 }
 
 /** A batch from which rows are kept. */
-interface Held { readonly batch: RecordBatch; uses: number }
-interface Row { readonly keys: readonly Raw[]; from: Held; index: number }
+interface Held {
+  readonly batch: RecordBatch;
+  uses: number;
+  /** Numbers for the first keys of its rows, once they are needed, or `NONE`. */
+  leads: Float64Array | null;
+}
+const NONE = new Float64Array(0);
+/** `lead` is a number that sorts like the first key, or NaN if there is none. */
+interface Row { lead: number; readonly keys: Raw[]; from: Held; index: number }
 export interface TopKOptions {
   readonly keys: Ordering;
   /** How many of the keys the input is sorted by already. */
@@ -119,7 +138,10 @@ export interface TopKOptions {
   readonly schema: Schema;
   readonly shared: SharedThreshold;
   readonly counter: { add(n: number): void } | null;
+  readonly memory: MemoryReservation;
 }
+/** Bytes the original sets aside for the keys of a batch in its row format. */
+export const keySpace = (columns: readonly Vector[], rows: number, batchSize: number): number => Math.max(20 * batchSize + 8 * (batchSize + 1), rowBytes(columns, rows));
 /** Keeps the first rows seen so far. */
 class TopK {
   private readonly o: TopKOptions;
@@ -130,28 +152,33 @@ class TopK {
   private readonly compareFilter: (a: readonly Raw[], b: readonly Raw[]) => number;
   private readonly filterKeys: number;
   private readonly scanner: Scanner;
+  private readonly scratch: Raw[];
   private heap: MaxHeap<Row>;
   private readonly held = new Set<Held>();
   private heldRows = 0;
+  private keySpace = 0;
+  private readonly batchSize: number;
   /** Set when no later row can be among the first ones. */
   finished = false;
-  constructor(o: TopKOptions) {
+  constructor(o: TopKOptions, batchSize: number) {
     const { keys, schema } = o, types = keys.map((k) => k.expr.typeOf(schema)), orders = keys.map((k, i) => rawOrder(k, types[i]!)), nested = types.findIndex((t) => isNested(valueType(t)));
     this.o = o;
+    this.batchSize = batchSize;
     this.types = types;
     this.compare = compareRows(orders);
     this.comparePrefix = compareRows(orders, o.prefix);
     this.filterKeys = nested < 0 ? keys.length : nested;
     this.compareFilter = compareRows(keys.map((k, i) => rawOrder(k, types[i]!, true)), this.filterKeys);
     this.scanner = new Scanner(keys[0]!, types[0]!);
+    this.scratch = keys.map(() => null);
     this.heap = new MaxHeap(this.compareEntries);
   }
-  private readonly compareEntries = (a: Row, b: Row): number => this.compare(a.keys, b.keys);
+  private readonly compareEntries = (a: Row, b: Row): number => (a.lead < b.lead ? -1 : a.lead > b.lead ? 1 : this.compare(a.keys, b.keys));
   private get worst(): Row | null { return this.heap.size < this.o.fetch ? null : this.heap.max!; }
   insert(batch: RecordBatch): void {
     const { numRows: n } = batch;
     if (n === 0) return;
-    const { keys, prefix, shared, counter } = this.o, columns = keys.map((k) => k.expr.column(batch)), from: Held = { batch, uses: 0 };
+    const { keys, prefix, shared, counter } = this.o, columns = keys.map((k) => k.expr.column(batch)), from: Held = { batch, uses: 0, leads: null };
     let added = 0;
     for (let at = 0; at < n; at += CHUNK) added += this.insertChunk(columns, from, shared.keys, at, Math.min(n, at + CHUNK));
     const last = prefix === 0 ? null : columns.slice(0, prefix).map((c) => c.get(n - 1));
@@ -159,36 +186,59 @@ class TopK {
       counter?.add(added);
       if (from.uses > 0) { this.held.add(from); this.heldRows += n; }
       this.compact();
+      if (this.o.memory.limited) this.reserve(columns, n);
     }
     if (last !== null && ((shared.keys !== null && this.comparePrefix(last, shared.keys) > 0) || (this.worst !== null && this.comparePrefix(last, this.worst.keys) > 0))) this.finished = true;
     if (added > 0) this.updateFilter();
   }
   private insertChunk(columns: readonly Vector[], from: Held, limit: readonly Raw[] | null, at: number, to: number): number {
-    const { scanner, heap, filterKeys } = this, only = columns.length === 1, first = this.worst?.keys ?? null;
+    const { scanner, heap, filterKeys, scratch } = this, { fetch } = this.o, only = columns.length === 1, first = this.worst?.keys ?? null;
     // Of the two bounds the lower one leaves fewer rows to look at.
-    const bound = limit !== null && filterKeys > 0 && (first === null || this.compare(limit, first) < 0) ? limit : first;
+    const below = limit !== null && filterKeys > 0, bound = below && (first === null || this.compare(limit, first) < 0) ? limit : first;
     const n = bound === null ? to - at : scanner.scan(columns[0]!, bound[0]!, only && filterKeys > 0, at, to);
+    if (n === 0) return 0;
+    // A row before the worst one is within the limit too, except that the filter does not tell -0.0 from 0.0.
+    const check = below && (first === null || this.compare(first, limit) > 0 || limit.includes(0)), leads = (from.leads ??= this.leads(columns[0]!));
     let added = 0;
     for (let c = 0; c < n; c++) {
-      const index = bound === null ? at + c : scanner.out[c]!, row = columns.map((v) => v.get(index));
-      if (limit !== null && filterKeys > 0) { const d = this.compareFilter(row, limit); if (filterKeys < columns.length ? d > 0 : d >= 0) continue; }
-      const { worst } = this;
-      if (worst === null) heap.push({ keys: row, from, index });
-      else if (this.compare(row, worst.keys) < 0) { this.release(worst.from); heap.replaceMax({ keys: row, from, index }); } else continue;
+      const index = bound === null ? at + c : scanner.out[c]!, lead = leads === NONE ? NaN : leads[index]!, worst = heap.size < fetch ? null : heap.max!, sure = worst === null || lead < worst.lead;
+      if (!sure && lead > worst.lead) continue;
+      if (check || !sure) {
+        for (let k = 0; k < scratch.length; k++) scratch[k] = columns[k]!.get(index);
+        if (check) { const d = this.compareFilter(scratch, limit); if (filterKeys < columns.length ? d > 0 : d >= 0) continue; }
+        if (!sure && this.compare(scratch, worst.keys) >= 0) continue;
+      }
+      if (worst === null) heap.push({ lead, keys: columns.map((v) => v.get(index)), from, index });
+      else {
+        this.release(worst.from);
+        worst.lead = lead;
+        worst.from = from;
+        worst.index = index;
+        for (let k = 0; k < columns.length; k++) worst.keys[k] = columns[k]!.get(index);
+        heap.maxChanged();
+      }
       from.uses++;
       added++;
     }
     return added;
   }
+  private leads(v: Vector): Float64Array { return sortNumbers(v, this.o.keys[0]!, valueType(this.types[0]!)) ?? NONE; }
+  /** Pays for the batches that rows are kept from, and for the keys of those rows. */
+  private reserve(columns: readonly Vector[], n: number): void {
+    const batches = new SharedBytes(), { size } = this.heap, slots = Math.max(4, 2 ** Math.ceil(Math.log2(size)));
+    let bytes = 2500 + (this.keySpace = Math.max(this.keySpace, keySpace(columns, n, this.batchSize))) + slots * 40 + size * Math.max(0, rowBytes(columns, n) / n - 8);
+    for (const h of this.held) bytes += 80 + batches.add(h.batch.columns);
+    this.o.memory.mustResize(Math.round(bytes));
+  }
   private release(h: Held): void { if (--h.uses === 0 && this.held.delete(h)) this.heldRows -= h.batch.numRows; }
   /** Copies the wanted rows once most of what is held is not wanted any more. */
   private compact(): void {
     if (this.held.size <= 1 || this.heldRows <= this.heap.size * 2) return;
-    const rows = this.heap.drain(), from: Held = { batch: this.gather(rows), uses: rows.length };
+    const rows = this.heap.drain(), from: Held = { batch: this.gather(rows), uses: rows.length, leads: null };
     this.held.clear();
     this.held.add(from);
     this.heldRows = rows.length;
-    this.heap = new MaxHeap(this.compareEntries, rows.map(({ keys }, index) => ({ keys, from, index })));
+    this.heap = new MaxHeap(this.compareEntries, rows.map(({ lead, keys }, index) => ({ lead, keys, from, index })));
   }
   private gather(rows: readonly Row[]): RecordBatch { return gatherRows(this.o.schema, rows.map((r) => r.from.batch), rows.map((r) => r.index)); }
   /** Lets others know once this knows better than anyone so far. */
@@ -196,7 +246,7 @@ class TopK {
     const { worst } = this, { shared, keys } = this.o;
     if (worst === null || (shared.keys !== null && this.compare(worst.keys, shared.keys) >= 0)) return;
     const row = worst.from.batch.slice(worst.index, 1), f = thresholdFilter(keys, keys.map((k) => Scalar.fromVector(k.expr.column(row), 0)));
-    shared.keys = worst.keys;
+    shared.keys = [...worst.keys];
     if (f !== null) shared.filter.update(f);
   }
   finish(): RecordBatch | null {
@@ -217,8 +267,12 @@ export function gatherRows(schema: Schema, batches: readonly RecordBatch[], rows
 }
 export async function* topK(rows: AsyncGenerator<RecordBatch, void, undefined>, o: TopKOptions, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   if (o.fetch === 0) { await rows.return(); return; }
-  const top = new TopK(o);
-  for await (const b of rows) { top.insert(b); if (top.finished) break; }
-  const out = top.finish();
-  if (out !== null) yield* splitBatch(out, ctx.batchSize);
+  try {
+    const top = new TopK(o, ctx.batchSize);
+    for await (const b of rows) { top.insert(b); if (top.finished) break; }
+    const out = top.finish();
+    o.memory.free();
+    if (out !== null && ctx.measures) sizeExact(out.columns);
+    if (out !== null) yield* splitBatch(out, ctx.batchSize);
+  } finally { o.memory.close(); }
 }

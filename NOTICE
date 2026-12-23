@@ -1,0 +1,17 @@
+datafusion-typescript
+Copyright 2026 The datafusion-typescript authors
+
+This product is a TypeScript port of parts of Apache DataFusion, Apache Arrow Rust and Apache DataFusion sqlparser-rs.
+Files that contain ported code say so at the top, with the names of the original files. It is not a product of The Apache
+Software Foundation, and The Apache Software Foundation does not endorse it.
+
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+THIRD_PARTY_LICENSES.md has the licenses of the other software that parts of this product are ported from.

@@ -2,14 +2,16 @@
 /* Running a hash join: the left input is read first, then each row of the right one looks up its matches. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { DataType as D, isInteger } from '../arrow/datatype.ts';
+import { batchBytes } from '../arrow/size.ts';
 import { Vector } from '../arrow/vector.ts';
 import { columnsOf } from '../physical/expr.ts';
 import type { Metric } from '../physical/metrics.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import { Coalescer } from './batches.ts';
 import { type KeySummary, type KeyRange, keyRange, rightFilter, summarize } from './join-bounds.ts';
-import { readBuildSide } from './join-build.ts';
+import { type BuildSide, readBuildSide } from './join-build.ts';
 import type { HashJoinExec } from './join-hash.ts';
+import { BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts';
 import { NotIn } from './join-not-in.ts';
 import { marks, matched, range, rowsWhere, unmatched, withUnmatched } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
@@ -31,25 +33,40 @@ class Build {
   readonly visited: Uint8Array | null;
   /** How many partitions of the right input have not been read to their end. */
   readers: number;
-  constructor(plan: HashJoinExec, batch: RecordBatch, readers: number, ctx: TaskContext, m: Metrics | null) {
-    const { nullEqualsNull, type, filter } = plan, n = batch.numRows, keys = plan.on.map(([l]) => l.column(batch));
+  /** How many of them may still need the rows. */
+  private users: number;
+  private readonly memory: BuildMemory;
+  constructor(plan: HashJoinExec, side: BuildSide, readers: number, ctx: TaskContext, m: Metrics | null, memory: BuildMemory) {
+    const { nullEqualsNull, type, filter, dynamicFilter } = plan, { batch } = side, n = batch.numRows, keys = plan.on.map(([l]) => l.column(batch));
     this.batch = batch;
-    this.readers = readers;
+    this.readers = this.users = readers;
+    this.memory = memory;
+    const ranges = n === 0 || (dynamicFilter === null && (!memory.counts || !isInteger(keys[0]!.type))) ? [] : keys.map(keyRange);
+    const span = keys.length === 1 && ranges.length === 1 ? this.positions(keys[0]!, ranges[0]!, nullEqualsNull, ctx) : null;
+    if (memory.counts && span !== null) memory.reservation.mustGrow((span + n) * 4);
+    else if (memory.counts) memory.take(hashTableBytes(n));
+    if (memory.counts) {
+      memory.take(side.copied);
+      memory.move(side.taken + side.copied, side.size);
+    }
     this.table = new JoinTable(keys, n, nullEqualsNull);
-    this.notIn = plan.nullAware ? new NotIn(plan, batch, keys) : null;
+    if (memory.counts) {
+      if (m !== null && span !== null) { m.byPosition.value++; m.buildMemory.value += (span + (this.table.isUnique ? 0 : n)) * 4; }
+      memory.take(batchBytes(keys.filter((k) => !batch.columns.includes(k))));
+      if (emitsLeftAtEnd(type)) memory.take(bitmapBytes(n));
+    }
+    this.notIn = plan.nullAware ? new NotIn(plan, batch, keys, memory) : null;
     this.visited = emitsLeftAtEnd(type) ? new Uint8Array(isExistence(type) && filter === null && !this.table.isUnique ? this.table.distinct : n) : null;
-    this.summary = null;
-    if (plan.dynamicFilter === null && m === null) return;
-    const ranges = n === 0 || (plan.dynamicFilter === null && !isInteger(keys[0]!.type)) ? [] : keys.map(keyRange), byPosition = keys.length === 1 && ranges.length === 1 && this.wouldUsePositions(keys[0]!, ranges[0]!, nullEqualsNull, ctx);
-    if (m !== null && byPosition) m.byPosition.value++;
-    if (plan.dynamicFilter !== null) this.summary = summarize(keys, n, this.table, ranges, byPosition, ctx);
+    this.summary = dynamicFilter === null ? null : summarize(keys, n, this.table, ranges, span !== null, ctx, memory);
   }
-  /** Whether the original would use the keys as positions in an array. */
-  private wouldUsePositions(key: Vector, { min, max }: KeyRange, nullsMatch: boolean, { config }: TaskContext): boolean {
-    if (!isInteger(key.type) || min.isNull || (nullsMatch && key.nullCount > 0)) return false;
+  /** How many positions the original would have for the keys, null if it looks them up by hash. */
+  private positions(key: Vector, { min, max }: KeyRange, nullsMatch: boolean, { config }: TaskContext): number | null {
+    if (!isInteger(key.type) || min.isNull || (nullsMatch && key.nullCount > 0)) return null;
     const span = Number(max.value) - Number(min.value);
-    return span < config.num('execution.perfect_hash_join_small_build_threshold') || key.length / (span + 1) > config.num('execution.perfect_hash_join_min_key_density');
+    return span < config.num('execution.perfect_hash_join_small_build_threshold') || key.length / (span + 1) > config.num('execution.perfect_hash_join_min_key_density') ? span + 1 : null;
   }
+  /** To be called when a partition is done with the rows. */
+  release(): void { if (--this.users === 0) this.memory.reservation.close(); }
   /** Which rows found a match. */
   get visitedRows(): Uint8Array {
     const v = this.visited!, { groupOf } = this.table, n = this.batch.numRows;
@@ -60,10 +77,10 @@ class Build {
   }
 }
 async function build(plan: HashJoinExec, partition: number, readers: number, ctx: TaskContext, m: Metrics | null): Promise<Build> {
-  const { left, on, filter, columns } = plan, ofLeft = (cs: readonly ColumnIndex[]): number[] => cs.flatMap((c) => (c.side === 'left' ? [c.index] : []));
-  const batch = await readBuildSide(left, partition, ctx, m, [...ofLeft(columns), ...ofLeft(filter?.columns ?? []), ...on.flatMap(([l]) => columnsOf(l).map((c) => c.index))]);
+  const { left, on, filter, columns, mode } = plan, memory = new BuildMemory(ctx, mode === 'CollectLeft' ? 'HashJoinInput' : `HashJoinInput[${partition}]`, m?.buildMemory ?? null), ofLeft = (cs: readonly ColumnIndex[]): number[] => cs.flatMap((c) => (c.side === 'left' ? [c.index] : []));
+  const side = await readBuildSide(left, partition, ctx, m, memory, [...ofLeft(columns), ...ofLeft(filter?.columns ?? []), ...on.flatMap(([l]) => columnsOf(l).map((c) => c.index))]);
   await ctx.breathe();
-  const stop = m?.buildTime.time(), b = new Build(plan, batch, readers, ctx, m);
+  const stop = m?.buildTime.time(), b = new Build(plan, side, readers, ctx, m, memory);
   stop?.();
   return b;
 }
@@ -176,7 +193,11 @@ function* leftOver(plan: HashJoinExec, b: Build, size: number, m: Metrics | null
 }
 
 export async function* runHashJoin(plan: HashJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-  const { type, schema, fetch } = plan, m = metricsOf(plan, partition, ctx), b = await buildFor(plan, partition, ctx, m);
+  const m = metricsOf(plan, partition, ctx), b = await buildFor(plan, partition, ctx, m);
+  try { yield* joined(plan, b, partition, ctx, m); } finally { b.release(); }
+}
+async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: TaskContext, m: Metrics | null): AsyncGenerator<RecordBatch, void, undefined> {
+  const { type, schema, fetch } = plan;
   if ((b.batch.numRows === 0 && emptyLeftEndsJoin(type)) || (b.table.distinct === 0 && noKeysEndJoin(type))) return;
   const out = new Coalescer(schema, ctx.batchSize, fetch), probe = new Probe(plan, b, ctx, m);
   for await (const batch of plan.right.execute(partition, ctx)) {

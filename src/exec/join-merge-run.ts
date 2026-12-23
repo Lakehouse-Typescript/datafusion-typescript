@@ -1,12 +1,13 @@
 // Ported from Apache DataFusion's physical-plan/joins/sort_merge_join/{materializing_stream,bitwise_stream}.rs (Apache-2.0).
 /* Running a sort merge join: both inputs are read side by side, and rows of one are paired with the group of equal keys of the other. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
-import { DataType as D } from '../arrow/datatype.ts';
-import { Vector } from '../arrow/vector.ts';
+import { batchSize } from '../arrow/size.ts';
+import { type Vector, concat } from '../arrow/vector.ts';
 import type { Metric } from '../physical/metrics.ts';
 import type { ExecutionPlan, TaskContext } from '../physical/plan.ts';
 import { Coalescer } from './batches.ts';
 import { type KeyOrder, keyOrder } from './join-keys.ts';
+import { Part, PartMemory, existenceOnDisk, gather, partsOf, putExisting } from './join-merge-spill.ts';
 import type { SortMergeJoinExec } from './join-merge.ts';
 import { rowsWhere } from './join-rows.ts';
 import { combine, filterPairs, isExistence, passingPairs, pick } from './join-utils.ts';
@@ -15,7 +16,6 @@ interface Metrics { readonly joinTime: Metric; readonly inputBatches: Metric; re
 function metricsOf(plan: ExecutionPlan, partition: number, ctx: TaskContext): Metrics | null {
   if (!ctx.analyze) return null;
   const m = ctx.metrics(plan), rows = { category: 'rows' } as const;
-  m.spills(partition);
   return { joinTime: m.time('join_time', partition), inputBatches: m.count('input_batches', partition, rows), inputRows: m.count('input_rows', partition, rows), memory: m.peak('peak_mem_used', partition) };
 }
 /** Hands out the batches of an input that have rows. */
@@ -36,7 +36,7 @@ class Reader {
 const NONE = new Uint8Array(0);
 
 /** What `Merge.advance` waits for. */
-type Need = 'streamed' | 'buffered' | 'room' | 'end';
+type Need = 'streamed' | 'buffered' | 'room' | 'disk' | 'end';
 /**
  * The state of the join. One input is streamed: its rows come out in order. Of the other one, the group of rows with the
  * current key is kept, and all of the batches that it is in.
@@ -61,11 +61,23 @@ class Merge {
   private matched: Uint8Array = NONE;
   private streamEnded = false;
 
+  /** The buffered rows in one batch, unless they stay `apart`. */
   private buffered: RecordBatch | null = null;
-  /** Where the original batches end that `buffered` was put together from. */
+  /** Their number and their keys. */
+  private count = 0;
+  private held: readonly Vector[] = [];
+  /** Where the original batches end that the buffered rows are from. */
   private ends: number[] = [];
   /** A batch that begins with another key than the current group. */
-  private ahead: RecordBatch | null = null;
+  private ahead: Part | null = null;
+  /** When memory is limited, batches stay as they are, so that each of them can go to disk. */
+  private readonly apart: boolean;
+  /** Keeps count of the memory for buffered batches, if anyone wants to know. */
+  private readonly memory: PartMemory | null;
+  /** With `memory`: the original batches, and `ahead`. */
+  private parts: Part[] = [];
+  /** Batches to bring back from disk before the join can go on. */
+  private wanted: Part[] = [];
   private from = 0;
   private to = 0;
   private at = 0;
@@ -85,12 +97,13 @@ class Merge {
 
   private order: KeyOrder | null = null;
   private same: KeyOrder | null = null;
-  constructor(plan: SortMergeJoinExec, size: number) {
+  constructor(plan: SortMergeJoinExec, size: number, memory: PartMemory | null, limited: boolean) {
     const { type, filter } = plan;
-    this.plan = plan; this.size = size;
+    this.plan = plan; this.size = size; this.memory = memory;
     this.leftStreams = !type.startsWith('Right');
     this.existence = isExistence(type); this.full = type === 'Full'; this.outer = this.full || type === 'Left' || type === 'Right';
     this.deferred = filter !== null && this.outer;
+    this.apart = limited && !this.existence;
     this.out = new Coalescer(plan.schema, size);
     this.si = new Int32Array(size); this.bi = new Int32Array(size);
   }
@@ -98,7 +111,8 @@ class Merge {
   get ended(): boolean { return (this.streamEnded && (this.bufferEnded || !this.full)) || (this.bufferEnded && (this.plan.type === 'Inner' || this.plan.type.endsWith('Semi'))); }
 
   // ---- the streamed input ----
-  setStreamed(b: RecordBatch | null): void {
+  async setStreamed(b: RecordBatch | null): Promise<void> {
+    if (this.wants()) await this.load();
     if (b === null) { this.finishStreamed(); this.streamEnded = true; return; }
     this.freezeStreamed();
     this.finishStreamed();
@@ -111,87 +125,127 @@ class Merge {
     if (!this.existence || b === null) return;
     this.freezeStreamed();
     this.streamed = null;
-    const { type, schema, columns } = this.plan, n = b.numRows;
-    const make = (rows: Int32Array | null, count: number, mark: Vector | null): RecordBatch => combine(schema, columns, b, rows, b, rows, count, {}, mark);
-    if (type.endsWith('Mark')) { this.out.push(make(null, n, new Vector(D.Boolean, n, this.matched))); return; }
-    const rows = rowsWhere(this.matched, type.endsWith('Semi') ? 1 : 0);
-    this.out.push(make(rows.length === n ? null : rows, rows.length, null));
+    putExisting(this.plan, b, this.matched, this.out);
   }
 
   // ---- the buffered input ----
+  /** Reads a batch and takes memory for it. */
+  private async read(input: Reader): Promise<Part | null> {
+    const b = await input.next();
+    if (b === null) return null;
+    const p = new Part(b, this.keys(b, false));
+    if (this.memory !== null) { if (!this.existence) await this.memory.add(p); this.parts.push(p); }
+    return p;
+  }
+  /** Finds the batches on disk that are needed to put out the pairs so far and those with rows from `from` up to `to`. A full join wants the batches from `first` up to `last` as well. */
+  private wants(from = 0, to = 0, first = 0, last = this.parts.length): boolean {
+    const { memory, parts, ends } = this;
+    if (memory === null || memory.onDisk === 0) return false;
+    const used = new Uint8Array(parts.length);
+    partsOf(ends, this.bi, this.n, used);
+    for (let p = 0; p < ends.length; p++) if (from < ends[p]! && to > (p === 0 ? 0 : ends[p - 1]!)) used[p] = 1;
+    if (this.full) used.fill(1, first, last);
+    this.wanted = parts.filter((p, i) => used[i] === 1 && p.batch === null);
+    return this.wanted.length > 0;
+  }
+  async load(): Promise<void> { for (const p of this.wanted) await this.memory!.load(p); this.wanted = []; }
+  /** Gives back all memory and removes files. */
+  async close(): Promise<void> { for (const p of this.parts.splice(0)) await this.memory!.drop(p); }
+
   /** The end of the group that begins at `i`. */
   private groupEnd(i: number): number {
-    const b = this.buffered!, n = b.numRows;
-    if (this.same === null) { const k = this.keys(b, false); this.same = keyOrder(k, k, this.plan.sortOptions, true); }
-    const { same } = this;
+    const { count: n, held } = this, same = (this.same ??= keyOrder(held, held, this.plan.sortOptions, true));
     let e = i + 1;
     while (e < n && same(i, e) === 0) e++;
     return e;
   }
   /** Moves to the next group if it ends within the batch. */
   private nextGroup(): boolean {
-    if (this.buffered === null || this.ends.length !== 1 || this.to === this.buffered.numRows) return false;
+    if (this.count === 0 || this.ends.length !== 1 || this.to === this.count) return false;
     const e = this.groupEnd(this.to);
-    if (e === this.buffered.numRows) return false;
+    if (e === this.count) return false;
     this.from = this.to; this.to = e; this.groupMatched = false;
     return true;
   }
   /** Moves to the next group, reading as many batches as it takes to find its end. */
-  async loadGroup(input: Reader, m: Metrics | null): Promise<void> {
+  async loadGroup(input: Reader): Promise<void> {
     this.groupMatched = false;
-    this.release();
-    if (this.buffered === null) {
-      const b = this.ahead ?? (await input.next());
+    await this.release();
+    if (this.count === 0) {
+      const p = this.ahead ?? (await this.read(input));
       this.ahead = null;
-      if (b === null) { this.bufferEnded = true; return; }
-      this.setBuffered([b]);
+      if (p === null) { this.bufferEnded = true; return; }
+      this.addBuffered([p]);
       this.from = 0;
     } else this.from = this.to;
     this.to = this.groupEnd(this.from);
-    if (m !== null) m.memory.max(this.buffered!.byteSize());
-    if (this.to < this.buffered!.numRows) return;
-    const parts = [this.buffered!], head = this.keys(this.buffered!, false).map((k) => k.slice(this.from, 1));
+    if (this.to < this.count) return;
+    const parts: Part[] = [], head = this.held.map((k) => k.slice(this.from, 1));
     for (;;) {
-      const b = await input.next();
-      if (b === null) break;
-      const k = this.keys(b, false), c = keyOrder(head, k, this.plan.sortOptions, true);
-      if (c(0, 0) !== 0) { this.ahead = b; break; }
-      parts.push(b);
-      if (c(0, b.numRows - 1) !== 0) break;
+      const p = await this.read(input);
+      if (p === null) break;
+      const c = keyOrder(head, p.keys, this.plan.sortOptions, true);
+      if (c(0, 0) !== 0) { this.ahead = p; break; }
+      parts.push(p);
+      if (c(0, p.rows - 1) !== 0) break;
     }
-    if (parts.length > 1) { const start = this.to; this.setBuffered(parts); this.to = this.groupEnd(start); }
-    if (m !== null) m.memory.max(this.buffered!.byteSize() + (this.ahead?.byteSize() ?? 0));
+    if (parts.length > 0) { const start = this.to; this.addBuffered(parts); this.to = this.groupEnd(start); }
   }
-  private setBuffered(parts: readonly RecordBatch[]): void {
-    const b = concatBatches(parts[0]!.schema, parts), { ends } = this;
-    if (this.buffered === null) ends.length = 0;
-    let end = this.buffered?.numRows ?? 0;
-    for (const p of this.buffered === null ? parts : parts.slice(1)) ends.push((end += p.numRows));
-    if (this.full && this.plan.filter !== null) { const t = new Uint8Array(b.numRows); if (this.buffered !== null) t.set(this.tested); this.tested = t; }
-    this.buffered = b; this.order = this.same = null;
+  private addBuffered(parts: readonly Part[]): void {
+    const { buffered, count, ends } = this;
+    if (count === 0) ends.length = 0;
+    for (const p of parts) ends.push((this.count += p.rows));
+    if (count === 0 && parts.length === 1) { this.buffered = this.apart ? null : parts[0]!.batch; this.held = parts[0]!.keys; }
+    else if (this.apart) this.held = this.plan.on.map((_, i) => concat([...(count === 0 ? [] : [this.held[i]!]), ...parts.map((p) => p.keys[i]!)]));
+    else {
+      const all = parts.map((p) => p.batch!);
+      if (buffered !== null) all.unshift(buffered);
+      this.buffered = concatBatches(all[0]!.schema, all);
+      this.held = this.keys(this.buffered, false);
+    }
+    if (this.full && this.plan.filter !== null) { const t = new Uint8Array(this.count); if (count > 0) t.set(this.tested); this.tested = t; }
+    this.order = this.same = null;
   }
   /** Lets go of the batches that the last group was the end of. */
-  private release(): void {
-    const b = this.buffered;
-    if (b === null || this.ends[0]! > this.to) return;
+  private async release(): Promise<void> {
+    if (this.count === 0 || this.ends[0]! > this.to) return;
     let gone = 0, k = 0;
     for (; k < this.ends.length && this.ends[k]! <= this.to; k++) {
       const end = this.ends[k]!;
+      if (this.wants(0, 0, k, k + 1)) await this.load();
       this.freezeStreamed();
       if (this.full) {
         const some = this.alone.findIndex((i) => i >= end);
         this.putAlone(this.alone.splice(0, some < 0 ? this.alone.length : some));
         if (this.plan.filter !== null) this.putAlone(rowsWhere(this.tested.subarray(gone, end), 1).map((i) => i + gone));
       }
+      if (this.memory !== null) await this.memory.drop(this.parts[k]!);
       gone = end;
     }
     this.order = this.same = null;
-    if (gone === b.numRows) { this.buffered = null; this.ends = []; return; }
-    this.buffered = b.slice(gone);
+    this.parts.splice(0, k);
+    this.count -= gone;
+    if (this.count === 0) { this.buffered = null; this.held = this.ends = []; return; }
+    this.buffered = this.buffered?.slice(gone) ?? null;
+    this.held = this.held.map((v) => v.slice(gone, this.count));
     this.ends = this.ends.slice(k).map((e) => e - gone);
     this.alone = this.alone.map((i) => i - gone);
     this.tested = this.tested.slice(gone);
     this.from -= gone; this.to -= gone;
+  }
+  /** Bytes of the current group. Where it goes up to the end of a batch, all of that batch counts. */
+  private groupBytes(): number {
+    let sum = 0;
+    this.ends.forEach((end, p) => {
+      const { batch, rows } = this.parts[p]!, start = Math.max(this.from, end - rows), stop = Math.min(this.to, end);
+      if (start < stop) { const whole = batchSize(batch!.columns); sum += stop < end ? Math.ceil(whole / rows) * (stop - start) : whole; }
+    });
+    return sum;
+  }
+  /** The buffered batch that some rows are in, and where they are there. */
+  private rowsIn(rows: Int32Array): { readonly batch: RecordBatch; readonly rows: Int32Array } {
+    const empty = (): RecordBatch => RecordBatch.empty((this.leftStreams ? this.plan.right : this.plan.left).schema);
+    return this.apart ? gather(this.parts, this.ends, rows, empty) : { batch: this.buffered ?? empty(), rows };
   }
 
   // ---- output ----
@@ -202,22 +256,23 @@ class Merge {
   }
   private putAlone(rows: ArrayLike<number>): void {
     if (rows.length === 0) return;
-    const { schema, columns, left } = this.plan;
-    this.put(combine(schema, columns, RecordBatch.empty(left.schema), null, this.buffered!, Int32Array.from(rows), rows.length, { left: true }));
+    const { schema, columns, left } = this.plan, { batch, rows: at } = this.rowsIn(Int32Array.from(rows));
+    this.put(combine(schema, columns, RecordBatch.empty(left.schema), null, batch, at, rows.length, { left: true }));
   }
   /** Puts out the pairs collected so far. */
   private freezeStreamed(): void {
     const { n, plan } = this, { filter, schema, columns } = plan;
     if (n === 0) return;
     this.n = 0;
-    let si = this.si.subarray(0, n), bi = this.bi.subarray(0, n);
-    const s = this.streamed!, b = this.buffered ?? RecordBatch.empty((this.leftStreams ? plan.right : plan.left).schema), [l, r] = this.leftStreams ? [s, b] : [b, s];
+    const was = this.bi.subarray(0, n), { batch: b, rows } = this.rowsIn(was), s = this.streamed!;
+    let si = this.si.subarray(0, n), bi = rows;
+    const [l, r] = this.leftStreams ? [s, b] : [b, s];
     if (filter !== null && !this.outer) {
       const kept = this.leftStreams ? filterPairs(filter, l, si, r, bi) : filterPairs(filter, l, bi, r, si);
       [si, bi] = this.leftStreams ? [kept.li, kept.ri] : [kept.ri, kept.li];
     } else if (filter !== null) {
-      const real = rowsWhere(Uint8Array.from(bi, (i) => (i < 0 ? 1 : 0)), 0), y = pick(bi, real), pass = this.test(l, r, pick(si, real), y);
-      if (this.full) for (let k = 0; k < y.length; k++) { const i = y[k]!; if (this.tested[i] !== 2) this.tested[i] = 1 + pass[k]!; }
+      const real = rowsWhere(Uint8Array.from(bi, (i) => (i < 0 ? 1 : 0)), 0), pass = this.test(l, r, pick(si, real), pick(bi, real));
+      if (this.full) for (let k = 0; k < real.length; k++) { const i = was[real[k]!]!; if (this.tested[i] !== 2) this.tested[i] = 1 + pass[k]!; }
       [si, bi] = this.settle(si, bi, pass);
     }
     if (this.existence) { for (let k = 0; k < si.length; k++) this.matched[si[k]!] = 1; return; }
@@ -255,28 +310,30 @@ class Merge {
 
   /** Goes on until more input is needed or many rows are ready. */
   advance(): Need {
-    const { outer, existence, size, si, bi, matched } = this, filter = this.plan.filter !== null, bufferRows = this.buffered?.numRows ?? 0;
+    const { outer, existence, size, si, bi, matched } = this, filter = this.plan.filter !== null;
     for (;;) {
       if (this.ended) return 'end';
-      if (this.deferred && this.n + this.lateRows >= size) { this.freezeAll(); this.putLate(); return 'room'; }
+      if (this.deferred && this.n + this.lateRows >= size) { if (this.wants()) return 'disk'; this.freezeAll(); this.putLate(); return 'room'; }
       const s = this.streamed!, streamRows = s === null ? 0 : s.numRows;
       if (existence && this.bufferEnded) return 'streamed';
       const { row } = this;
       let c = -1;
       if (this.streamEnded) c = 1;
-      else if (!this.bufferEnded) { this.order ??= keyOrder(this.keys(s, true), this.keys(this.buffered!, false), this.plan.sortOptions, this.plan.nullEqualsNull); c = this.order(row, this.from); }
+      else if (!this.bufferEnded) { this.order ??= keyOrder(this.keys(s, true), this.held, this.plan.sortOptions, this.plan.nullEqualsNull); c = this.order(row, this.from); }
       if (c > 0) {
         if (this.full && !this.groupMatched) for (let i = this.from; i < this.to; i++) this.alone.push(i);
         if (!this.nextGroup()) return 'buffered';
         continue;
       }
       if (c < 0) {
-        if (outer) { si[this.n] = row; bi[this.n++] = -1; if (this.n >= size) { this.at = 0; this.freezeAll(); if (++this.row >= streamRows) return 'streamed'; return 'room'; } }
+        if (outer) { if (this.n + 1 >= size && this.wants()) return 'disk'; si[this.n] = row; bi[this.n++] = -1; if (this.n >= size) { this.at = 0; this.freezeAll(); if (++this.row >= streamRows) return 'streamed'; return 'room'; } }
       } else if (existence && (!filter || matched[row] === 1)) { matched[row] = 1; this.at = 0; }
       else {
+        if (existence && !this.groupMatched && this.memory !== null) { this.memory.note(this.groupBytes()); this.groupMatched = true; }
         // Pairs with the rows of the group; `at` says how far that got before the space for pairs was used up.
         if (this.at < this.from) this.at = this.from;
         const { to } = this, k = Math.min(to - this.at, size - this.n), end = this.n + k;
+        if (end === size && this.wants(this.at, this.at + k)) return 'disk';
         for (let i = this.n, j = this.at; i < end; i++, j++) { si[i] = row; bi[i] = j; }
         this.n = end; this.at += k;
         if (end === size) {
@@ -293,7 +350,8 @@ class Merge {
       if (++this.row >= streamRows) return 'streamed';
     }
   }
-  finish(): void {
+  async finish(): Promise<void> {
+    if (this.wants()) await this.load();
     this.freezeAll();
     this.finishStreamed();
     this.putLate();
@@ -302,19 +360,22 @@ class Merge {
 }
 
 export async function* runMergeJoin(plan: SortMergeJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-  const m = metricsOf(plan, partition, ctx), join = new Merge(plan, ctx.batchSize), { out } = join, leftStreams = !plan.type.startsWith('Right');
-  const streamed = new Reader(leftStreams ? plan.left : plan.right, partition, ctx, m), buffered = new Reader(leftStreams ? plan.right : plan.left, partition, ctx, m);
+  const { type, filter } = plan, leftStreams = !type.startsWith('Right'), [outer, inner] = leftStreams ? [plan.left, plan.right] : [plan.right, plan.left];
+  const memory = ctx.reserve(`SMJStream[${partition}]`, true), spiller = ctx.spiller(plan, inner.schema, partition), m = metricsOf(plan, partition, ctx), { limited } = memory, peak = m?.memory ?? null;
+  const streamed = new Reader(outer, partition, ctx, m), buffered = new Reader(inner, partition, ctx, m), counts = (limited || peak !== null) && (filter !== null || !isExistence(type));
+  const join = new Merge(plan, ctx.batchSize, counts ? new PartMemory(memory, spiller, peak) : null, limited), { out } = join;
   try {
-    join.setStreamed(await streamed.next());
+    if (limited && isExistence(type) && filter !== null) { yield* existenceOnDisk(plan, streamed, buffered, out, memory, spiller, peak, ctx); return; }
+    await join.setStreamed(await streamed.next());
     for (let need: Need = join.ended ? 'end' : 'buffered'; need !== 'end';) {
-      if (need === 'streamed') join.setStreamed(await streamed.next()); else if (need === 'buffered') await join.loadGroup(buffered, m);
+      if (need === 'streamed') await join.setStreamed(await streamed.next()); else if (need === 'buffered') await join.loadGroup(buffered); else if (need === 'disk') await join.load();
       const stop = m?.joinTime.time();
       need = join.advance();
       stop?.();
       for (let r = out.take(); r !== null; r = out.take()) yield r;
       await ctx.breathe();
     }
-    join.finish();
+    await join.finish();
     for (let r = out.take(); r !== null; r = out.take()) yield r;
-  } finally { await streamed.close(); await buffered.close(); }
+  } finally { await streamed.close(); await buffered.close(); await join.close(); memory.close(); }
 }

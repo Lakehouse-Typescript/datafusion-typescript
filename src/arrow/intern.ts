@@ -1,4 +1,5 @@
 import { type DataType, isFloat, valueType } from './datatype.ts';
+import { GrowingBytes, widthOf } from './size.ts';
 import { Vector, type NumData, type Raw, type WideData, UnionValue, storageOf, isBig, concat } from './vector.ts';
 import { IntervalValue } from '../util/time.ts';
 
@@ -84,6 +85,48 @@ class LongTable {
   }
 }
 
+/** Texts up to this length are hashed here. For longer ones the hash that the engine keeps with each string pays off. */
+const SHORT = 64;
+/** Ids of short texts. Twice as fast as a `Map` for strings that were just made, whose hash is not known yet. */
+class TextTable {
+  /** Texts by id. Ids that belong to other values have an empty text. */
+  private readonly texts: string[] = [];
+  private size = 0;
+  /** Id + 1 and hash of each entry. */
+  private slots: Int32Array;
+  constructor(expected: number) { let n = 64; while (n < expected * 4) n *= 2; this.slots = new Int32Array(n); }
+  /** The id of a text. New ones get `fresh`, unless that is -1. */
+  id(x: string, fresh: number): number {
+    const { slots, texts } = this, mask = slots.length - 2, g = shortHash(x);
+    let h = (g << 1) & mask, s: number;
+    while ((s = slots[h]!) !== 0) {
+      if (slots[h + 1] === g && texts[s - 1] === x) return s - 1;
+      h = (h + 2) & mask;
+    }
+    if (fresh < 0) return -1;
+    while (texts.length < fresh) texts.push('');
+    texts.push(x);
+    slots[h] = fresh + 1; slots[h + 1] = g;
+    if (++this.size * 4 > slots.length) this.grow();
+    return fresh;
+  }
+  private grow(): void {
+    const old = this.slots, slots = (this.slots = new Int32Array(old.length * 4)), mask = slots.length - 2;
+    for (let i = 0; i < old.length; i += 2) {
+      if (old[i] === 0) continue;
+      let h = (old[i + 1]! << 1) & mask;
+      while (slots[h] !== 0) h = (h + 2) & mask;
+      slots[h] = old[i]!; slots[h + 1] = old[i + 1]!;
+    }
+  }
+}
+function shortHash(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  return h ^ (h >>> 13);
+}
+
 const DENSE = 1 << 21;
 /** Gives each distinct value of a column a small integer: the first new value gets 0, the next 1, and so on. Null is a value too. */
 class ColumnTable {
@@ -92,15 +135,19 @@ class ColumnTable {
   private readonly mode: 'num' | 'str' | 'key';
   /** Direct lookup for small non-negative integers: id + 1. */
   private dense = new Int32Array(0);
+  /** All other numbers, each at the place its hash gives or after it, with id + 1 at the same place of `slots`. */
+  private keys = new Float64Array(0);
   private slots = new Int32Array(0);
-  private keys = new Float64Array(16);
-  private keyIds = new Int32Array(16);
   private used = 0;
+  /** How many values are expected. */
+  private expected = 0;
   private readonly map = new Map<string | bigint, number>();
   private longs: LongTable | null = null;
+  private texts: TextTable | null = null;
   nullId = -1;
   private minusZeroId = -1;
   private readonly parts: Vector[] = [];
+  private readonly bytes = new GrowingBytes();
   private lastDict: Vector | null = null;
   private lastIds = new Int32Array(0);
   /** Whether to hold on to one row of each value, for `values()`. */
@@ -116,6 +163,8 @@ class ColumnTable {
     this.mode = s === 'str' ? 'str' : s === 'list' || s === 'struct' || s === 'union' || s === 'bin' || s === 'interval' ? 'key' : 'num';
   }
 
+  /** Bytes that a value takes, on average for types whose values differ in size. */
+  valueBytes(): number { return widthOf(valueType(this.type)) ?? (this.size === 0 ? 0 : this.bytes.of(this.parts) / this.size); }
   /** One vector holding each distinct value at its id. */
   values(): Vector {
     if (this.parts.length === 0) return Vector.empty(this.type);
@@ -190,10 +239,11 @@ class ColumnTable {
     }
     const map = this.map, text = this.exact ? exactText : keyText;
     if (this.mode === 'str' && storageOf(v.type) === 'str') {
-      const d = v.data as string[];
+      const d = v.data as string[], short = (this.texts ??= new TextTable(this.expected));
       for (let i = 0; i < n; i++) {
         if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
         const x = d[i]!;
+        if (x.length <= SHORT) { const id = short.id(x, insert ? this.size : -1); if (id === this.size) this.size++; out[i] = id; continue; }
         let id = map.get(x);
         if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); } else id = -1; }
         out[i] = id;
@@ -257,32 +307,33 @@ class ColumnTable {
   /** Looks up a double; returns the current size when it was just added. */
   private number(x0: number, insert: boolean): number {
     const x = x0 === 0 ? 0 : x0;
-    if (this.slots.length === 0) { if (!insert) return -1; this.slots = new Int32Array(32); }
-    let slots = this.slots, mask = slots.length - 1, h = hashNumber(x) & mask;
-    const nan = x !== x;
-    for (;;) {
-      const s = slots[h]!;
-      if (s === 0) break;
-      const k = this.keys[s - 1]!;
-      if (k === x || (nan && k !== k)) return this.keyIds[s - 1]!;
+    if (this.used * 2 >= this.slots.length) { if (!insert && this.used === 0) return -1; this.makeRoom(); }
+    const { slots, keys } = this, mask = slots.length - 1, nan = x !== x;
+    let h = hashNumber(x) & mask, s: number;
+    while ((s = slots[h]!) !== 0) {
+      const k = keys[h]!;
+      if (k === x || (nan && k !== k)) return s - 1;
       h = (h + 1) & mask;
     }
     if (!insert) return -1;
-    if (this.used === this.keys.length) {
-      const k = new Float64Array(this.used * 2), d = new Int32Array(this.used * 2);
-      k.set(this.keys); d.set(this.keyIds);
-      this.keys = k; this.keyIds = d;
-    }
-    this.keys[this.used] = x;
-    this.keyIds[this.used] = this.size;
-    slots[h] = ++this.used;
-    if (this.used * 2 > slots.length) {
-      slots = this.slots = new Int32Array(slots.length * 4);
-      mask = slots.length - 1;
-      for (let j = 0; j < this.used; j++) { let g = hashNumber(this.keys[j]!) & mask; while (slots[g] !== 0) g = (g + 1) & mask; slots[g] = j + 1; }
-    }
+    keys[h] = x;
+    slots[h] = this.size + 1;
+    this.used++;
     return this.size;
   }
+  private makeRoom(): void {
+    const { keys, slots } = this;
+    let room = Math.max(32, slots.length * 4);
+    while (room < this.expected * 2) room *= 2;
+    const mask = room - 1, k = (this.keys = new Float64Array(room)), s = (this.slots = new Int32Array(room));
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i] === 0) continue;
+      let h = hashNumber(keys[i]!) & mask;
+      while (s[h] !== 0) h = (h + 1) & mask;
+      k[h] = keys[i]!; s[h] = slots[i]!;
+    }
+  }
+  expect(n: number): void { this.expected = n; }
 }
 
 /** Maps pairs of small integers to consecutive ids. */
@@ -351,6 +402,8 @@ export class KeyTable {
   }
   /** The id of each row's key, adding keys not seen before. */
   intern(vs: readonly Vector[], n: number): Int32Array { return this.run(vs, n, true); }
+  /** Says that about `n` rows will be added, most of them with keys of their own. */
+  expect(n: number): void { for (const c of this.cols) c.expect(n); }
   /** The id of each row's key, or -1 where it was never added. */
   find(vs: readonly Vector[], n: number): Int32Array { return this.run(vs, n, false); }
   /** The key columns, one row per id. */
@@ -374,6 +427,8 @@ export class KeyTable {
     }
     return out;
   }
+  /** Per column how many different values there are, and how many bytes one takes on average. */
+  columnSizes(): { readonly count: number; readonly bytes: number }[] { return this.cols.map((c) => ({ count: c.size, bytes: c.valueBytes() })); }
   /** Bytes held by the table, roughly. */
   byteSize(): number { return this.size * 24 * Math.max(1, this.cols.length); }
 }
@@ -385,31 +440,38 @@ function encodedKey(t: DataType, col: Vector): Vector {
 }
 
 const hashText = (s: string): number => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193); return h ^ (h >>> 15); };
-const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string' ? hashText(v) : typeof v === 'number' ? hashNumber(v === 0 ? 0 : v) : typeof v === 'bigint' ? hashBig(v) : hashText(keyText(v)));
+const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string' ? hashText(v) : typeof v === 'number' ? hashNumber(v || 0) : typeof v === 'bigint' ? hashBig(v) : hashText(keyText(v)));
 const hashBig = (v: bigint): number => (v >= -9223372036854775808n && v <= 18446744073709551615n ? hashLong(Number(BigInt.asIntN(32, v)), Number(BigInt.asIntN(32, v >> 32n))) : hashText(keyText(v)));
+const NULL_HASH = 0x9e37;
+/** Hashes of dictionaries, which many batches share. */
+const dictHashes = new WeakMap<Vector, Int32Array>();
+/** The hash of each value of a column, the same for plain and encoded columns. */
+function hashColumn(v: Vector): Int32Array {
+  const n = v.length, out = new Int32Array(n), { data, validity, codes } = v;
+  if (codes !== null) {
+    let d = dictHashes.get(v.dict!);
+    if (d === undefined) dictHashes.set(v.dict!, (d = hashColumn(v.dict!)));
+    for (let i = 0; i < n; i++) out[i] = validity !== null && validity[i] === 0 ? NULL_HASH : d[codes[i]!]!;
+    return out;
+  }
+  const s = storageOf(v.type);
+  if ((data instanceof Float64Array && s !== 'str') || (data instanceof Int32Array && s === 'i32')) {
+    for (let i = 0; i < n; i++) out[i] = validity !== null && validity[i] === 0 ? NULL_HASH : hashNumber(data[i]! || 0);
+  } else if (s === 'wide' && !Array.isArray(data)) {
+    const w = halves(data as BigInt64Array), top = data instanceof BigUint64Array ? 2 ** 32 : 0;
+    for (let i = 0; i < n; i++) {
+      const lo = w[2 * i]!, hi = w[2 * i + 1]!, x = (hi < 0 ? hi + top : hi) * 4294967296 + (lo >>> 0);
+      out[i] = validity !== null && validity[i] === 0 ? NULL_HASH : x <= 9007199254740991 && x >= -9007199254740991 ? hashNumber(x) : hashLong(lo, hi);
+    }
+  } else for (let i = 0; i < n; i++) out[i] = hashRaw(v.get(i));
+  return out;
+}
 /** A hash per row over all columns. Rows with equal values get the same one, however the columns are stored. */
 export function hashRows(vs: readonly Vector[], n: number): Uint32Array {
   const out = new Uint32Array(n);
   for (const v of vs) {
-    const add = (i: number, h: number): void => { const x = Math.imul(out[i]! ^ h, 0x85ebca6b); out[i] = x ^ (x >>> 13); };
-    if (v.codes !== null) {
-      const d = hashRows([v.dict!], v.dict!.length), { codes, validity } = v, none = hashRows([new Vector(v.type, 1, new Float64Array(1), new Uint8Array(1))], 1)[0]!;
-      for (let i = 0; i < n; i++) add(i, validity !== null && validity[i] === 0 ? none : d[codes[i]!]!);
-      continue;
-    }
-    const s = storageOf(v.type);
-    // One more round, so that plain and encoded columns agree.
-    const mix = (h: number): number => { const x = Math.imul(h, 0x85ebca6b); return (x ^ (x >>> 13)) >>> 0; };
-    if (v.data instanceof Float64Array && s !== 'str') {
-      const { data, validity } = v;
-      for (let i = 0; i < n; i++) { const x = data[i]!; add(i, mix(validity !== null && validity[i] === 0 ? 0x9e37 : hashNumber(x === 0 ? 0 : x))); }
-    } else if (s === 'wide' && !Array.isArray(v.data)) {
-      const { data, validity } = v, w = halves(data as BigInt64Array), top = data instanceof BigUint64Array ? 2 ** 32 : 0;
-      for (let i = 0; i < n; i++) {
-        const lo = w[2 * i]!, hi = w[2 * i + 1]!, x = (hi < 0 ? hi + top : hi) * 4294967296 + (lo >>> 0);
-        add(i, mix(validity !== null && validity[i] === 0 ? 0x9e37 : x <= 9007199254740991 && x >= -9007199254740991 ? hashNumber(x) : hashLong(lo, hi)));
-      }
-    } else for (let i = 0; i < n; i++) add(i, mix(hashRaw(v.get(i))));
+    const h = hashColumn(v);
+    for (let i = 0; i < n; i++) { const x = Math.imul(out[i]! ^ h[i]!, 0x85ebca6b); out[i] = x ^ (x >>> 13); }
   }
   return out;
 }

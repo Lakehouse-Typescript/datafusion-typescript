@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { RecordBatch } from '../arrow/batch.ts';
+import { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
 import { sliceBytes } from '../arrow/size.ts';
+import { Vector } from '../arrow/vector.ts';
 import { type IpcCompression, IpcStreamReader, IpcWriter } from '../datasource/ipc.ts';
 import { FileSink } from '../datasource/source.ts';
 import { type Metric, readableSize } from '../physical/metrics.ts';
@@ -87,6 +88,20 @@ async function* chunksOf(path: string): AsyncGenerator<Uint8Array, void, undefin
   } finally { await f.close(); }
 }
 
+/** Leaves out the dictionary values that no row has, if there are more values than rows. */
+export function trimDictionary(v: Vector): Vector {
+  const { dict, codes, validity, length: n } = v;
+  if (v.type.kind !== 'Dictionary' || dict === null || codes === null || n === 0 || dict.length <= n) return v;
+  const place = new Int32Array(dict.length).fill(-1), used = new Int32Array(n), out = new Int32Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    if (validity !== null && validity[i] === 0) continue;
+    const c = codes[i]!;
+    if (place[c]! < 0) { place[c] = count; used[count++] = c; }
+    out[i] = place[c]!;
+  }
+  return Vector.encoded(v.type, out, dict.take(used.subarray(0, Math.max(1, count))), validity);
+}
 /** Writes one file. The file is created with the first batch. */
 export class SpillWriter {
   private readonly spiller: Spiller;
@@ -106,8 +121,8 @@ export class SpillWriter {
     await this.out!.sink.write(chunk);
   }
   /** Adds a batch and gives the memory it will take when read again. */
-  async append(b: RecordBatch): Promise<number> {
-    const { spiller } = this, { schema, folder, metrics, compression } = spiller;
+  async append(all: RecordBatch): Promise<number> {
+    const { spiller } = this, { schema, folder, metrics, compression } = spiller, b = all.columns.some((c) => c.dict !== null) ? new RecordBatch(all.schema, all.columns.map(trimDictionary), all.numRows) : all;
     if (this.out === null) {
       const path = folder.path(this.what);
       this.out = { path, sink: await FileSink.create(path, 'wx'), ipc: new IpcWriter(schema, { format: 'stream', compression, alignment: 8 }) };
@@ -122,6 +137,8 @@ export class SpillWriter {
     if (b.numRows > this.longest) this.longest = b.numRows;
     return size;
   }
+  /** Makes what was added readable while the file is still being written. Gives its path and length. */
+  async flush(): Promise<{ readonly path: string; readonly bytes: number }> { const { path, sink } = this.out!; await sink.flush(); return { path, bytes: this.bytes }; }
   /** Ends the file, or gives null if nothing was written. */
   async finish(): Promise<SpillFile | null> {
     const { out } = this;

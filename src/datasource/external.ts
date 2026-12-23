@@ -4,17 +4,18 @@ import { extname } from 'node:path';
 import { Field, type Schema, typeEquals } from '../arrow/datatype.ts';
 import { ListingTable, PARTITION_TYPE, checkPartitions, inferPartitions, inferSchema } from '../catalog/listing.ts';
 import type { TableProvider } from '../catalog/provider.ts';
+import { StreamTable } from '../catalog/stream.ts';
 import { TableUrl } from '../catalog/url.ts';
 import { columnsOf } from '../logical/expr.ts';
 import type { CreateExternalTable } from '../logical/plan.ts';
 import type { SessionState } from '../physical/plan.ts';
-import { arrowErr, configErr, execErr, notImpl, planErr } from '../util/errors.ts';
+import { arrowErr, configErr, execErr, planErr } from '../util/errors.ts';
 import { formatFor } from './format.ts';
 
 const TYPES = new Set(['PARQUET', 'CSV', 'JSON', 'NDJSON', 'AVRO', 'ARROW']);
 export async function createExternalTable(op: CreateExternalTable, state: SessionState): Promise<TableProvider> {
   if (!TYPES.has(op.fileType.toUpperCase())) throw execErr(`Unable to find factory for ${op.fileType}`);
-  if (op.unbounded || Object.entries(op.options).some(([k, v]) => k.toLowerCase() === 'unbounded' && v.toLowerCase() === 'true')) throw notImpl('Stream tables');
+  if (op.unbounded || Object.entries(op.options).some(([k, v]) => k.toLowerCase() === 'unbounded' && v.toLowerCase() === 'true')) return StreamTable.create(op, state);
   return listingTable(op, state);
 }
 const sameFields = (a: Schema, b: Schema): boolean => a.fields.length === b.fields.length && a.fields.every((f, i) => { const g = b.fields[i]!; return f.name === g.name && f.nullable === g.nullable && typeEquals(f.type, g.type); });

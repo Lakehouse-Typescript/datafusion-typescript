@@ -3,7 +3,7 @@ import { DataType as D, Field } from '../../arrow/datatype.ts';
 import { Scalar, Vector } from '../../arrow/vector.ts';
 import { sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateFunction } from '../types.ts';
-import { allValid, counts, doc, doubles, fit, noDistinct } from './state.ts';
+import { ObjectBytes, allValid, counts, doc, doubles, fit, noDistinct } from './state.ts';
 
 const NONE: Float64Array = new Float64Array(0);
 const column = (v: Vector): Float64Array => v.plain().data as Float64Array;
@@ -79,10 +79,14 @@ class Pairs implements Accumulator {
   private readonly x: 0 | 1;
   n = NONE; mx = NONE; my = NONE; sxx = NONE; syy = NONE; sxy = NONE;
   private readonly kept: readonly (typeof NAMES)[number][];
-  constructor(result: PairResult, x: 0 | 1, kept: readonly (typeof NAMES)[number][]) { this.result = result; this.x = x; this.kept = kept; }
+  /** DataFusion has an object for all groups only for correlations, for the others one for each. */
+  private readonly single: boolean;
+  private readonly bytes = new ObjectBytes();
+  constructor(result: PairResult, x: 0 | 1, kept: readonly (typeof NAMES)[number][], single: boolean) { this.result = result; this.x = x; this.kept = kept; this.single = single; }
   private resize(n: number): void { if (n > this.n.length) for (const k of NAMES) this[k] = fit(this[k], n); }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.resize(numGroups);
+    this.bytes.note(groups.length, numGroups);
     const xs = column(args[this.x]!), ys = column(args[1 - this.x]!), valid = allValid(args), { n, mx, my, sxx, syy, sxy } = this;
     for (let i = 0; i < xs.length; i++) {
       if (valid !== null && valid[i] === 0) continue;
@@ -113,6 +117,7 @@ class Pairs implements Accumulator {
   state(numGroups: number): Vector[] { this.resize(numGroups); return [counts(this.n, numGroups), ...this.kept.slice(1).map((k) => doubles(this[k], numGroups))]; }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.resize(numGroups);
+    this.bytes.note(groups.length, numGroups);
     const none = new Float64Array(state[0]!.length), [bn, bmx, bmy, bxx, byy, bxy] = NAMES.map((k) => { const at = this.kept.indexOf(k); return at < 0 ? none : column(state[at]!); }), { n, mx, my, sxx, syy, sxy } = this;
     for (let i = 0; i < bn!.length; i++) {
       const g = groups[i]!, a = n[g]!, b = bn![i]!, k = a + b, dx = bmx![i]! - mx[g]!, dy = bmy![i]! - my[g]!;
@@ -121,7 +126,7 @@ class Pairs implements Accumulator {
       sxx[g]! += bxx![i]! + (dx * dx * a * b) / k; syy[g]! += byy![i]! + (dy * dy * a * b) / k; sxy[g]! += bxy![i]! + (dx * dy * a * b) / k;
     }
   }
-  byteSize(): number { return this.n.byteLength * 6; }
+  byteSize(): number { return this.single ? this.n.length * 48 : this.bytes.of(this.kept.length * 8 + 16); }
 }
 /** The result from the count, the means and the sums of squares and products; null returns the count itself. */
 type PairResult = ((n: number, mx: number, my: number, sxx: number, syy: number, sxy: number) => number | undefined) | null;
@@ -140,7 +145,7 @@ const pair = (name: string, aliases: string[], x: 0 | 1, result: PairResult, tex
   signature: signature(sig.exact(D.Float64, D.Float64), 'immutable', name === 'corr' ? ['y', 'x'] : undefined),
   returnType: () => (result === null ? D.UInt64 : D.Float64),
   ...(result === null ? { returnField: () => new Field(name, D.UInt64, false), emptyValue: () => Scalar.uint64(0) } : {}),
-  create(a) { noDistinct(a, name); return new Pairs(result, x, kept); },
+  create(a) { noDistinct(a, name); return new Pairs(result, x, kept, name === 'corr'); },
   rejectsDistinct: true,
   stateTypes: () => kept.map((k) => (k === 'n' ? D.UInt64 : D.Float64)),
   doc: doc('Statistical', text, x === 1 ? `${name}(expression_y, expression_x)` : `${name}(expression1, expression2)`),

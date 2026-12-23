@@ -1,6 +1,7 @@
 // Ported from Apache DataFusion's datasource-parquet/{opener/mod,opener/early_stop,push_decoder,row_filter}.rs (Apache-2.0).
 /* Reading the Parquet files of one partition: only the columns, row groups, pages and rows that the scan needs. */
 import { RecordBatch } from '../arrow/batch.ts';
+import { sizeRead } from '../arrow/size.ts';
 import { DataType as D, Schema } from '../arrow/datatype.ts';
 import { cast } from '../arrow/cast.ts';
 import { cmpScalar } from '../arrow/scalar.ts';
@@ -17,7 +18,7 @@ import type { Statistics } from '../physical/statistics.ts';
 import { DataFusionError } from '../util/errors.ts';
 import type { PartitionedFile } from './file-group.ts';
 import { type ReadPlan, filterPlanOf, leavesOf, readPlanOf } from './file-parquet-columns.ts';
-import { ParquetMetrics } from './file-parquet-metrics.ts';
+import { CachedReads, ParquetMetrics } from './file-parquet-metrics.ts';
 import { type GroupAccess, PagePredicate, pruneByBloomFilters, pruneByLimit, pruneByStatistics, ruledOut, sortByStatistics } from './file-parquet-prune.ts';
 import type { ParquetSource } from './file-parquet.ts';
 import { type FileRun, forFile } from './file-scan.ts';
@@ -45,7 +46,7 @@ async function* readFile(source: ParquetSource, run: FileRun, file: PartitionedF
       const impossible = ruledOutBy(source.predicate, known, table.all, f.schema), groups = await choose(source, scan.limit, scan.preserveOrder, file, f, predicate, impossible, m);
       done(inRange(f, file, options.get('execution.parquet.row_group_range_assignment')).reduce((n, g) => n + g.compressedSize(), 0) - groups.reduce((n, g) => n + g.group.compressedSize(), 0));
       if (groups.length === 0) return;
-      const reader = new GroupReader(f, source.projection.map((p) => ({ expr: adapt(fixed(p.expr)), name: p.name })), out, source.pushdown ? predicate : null, options.bool('execution.parquet.reorder_filters'), options.get('execution.parquet.max_predicate_cache_size') !== '0', options.bool('execution.parquet.force_filter_selections'), ctx.batchSize, m);
+      const reader = new GroupReader(f, source.projection.map((p) => ({ expr: adapt(fixed(p.expr)), name: p.name })), out, source.pushdown ? predicate : null, options.bool('execution.parquet.reorder_filters'), ctx.analyze && options.get('execution.parquet.max_predicate_cache_size') !== '0', options.bool('execution.parquet.force_filter_selections'), ctx.batchSize, m);
       const watch = new FilterWatch(predicate), dynamic = watch.isWatching && groups.length > 1 && groups.every((g) => g.ranges === null), stops = pruner?.isWatching === true;
       let left = scan.limit ?? Infinity, wait: readonly GroupAccess[] = groups, first = true;
       while (wait.length > 0 && left > 0) {
@@ -164,7 +165,9 @@ class GroupReader {
   /** Whether to count the values that filters keep for the output. */
   private readonly counts: boolean;
   private readonly exactRuns: boolean;
-  private filtering: boolean | null = null;
+  /** Whether the filters are in use. Rows of row groups where all pass need no test. */
+  private filtering: boolean;
+  private gaveRows = true;
   constructor(file: ParquetFile, projection: readonly ProjectionExpr[], out: Schema, predicate: PhysicalExpr | null, cheapFirst: boolean, counts: boolean, exactRuns: boolean, batchSize: number, m: ParquetMetrics) {
     this.file = file; this.out = out; this.batchSize = batchSize; this.m = m; this.counts = counts; this.exactRuns = exactRuns;
     const es = projection.map((p) => p.expr), plan = (this.plan = readPlanOf(es, file)), at = positions(plan.columns), numbered = file.schema.fields.length, wanted = es.flatMap(columnsOf).find((c) => c.index >= numbered);
@@ -180,15 +183,19 @@ class GroupReader {
       return [{ expr: over(e, from), plan: p, bytes: file.rowGroups.reduce((n, g) => n + g.compressedSize(leaves), 0), shared: p.columns.flatMap((c, i) => (file.leafOf(c) >= 0 && at.has(c) ? [[i, c] as const] : [])) }];
     });
     this.filters = cheapFirst ? filters.sort((a, b) => a.bytes - b.bytes) : filters;
+    this.filtering = filters.length > 0;
   }
   /** Gives at most `limit` rows. */
   async *read({ group, ranges, full }: GroupAccess, limit: number): AsyncGenerator<RecordBatch, void, undefined> {
-    const filter = this.filters.length > 0 && !full, fetched: ReadOptions['fetched'] = new Map(), { plan, starts } = this;
-    if (this.filters.length > 0 && filter !== this.filtering) { this.filtering = filter; if (!filter) this.m.filterSkipped(1); }
+    // After a row group without any rows, the filters stay as they are.
+    if (this.filters.length > 0 && this.gaveRows && full === this.filtering) { this.filtering = !full; if (full) this.m.filterSkipped(1); }
+    const filter = this.filtering, fetched: ReadOptions['fetched'] = new Map(), { plan, starts } = this;
+    this.gaveRows = !filter;
     if (!filter && starts === null) { for await (const b of this.file.read({ ...options(plan), rowGroups: [group.index], batchSize: this.batchSize, limit, ...(ranges !== null && { rowRanges: () => ranges }) })) yield this.project(b); return; }
     let rows: Rows = ranges === null ? null : rowsIn(ranges), held: ReadonlyMap<number, Vector> = new Map();
     if (filter) ({ rows, held } = await this.filter(group, rows, limit, fetched));
     if (rows !== null && rows.length > limit) rows = rows.subarray(0, limit);
+    if (rows !== null && rows.length > 0) this.gaveRows = true;
     const total = Math.min(limit, rows?.length ?? group.numRows), rest = { ...plan, columns: plan.columns.filter((c) => !held.has(c)) };
     let at = 0;
     for await (const b of this.batches(group, rest, rows, fetched, total)) {
@@ -200,7 +207,12 @@ class GroupReader {
       at += n;
     }
   }
-  private project(b: RecordBatch): RecordBatch { return projectBatch(this.projection, this.out, b); }
+  private project(b: RecordBatch): RecordBatch {
+    for (const c of b.columns) sizeRead(c, 'parquet');
+    const out = projectBatch(this.projection, this.out, b);
+    this.projection.forEach(({ expr }, i) => { if (expr.kind === 'literal') sizeRead(out.columns[i]!, 'constant'); });
+    return out;
+  }
   /** Positions of rows in the file. */
   private numbers(start: number, rows: Rows, at: number, n: number): Vector {
     const out = new Float64Array(n);
@@ -227,11 +239,11 @@ class GroupReader {
   }
   /** Finds the rows that pass, at most `limit`, and keeps the values that were read for that and are part of the output. */
   private async filter(group: RowGroup, rows: Rows, limit: number, fetched: ReadOptions['fetched']): Promise<{ readonly rows: Rows; readonly held: ReadonlyMap<number, Vector> }> {
-    const { m, filters } = this, held = new Map<number, Vector>(), reads = !this.counts ? null : new CachedReads(group.numRows, this.batchSize, this.exactRuns);
+    const { m, filters } = this, held = new Map<number, Vector>(), reads = this.counts ? new CachedReads(this.file, group, this.batchSize, this.exactRuns) : null;
     for (const [i, { expr, plan, shared }] of filters.entries()) {
       const last = i === filters.length - 1, found: Int32Array[] = [], parts = shared.map((): Vector[] => []);
       let at = 0, hits = 0;
-      if (reads !== null) for (const [, c] of shared) reads.read(c, rows);
+      if (reads !== null && shared.length > 0) await reads.read(shared.map(([, c]) => c), plan, rows);
       for await (const b of this.batches(group, plan, rows, fetched)) {
         const n = b.numRows, stop = m.filterTime.time();
         let idx: Int32Array | null;
@@ -251,7 +263,7 @@ class GroupReader {
       shared.forEach(([, c], j) => { held.set(c, concat(parts[j]!, this.file.schema.fields[c]!.type)); });
       if (hits === 0) return { rows: new Int32Array(0), held };
     }
-    if (reads !== null) { for (const c of held.keys()) reads.read(c, rows !== null && rows.length > limit ? rows.subarray(0, limit) : rows); m.kept.add(reads.decoded); m.reused.add(reads.served); }
+    if (reads !== null && held.size > 0) { await reads.read([...held.keys()], this.plan, rows !== null && rows.length > limit ? rows.subarray(0, limit) : rows); m.kept.add(reads.decoded); m.reused.add(reads.served); }
     return { rows, held };
   }
 }
@@ -267,42 +279,4 @@ function joined(parts: readonly Int32Array[], n: number): Int32Array {
   let at = 0;
   for (const p of parts) { out.set(p, at); at += p.length; }
   return out;
-}
-
-/**
- * Counts the values that filters decode for the output and how many of them are used again, for the metrics. The
- * numbers are those of a reader that decodes and keeps such columns in batches of fixed size.
- */
-class CachedReads {
-  decoded = 0;
-  served = 0;
-  private readonly kept = new Set<string>();
-  private readonly total: number;
-  private readonly batchSize: number;
-  private readonly exactRuns: boolean;
-  constructor(total: number, batchSize: number, exactRuns: boolean) { this.total = total; this.batchSize = batchSize; this.exactRuns = exactRuns; }
-  read(column: number, rows: Rows): void {
-    const { total, batchSize } = this;
-    let got = 0;
-    for (const [start, end] of rows === null ? [[0, total] as const] : this.runs(rows)) {
-      for (let at = start; at < end; ) {
-        const batch = Math.floor(at / batchSize), stop = Math.min(end, (batch + 1) * batchSize, at + batchSize - got), key = `${column}/${batch}`;
-        if (this.kept.has(key)) this.served += stop - at; else { this.kept.add(key); this.decoded += Math.min(batchSize, total - batch * batchSize); }
-        got = (got + stop - at) % batchSize;
-        at = stop;
-      }
-    }
-  }
-  /** Runs of rows that are read together: single runs, or whole stretches when there are many short ones. */
-  private runs(rows: Int32Array): readonly RowRange[] {
-    const out: [number, number][] = [], { total, batchSize } = this;
-    let last = -1, count = 0;
-    for (const r of rows) { if (last >= 0 && r === out.at(-1)![1]) out.at(-1)![1]++; else { count += r === 0 ? 1 : 2; out.push([r, r + 1]); } last = r; }
-    if (rows.length > 0 && last !== total - 1) count++;
-    const enough = Math.floor(total / 32) + 1;
-    if (this.exactRuns || enough > total || count < enough) return out;
-    const spans: RowRange[] = [];
-    for (let i = 0; i < rows.length; i += batchSize) spans.push([rows[i]!, rows[Math.min(rows.length, i + batchSize) - 1]! + 1]);
-    return spans;
-  }
 }

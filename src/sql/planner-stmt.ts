@@ -6,7 +6,7 @@ import { columnAt, project, scan } from '../logical/builder.ts';
 import type { Constraint } from '../logical/deps.ts';
 import { CastExpr, ColumnExpr, type Expr, PlaceholderExpr, type SortKey, columnsOf, literal, typeAndMetadata, walk } from '../logical/expr.ts';
 import { Analyze, CopyTo, Ddl, type DdlOp, Dml, EmptyRelation, Explain, type ExplainFormat, type LogicalPlan, type MergeActionPlan, type MergeClausePlan, Show, type ShowKind, StatementNode, type StatementOp, visitPlan } from '../logical/plan.ts';
-import { DFSchema, TableRef } from '../logical/schema.ts';
+import { DFSchema, TableRef, fieldNotFound } from '../logical/schema.ts';
 import { METRIC_CATEGORIES, type MetricCategory, explainFormat, metricCategories, metricLevel } from '../logical/explain-options.ts';
 import { castTo, fieldOf } from '../logical/types.ts';
 import { DataFusionError, configErr, execErr, notImpl, planErr, schemaErr, sqlErr } from '../util/errors.ts';
@@ -443,12 +443,16 @@ export class StatementPlanner extends QueryPlanner {
     return keys.flatMap((k) => this.sortKeys([k], new DFSchema(looseColumns(k.expr, (i) => this.ident(i)).map((n) => ({ qualifier: null, field: new Field(n, D.Null, true) }))), scope, false));
   }
 }
+/** Operators whose meaning depends on the types of their operands. */
+const TYPED = new Set(['||', '@>', '<@']);
+/** The columns of an expression whose table is not known yet. */
 function looseColumns(e: SqlExpr, ident: (i: Ident) => string): string[] {
   const out = new Set<string>();
   const go = (x: unknown): void => {
     if (Array.isArray(x)) { x.forEach(go); return; }
     if (x === null || typeof x !== 'object') return;
-    const n = x as { k?: string; id?: Ident };
+    const n = x as { k?: string; id?: Ident; op?: string };
+    if (n.k === 'binary' && TYPED.has(n.op!)) { const before = out.size; Object.values(x).forEach(go); if (out.size > before) throw fieldNotFound(null, [...out][before]!, []); return; }
     if (n.k === 'ident' && n.id !== undefined) out.add(ident(n.id)); else Object.values(x).forEach(go);
   };
   go(e);

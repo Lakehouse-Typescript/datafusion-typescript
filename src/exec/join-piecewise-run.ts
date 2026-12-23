@@ -3,6 +3,7 @@
 import { RecordBatch } from '../arrow/batch.ts';
 import { compare } from '../arrow/compare.ts';
 import { DataType as D } from '../arrow/datatype.ts';
+import { batchSize, sizeCopied } from '../arrow/size.ts';
 import { sortIndices } from '../arrow/sort.ts';
 import { Scalar, Vector, toVector } from '../arrow/vector.ts';
 import type { TaskContext } from '../physical/plan.ts';
@@ -10,6 +11,7 @@ import { Coalescer } from './batches.ts';
 import { readBuildSide } from './join-build.ts';
 import { type KeyOrder, keyOrder } from './join-keys.ts';
 import type { PiecewiseMergeJoinExec } from './join-piecewise.ts';
+import { BuildMemory } from './join-memory.ts';
 import { rowsWhere } from './join-rows.ts';
 import { type ColumnIndex, type JoinMetrics, combine, joinMetrics, joinShape, passing, pick } from './join-utils.ts';
 
@@ -26,7 +28,8 @@ interface Buffered {
   readers: number;
 }
 async function buffer(plan: PiecewiseMergeJoinExec, ctx: TaskContext, m: JoinMetrics | null): Promise<Buffered> {
-  const { buffered, streamed, on, sort } = plan, batch = await readBuildSide(buffered, 0, ctx, m), keys = on[0].column(batch), n = batch.numRows, nulls = keys.type.kind === 'Null' ? n : keys.nullCount;
+  const { buffered, streamed, on, sort } = plan, memory = new BuildMemory(ctx, 'PiecewiseMergeJoinInput', m?.buildMemory ?? null), side = await readBuildSide(buffered, 0, ctx, m, memory), { batch } = side, keys = on[0].column(batch), n = batch.numRows, nulls = keys.type.kind === 'Null' ? n : keys.nullCount;
+  if (memory.counts) memory.take(side.size + batchSize([keys]));
   const [start, end] = sort.nullsFirst ? [nulls, n] : [0, n - nulls];
   return { batch, keys, start, end, matched: end, readers: streamed.partitioning.count };
 }
@@ -44,6 +47,8 @@ function extremeRow(v: Vector, descending: boolean): number | null {
 }
 const columnsOf = (plan: PiecewiseMergeJoinExec): readonly ColumnIndex[] => joinShape(plan.buffered.schema, plan.streamed.schema, plan.type).columns;
 
+/** Notes that the rows of the left input were copied in ranges. */
+function copied(b: RecordBatch, columns: readonly ColumnIndex[]): RecordBatch { b.columns.forEach((c, i) => { if (columns[i]!.side === 'left') sizeCopied(c); }); return b; }
 /** Inner, left, right and full joins. */
 async function* pairs(plan: PiecewiseMergeJoinExec, partition: number, ctx: TaskContext, m: JoinMetrics | null): AsyncGenerator<RecordBatch, void, undefined> {
   const { type, schema, streamed, on, op, sort } = plan, b = await ctx.shared(plan, () => buffer(plan, ctx, m)), { batch: left, start, end } = b;
@@ -64,11 +69,11 @@ async function* pairs(plan: PiecewiseMergeJoinExec, partition: number, ctx: Task
         const c = Math.min(size - p, end - at), to = p + c;
         ri.fill(row, p, to);
         for (; p < to; p++) li[p] = at++;
-        if (p === size) { p = 0; yield combine(schema, columns, left, li, batch, ri, size); await ctx.breathe(); }
+        if (p === size) { p = 0; yield copied(combine(schema, columns, left, li, batch, ri, size), columns); await ctx.breathe(); }
       }
       if ((i & 1023) === 1023) await ctx.breathe();
     }
-    if (p > 0) yield combine(schema, columns, left, li.subarray(0, p), batch, ri.subarray(0, p), p);
+    if (p > 0) yield copied(combine(schema, columns, left, li.subarray(0, p), batch, ri.subarray(0, p), p), columns);
   }
   if (--b.readers > 0 || type === 'Inner' || type === 'Right') return;
   const rest = outsideOf(b), none = RecordBatch.empty(streamed.schema);
@@ -101,16 +106,22 @@ async function* leftExistence(plan: PiecewiseMergeJoinExec, partition: number, c
 
 /** The value of the left input that matches most rows; null if there is none. */
 async function extreme(plan: PiecewiseMergeJoinExec, ctx: TaskContext, m: JoinMetrics | null): Promise<Scalar | null> {
-  const { buffered, on, op } = plan, descending = op.startsWith('>');
+  const { buffered, on, op } = plan, descending = op.startsWith('>'), memory = new BuildMemory(ctx, 'PiecewiseMergeJoinBufferedExtreme', m?.buildMemory ?? null);
   let best: Vector | null = null;
-  for (let p = 0; p < buffered.partitioning.count; p++) for await (const batch of buffered.execute(p, ctx)) {
-    if (m !== null) { m.buildBatches.value++; m.buildRows.value += batch.numRows; }
-    const keys = on[0].column(batch), i = extremeRow(keys, descending);
-    if (i === null) continue;
-    const next = keys.slice(i, 1);
-    if (best === null || keyOrder([next], [best], [{ descending, nullsFirst: !descending }], true)(0, 0) < 0) best = next;
+  for (let p = 0; p < buffered.partitioning.count; p++) {
+    const held = ctx.reserve(`PiecewiseMergeJoinBufferedFold[${p}]`);
+    for await (const batch of buffered.execute(p, ctx)) {
+      if (m !== null) { m.buildBatches.value++; m.buildRows.value += batch.numRows; }
+      const keys = on[0].column(batch);
+      if (held.limited) held.mustResize(batchSize([keys]));
+      const i = extremeRow(keys, descending);
+      if (i === null) continue;
+      const next = keys.slice(i, 1);
+      if (best === null || keyOrder([next], [best], [{ descending, nullsFirst: !descending }], true)(0, 0) < 0) best = next;
+    }
+    held.close();
   }
-  if (m !== null && best !== null) m.buildMemory.value += best.byteSize();
+  if (memory.counts) memory.take(batchSize([best === null ? Vector.nulls(on[0].field(buffered.schema).type, 1) : Vector.from(best.type, [best.get(0)])]));
   return best === null ? null : Scalar.fromVector(best, 0);
 }
 /** Semi, anti and mark joins that keep rows of the right input. */

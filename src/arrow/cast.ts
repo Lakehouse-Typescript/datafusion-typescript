@@ -2,7 +2,7 @@ import { DataType as D, type DataType, type DecimalType, type StructType, type L
 import { Vector, Scalar, type Datum, type Raw, type NumData, allocNum, andValidity, elementField, encodeAs, storageOf, isBig, EMPTY_BYTES, NO_DATA } from './vector.ts';
 import { formatter, DEFAULT_FORMAT, type FormatOptions } from './display.ts';
 import { castErr, execErr, arrowErr, planErr, DataFusionError } from '../util/errors.ts';
-import { MAX_SAFE, I64_MAX, I64_MIN, U64_MAX, decimalToFloat, divRoundHalfUp, f16round, floatToDecimal, formatDecimal, norm, parseDecimal, parseFloatStrict, parseInteger, pow10, pow10n, rustFloatDebug } from '../util/num.ts';
+import { MAX_SAFE, I64_MAX, I64_MIN, U64_MAX, decimalToFloat, divRoundHalfUp, f16round, floatToDecimal, formatDecimal, norm, parseDecimal, parseFloatStrict, parseInteger, pow10, pow10n, powi, rustFloatDebug } from '../util/num.ts';
 import { IntervalValue, NS_PER_DAY, NS_PER_SEC, NANO_RANGE, checkNanoRange, floorDivBig, formatDate, formatTime, getZone, parseDate, parseInterval, parseTime, parseTimestamp, resolveLocal, toNanos } from '../util/time.ts';
 import { TICK_NS, decimalLimit, mapWide, overDict } from './arith.ts';
 import { canCast } from './coercion.ts';
@@ -151,7 +151,7 @@ function toDecimal(v: Vector, t: DecimalType, opts: CastOptions): Vector {
     return each(v, t, opts, (x) => {
       const r = floatToDecimal(x as number, t.precision, t.scale);
       if (r !== null) return r;
-      const m = (x as number) * 10 ** t.scale;
+      const m = (x as number) * powi(10, t.scale);
       if (!opts.safe && Number.isFinite(m) && Math.abs(m) < 2 ** (t.kind === 'Decimal256' ? 255 : t.kind === 'Decimal128' ? 127 : t.kind === 'Decimal64' ? 63 : 31)) throw precisionError(t, BigInt(Math.round(m)));
       return undefined;
     }, (x) => castErr(`Cannot cast to ${t.kind}(${t.precision}, ${t.scale}). Overflowing on ${rustFloatDebug(x as number, f.kind !== 'Float64')}`));
@@ -248,6 +248,9 @@ export function textToTicks(s: string, unit: TimeUnit, tz: string | null): bigin
   return floorDivBig(ns, TICK_NS[unit]);
 }
 
+/** The bytes of a text. For short ones Node shares memory between them, which `TextEncoder` does not. */
+const utf8 = (s: string): Uint8Array => { const b = Buffer.from(s); return new Uint8Array(b.buffer, b.byteOffset, b.length); };
+
 function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
   const n = v.length, d = v.data as string[], valid = v.validity;
   const fail = (x: Raw): Error => castErr(`Cannot cast string '${x as string}' to value of ${typeToString(t)} type`);
@@ -290,8 +293,8 @@ function fromText(v: Vector, t: DataType, opts: CastOptions): Vector {
       return new IntervalValue(0, iv.months * 30 + iv.days, iv.nanos);
     }, fail);
     case 'Binary': case 'LargeBinary': case 'BinaryView': case 'FixedSizeBinary': {
-      const enc = new TextEncoder(), out = new Array<Uint8Array>(n);
-      for (let i = 0; i < n; i++) { out[i] = valid !== null && valid[i] === 0 ? EMPTY_BYTES : enc.encode(d[i]!); if (t.kind === 'FixedSizeBinary' && (valid === null || valid[i] === 1) && out[i]!.length !== t.size) throw arrowErr(`Invalid argument error: Byte slice has incorrect length: expected ${t.size}, got ${out[i]!.length}`); }
+      const out = new Array<Uint8Array>(n);
+      for (let i = 0; i < n; i++) { out[i] = valid !== null && valid[i] === 0 ? EMPTY_BYTES : utf8(d[i]!); if (t.kind === 'FixedSizeBinary' && (valid === null || valid[i] === 1) && out[i]!.length !== t.size) throw arrowErr(`Invalid argument error: Byte slice has incorrect length: expected ${t.size}, got ${out[i]!.length}`); }
       return new Vector(t, n, out, valid);
     }
     default: throw unsupported(v.type, t);
@@ -438,7 +441,8 @@ export function castStruct(v: Vector, t: StructType, opts: CastOptions): Vector 
   if (!shared && f.fields.length !== t.fields.length) throw planErr(`Cannot cast struct with ${f.fields.length} fields to ${t.fields.length} fields because there is no field name overlap`);
   const kids = t.fields.map((x, i) => {
     const k = shared ? f.fields.findIndex((y) => y.name === x.name) : i;
-    return k < 0 ? Vector.nulls(x.type, n) : castVector(v.children[k]!, x.type, opts);
+    if (k < 0) return Vector.nulls(x.type, n);
+    try { return castVector(v.children[k]!, x.type, opts); } catch (e) { throw e instanceof DataFusionError ? e.context(`While casting struct field '${x.name}'`) : e; }
   });
   return Vector.struct(t, kids, n, v.validity);
 }

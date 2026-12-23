@@ -10,6 +10,7 @@ import { Coalescer } from './batches.ts';
 import type { AsOfJoinExec } from './join-asof.ts';
 import { readBuildSide } from './join-build.ts';
 import { keyOrder } from './join-keys.ts';
+import { BuildMemory } from './join-memory.ts';
 import { combine } from './join-utils.ts';
 
 /** One byte per row: 1 if none of the values is null. Null if there are no nulls. */
@@ -34,9 +35,8 @@ export async function* runAsOfJoin(plan: AsOfJoinExec, partition: number, ctx: T
   if (partitions !== 1) throw internalErr(`Assertion failed: right_partitions == 1 (left: ${partitions}, right: 1): AsOfJoinExec requires one right partition, found ${partitions}`);
   const memory = ctx.analyze ? ctx.metrics(plan).peak('build_mem_used', partition) : null;
   const r = await ctx.shared(plan, async () => {
-    const used = [...columns.flatMap((c) => (c.side === 'right' ? [c.index] : [])), ...[...on.map((p) => p[1]), match.right].flatMap((e) => columnsOf(e).map((c) => c.index))], b = await readBuildSide(right, 0, ctx, null, used);
-    if (memory !== null) memory.value += b.byteSize();
-    return new Right(plan, b);
+    const used = [...columns.flatMap((c) => (c.side === 'right' ? [c.index] : [])), ...[...on.map((p) => p[1]), match.right].flatMap((e) => columnsOf(e).map((c) => c.index))], side = await readBuildSide(right, 0, ctx, null, new BuildMemory(ctx, 'AsOfJoinInput', memory), used);
+    return new Right(plan, side.batch);
   });
   const { keyValid, valueValid } = r, end = r.batch.numRows, options = on.map(() => ASC), out = new Coalescer(schema, ctx.batchSize, null, Infinity);
   const strict = !match.op.endsWith('='), above = match.op.startsWith('<');

@@ -113,7 +113,7 @@ test('errors', () => { for (const [call, text] of ERRORS) assert.throws(() => ru
 
 test('names and documentation', () => {
   assert.deepEqual(windowFunctions.map((f) => f.name).sort(), ['cume_dist', 'dense_rank', 'first_value', 'lag', 'last_value', 'lead', 'nth_value', 'ntile', 'percent_rank', 'rank', 'row_number']);
-  for (const f of windowFunctions) assert.ok(f.doc && f.doc.description.endsWith('.') && f.doc.syntax.startsWith(`${f.name}(`), f.name);
+  for (const f of windowFunctions) assert.ok(f.doc && f.doc.description.length > 10 && f.doc.syntax.startsWith(`${f.name}(`), f.name);
 });
 
 test('the expected results are those of DataFusion', { skip: python === '' && 'DATAFUSION_PYTHON is not set' }, () => {

@@ -20,7 +20,13 @@ export interface ByteSink {
 
 const outside = (offset: number, length: number, size: number): DataFusionError =>
   new DataFusionError('IO', `cannot read ${length} bytes at offset ${offset} of a source of ${size} bytes`);
-const io = (e: unknown): DataFusionError => new DataFusionError('IO', (e as Error).message, { cause: e });
+const SYSTEM: Readonly<Record<string, string>> = { ENOENT: 'No such file or directory', EACCES: 'Permission denied', EEXIST: 'File exists', ENOTDIR: 'Not a directory', EISDIR: 'Is a directory', ENOSPC: 'No space left on device', EMFILE: 'Too many open files' };
+/** An error of the operating system, in the words that DataFusion has for it. */
+export function ioError(e: unknown): DataFusionError {
+  if (e instanceof DataFusionError) return e;
+  const { message, code = '', errno = 0 } = e as NodeJS.ErrnoException, text = SYSTEM[code];
+  return new DataFusionError('IO', text === undefined ? message : `${text} (os error ${Math.abs(errno)})`, { cause: e });
+}
 
 export class MemorySource implements ByteSource {
   readonly bytes: Uint8Array;
@@ -52,7 +58,7 @@ export class FileSource implements ByteSource {
       const s = await handle.stat();
       if (s.isDirectory()) throw new Error(`${path} is a directory`);
       return new FileSource(path, handle, s.size, s.mtimeMs);
-    } catch (e) { await handle?.close(); throw io(e); }
+    } catch (e) { await handle?.close(); throw ioError(e); }
   }
   async read(offset: number, length: number): Promise<Uint8Array> {
     if (!(offset >= 0 && length >= 0 && offset + length <= this.size)) throw outside(offset, length, this.size);
@@ -65,7 +71,7 @@ export class FileSource implements ByteSource {
         if (bytesRead === 0) throw new Error(`${this.path} is shorter than expected`);
         at += bytesRead;
       }
-    } catch (e) { throw io(e); }
+    } catch (e) { throw ioError(e); }
     return buf;
   }
   async close(): Promise<void> { await this.handle.close(); }
@@ -95,7 +101,7 @@ export class FileSink implements ByteSink {
   private constructor(handle: FileHandle) { this.handle = handle; }
   /** Creates the file, or empties it if it exists. With `flags` 'a' appends to it, with 'wx' fails if it exists. */
   static async create(path: string, flags: 'w' | 'wx' | 'a' = 'w'): Promise<FileSink> {
-    try { return new FileSink(await open(path, flags)); } catch (e) { throw io(e); }
+    try { return new FileSink(await open(path, flags)); } catch (e) { throw ioError(e); }
   }
   async write(chunk: Uint8Array): Promise<void> {
     if (chunk.length === 0) return;
@@ -103,7 +109,8 @@ export class FileSink implements ByteSink {
     this.size += chunk.length;
     if (this.size >= 1 << 20) await this.flush();
   }
-  private async flush(): Promise<void> {
+  /** Hands everything to the system, so that it can be read. */
+  async flush(): Promise<void> {
     let chunks = this.pending;
     this.pending = [];
     this.size = 0;
@@ -117,7 +124,7 @@ export class FileSink implements ByteSink {
         chunks = chunks.slice(k);
         if (left > 0) chunks[0] = chunks[0]!.subarray(left);
       }
-    } catch (e) { throw io(e); }
+    } catch (e) { throw ioError(e); }
   }
   async close(): Promise<void> {
     try { await this.flush(); } finally { await this.handle.close(); }
@@ -143,14 +150,14 @@ export class StagedFileSink implements ByteSink {
     const { pending, staged } = this;
     this.pending = [];
     this.size = 0;
-    if (!this.started) { try { await mkdir(dirname(staged), { recursive: true }); } catch (e) { throw io(e); } }
+    if (!this.started) { try { await mkdir(dirname(staged), { recursive: true }); } catch (e) { throw ioError(e); } }
     const f = await FileSink.create(staged, this.started ? 'a' : 'wx');
     this.started = true;
     try { for (const c of pending) await f.write(c); } finally { await f.close(); }
   }
   async close(): Promise<void> {
     if (!this.started || this.size > 0) await this.flush();
-    try { await rename(this.staged, this.path); } catch (e) { await this.abort(); throw io(e); }
+    try { await rename(this.staged, this.path); } catch (e) { await this.abort(); throw ioError(e); }
   }
   async abort(): Promise<void> { if (this.started) await rm(this.staged, { force: true }); }
 }

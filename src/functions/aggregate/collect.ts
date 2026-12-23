@@ -4,12 +4,13 @@ import { Scalar, Vector, concat, type Raw } from '../../arrow/vector.ts';
 import { decimalLimit } from '../../arrow/arith.ts';
 import { cast } from '../../arrow/cast.ts';
 import { scalarText } from '../../arrow/display.ts';
+import { GrowingBytes, room, widthOf } from '../../arrow/size.ts';
 import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { execErr, internalErr, notImpl, planErr } from '../../util/errors.ts';
 import { norm, rustFloat } from '../../util/num.ts';
 import { NullResult, max, min } from './minmax.ts';
-import { allValid, doc, fit, fitWith, fromDoubles } from './state.ts';
+import { ObjectBytes, allValid, doc, fit, fitWith, fromDoubles } from './state.ts';
 
 /** Remembers every row, to lay them out group by group in arrival order. */
 class Rows {
@@ -20,7 +21,9 @@ class Rows {
   private groups: (Int32Array | null)[] = [];
   /** Rows taken out again, counted from each group's first. */
   private gone = new Int32Array(0);
+  private readonly bytes = new GrowingBytes();
   constructor(type: DataType, skipNulls: boolean) { this.type = type; this.skipNulls = skipNulls; }
+  get batches(): number { return this.parts.length; }
   private kept(v: Vector, groups: Int32Array): [Vector, Int32Array] {
     const valid = this.skipNulls && v.nullCount > 0 ? v.validBytes() : null;
     if (valid === null) return [v, groups];
@@ -73,7 +76,10 @@ class Rows {
     for (let i = 0; i < n; i++) { const g = groups![i]!; if (skip[g] === 0) order[next[g]!++] = i; else skip[g]!--; }
     return { values: joined.take(order), offsets };
   }
-  byteSize(): number { return this.parts.reduce((s, p) => s + p.byteSize(), 0) + this.groups.reduce((s, g) => s + (g?.byteLength ?? 0), 0); }
+  /** The number of rows. */
+  get length(): number { return this.parts.reduce((n, p) => n + p.length, 0); }
+  /** Bytes of the rows themselves. */
+  valueBytes(): number { return this.bytes.of(this.parts); }
 }
 
 class ArrayAgg implements Accumulator {
@@ -90,7 +96,7 @@ class ArrayAgg implements Accumulator {
     return Vector.list(this.type, offsets, values, valid);
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.rows.byteSize(); }
+  byteSize(): number { const { rows } = this; return rows.valueBytes() + rows.length * 8 + room(rows.batches) * 40; }
 }
 export const arrayAgg: AggregateFunction = {
   name: 'array_agg',
@@ -107,21 +113,26 @@ This aggregation function can only mix DISTINCT and ORDER BY if the ordering exp
 class StringAgg implements Accumulator {
   private readonly sep: string;
   private readonly text: (string | null)[] = [];
+  /** Length of all texts. */
+  private chars = 0;
   constructor(sep: string) { this.sep = sep; }
   private resize(n: number): void { while (this.text.length < n) this.text.push(null); }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.resize(numGroups);
     const v = args[0]!.plain(), d = v.data as string[], valid = allValid([v]), { text, sep } = this;
+    let chars = 0;
     for (let i = 0; i < d.length; i++) {
       if (valid !== null && valid[i] === 0) continue;
       const g = groups[i]!, t = text[g]!;
       text[g] = t === null ? d[i]! : t + sep + d[i]!;
+      chars += t === null ? d[i]!.length : sep.length + d[i]!.length;
     }
+    this.chars += chars;
   }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.update(state, groups, numGroups); }
   evaluate(numGroups: number): Vector { this.resize(numGroups); return Vector.from(D.LargeUtf8, this.text.slice(0, numGroups)); }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { let n = 0; for (const t of this.text) n += 16 + (t === null ? 0 : t.length); return n; }
+  byteSize(): number { return room(this.text.length) * 24 + this.chars; }
 }
 const TEXT = [D.LargeUtf8, D.Utf8], SEP = { LargeUtf8: [D.Utf8, D.LargeUtf8, D.Null, D.Utf8View], Utf8View: [D.Utf8View, D.LargeUtf8, D.Null, D.Utf8] };
 export const stringAgg: AggregateFunction = {
@@ -145,16 +156,18 @@ class NthValue implements Accumulator {
   private readonly n: number;
   private readonly rows: Rows;
   private cnt = new Float64Array(0);
+  private readonly bytes = new ObjectBytes();
   constructor(type: DataType, n: number) { this.type = type; this.n = n; this.rows = new Rows(type, false); }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
     const v = args[0]!;
+    this.bytes.note(groups.length, numGroups);
     if (this.n < 0) { this.rows.add(v, groups, numGroups); return; }
     // Counting from the start, later rows are not needed.
     const cnt = (this.cnt = fit(this.cnt, numGroups)), keep: number[] = [];
     for (let i = 0; i < v.length; i++) if (cnt[groups[i]!]!++ < this.n) keep.push(i);
     if (keep.length > 0) { const idx = Int32Array.from(keep); this.rows.add(v.take(idx), idx.map((i) => groups[i]!), numGroups); }
   }
-  merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.rows.addLists(state[0]!, groups, numGroups); }
+  merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.bytes.note(groups.length, numGroups); this.rows.addLists(state[0]!, groups, numGroups); }
   evaluate(numGroups: number): Vector {
     const { values, offsets } = this.rows.layout(numGroups), at = new Int32Array(numGroups);
     for (let g = 0; g < numGroups; g++) {
@@ -164,7 +177,7 @@ class NthValue implements Accumulator {
     return values.length === 0 ? Vector.nulls(this.type, numGroups) : values.take(at, true);
   }
   state(numGroups: number): Vector[] { const { values, offsets } = this.rows.layout(numGroups); return [Vector.list(D.List(this.type), offsets, values)]; }
-  byteSize(): number { return this.rows.byteSize(); }
+  byteSize(): number { return this.bytes.of(112) + this.bytes.groups * room(this.rows.length / this.bytes.groups) * 64; }
 }
 export const nthValue: AggregateFunction = {
   name: 'nth_value',
@@ -178,6 +191,7 @@ export const nthValue: AggregateFunction = {
   },
   stateTypes: (a) => [D.List(a.returnField.type)],
   orderSensitive: true,
+  rowsNeeded: (a) => Number(a.scalars[1]!.value),
   rejectsDistinct: true,
   doc: doc('Statistical', 'Returns the nth value in a group of values.', 'nth_value(expression, n ORDER BY expression)'),
 };
@@ -237,6 +251,7 @@ export class Fraction {
     try { this.seen[g] = this.range(p); } catch (e) { throw execErr((e as Error).message); }
   }
   private differ(a: number, b: number): Error { return execErr(`Percentile value for '${this.fn}' must be constant across the aggregation, found differing values ${rustFloat(a)} and ${rustFloat(b)}`); }
+  get constant(): number | null { return this.fixed === null ? null : this.get(0); }
   get(g: number): number {
     const p = this.fixed ?? (g < this.seen.length ? this.seen[g]! : NaN);
     if (p !== p) throw execErr(`Percentile value for '${this.fn}' could not be determined: no non-null percentile value was seen`);
@@ -274,6 +289,10 @@ function select(a: Float64Array, l: number, r: number, k: number): void {
 }
 
 const SCALE = 1_000_000;
+/** The value at a `part` of the way between two neighbours. */
+export const interpolate = (low: number, high: number, part: number): number => low + (high - low) * (Math.trunc(part * SCALE) / SCALE);
+/** The rank that median or percentile_cont asks for, as a fraction, if it is the same for all rows. */
+export function constantFraction(f: AggregateFunction, a: AggregateArgs): number | null { return f === median ? 0.5 : new Fraction(a, 1, 'PERCENTILE_CONT').constant; }
 const truncDiv = (x: number, d: number): number => Math.trunc(x / d);
 /** `lower + (upper - lower) * weight / 10^6` in whole numbers, avoiding a difference that the type cannot hold. */
 function between(lower: number | bigint, upper: number | bigint, weight: number, limit: bigint): number | bigint {
@@ -288,9 +307,11 @@ function between(lower: number | bigint, upper: number | bigint, weight: number,
 class Percentile implements Accumulator {
   private readonly type: DataType;
   private readonly rows: Rows;
+  private groups = 0;
   private readonly fraction: { get(g: number): number; read?: Fraction['read']; column?: Fraction['column'] };
   constructor(type: DataType, fraction: Percentile['fraction']) { this.type = type; this.rows = new Rows(type, true); this.fraction = fraction; }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
+    this.groups = numGroups;
     this.fraction.read?.(args[1], groups, numGroups);
     this.rows.add(args[0]!, groups, numGroups);
   }
@@ -311,8 +332,7 @@ class Percentile implements Accumulator {
         if (at === k) { out[g] = low; continue; }
         let high = Infinity;
         if (lo + k + 1 >= m) high = NaN; else for (let i = lo + k + 1; i < m; i++) if (a[i]! < high) high = a[i]!;
-        const w = Math.trunc((at - k) * SCALE);
-        out[g] = limit === null ? low + (high - low) * (w / SCALE) : Number(between(low, high, w, limit));
+        out[g] = limit === null ? interpolate(low, high, at - k) : Number(between(low, high, Math.trunc((at - k) * SCALE), limit));
       }
       return fromDoubles(type, out, numGroups, valid);
     }
@@ -331,10 +351,11 @@ class Percentile implements Accumulator {
     return [Vector.list(D.List(this.type), offsets, values), this.fraction.column?.(numGroups) ?? Vector.constant(D.Float64, this.fraction.get(0), numGroups)];
   }
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
+    this.groups = numGroups;
     this.fraction.read?.(state[1], groups, numGroups);
     this.rows.addLists(state[0]!, groups, numGroups);
   }
-  byteSize(): number { return this.rows.byteSize(); }
+  byteSize(): number { const { groups, rows } = this; return groups === 0 ? 0 : room(groups) * 24 + groups * room(rows.length / groups) * (widthOf(this.type) ?? 8); }
 }
 /** The value of rank `k` among a[lo..end), with -0.0 before 0.0. */
 function nth(a: Float64Array, lo: number, end: number, k: number): number {

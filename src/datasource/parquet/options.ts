@@ -31,6 +31,8 @@ export interface ParquetWriteOptions extends ColumnWriteOptions {
   readonly skipArrowMetadata?: boolean;
   readonly keyValueMetadata?: readonly KeyValue[];
   readonly sortingColumns?: readonly SortingColumn[] | null;
+  /** Counts the different values of each column in a row group. */
+  readonly distinctValues?: boolean;
   /** Overrides by column path, e.g. `a` or `list_col.list.item`. */
   readonly columns?: Readonly<Record<string, ColumnWriteOptions>>;
 }
@@ -39,7 +41,7 @@ export type ResolvedOptions = { readonly [K in keyof ParquetWriteOptions]-?: Exc
 export const WRITE_DEFAULTS: ResolvedOptions = {
   compression: { codec: 'ZSTD', level: 3 }, dictionaryEnabled: true, statisticsEnabled: 'page', encoding: null, bloomFilterEnabled: false, bloomFilterFpp: 0.05, bloomFilterNdv: 1048576,
   maxRowGroupSize: 1048576, maxRowGroupBytes: null, dataPageSizeLimit: 1048576, dataPageRowCountLimit: 20000, dictionaryPageSizeLimit: 1048576, writeBatchSize: 1024, writerVersion: '1.0',
-  createdBy: 'datafusion version 56.0.0', columnIndexTruncateLength: 64, statisticsTruncateLength: 64, skipArrowMetadata: false, keyValueMetadata: [], sortingColumns: null, columns: {},
+  createdBy: 'datafusion version 56.0.0', columnIndexTruncateLength: 64, statisticsTruncateLength: 64, skipArrowMetadata: false, keyValueMetadata: [], sortingColumns: null, distinctValues: false, columns: {},
 };
 export function resolveOptions(o: ParquetWriteOptions): ResolvedOptions {
   const set = Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<ResolvedOptions>, r = { ...WRITE_DEFAULTS, ...set };
@@ -121,6 +123,7 @@ const FILE_SETTINGS: Record<string, (o: Mutable<ParquetWriteOptions>, v: string)
     if (Number(v) === 0) throw configErr('max_row_group_bytes must be greater than 0');
     o.maxRowGroupBytes = Number(v);
   },
+  write_row_group_number_distinct_values: (o, v) => { o.distinctValues = parseBool(v); },
   created_by: (o, v) => { o.createdBy = v; },
   column_index_truncate_length: (o, v) => { o.columnIndexTruncateLength = parseSize(v); },
   statistics_truncate_length: (o, v) => { o.statisticsTruncateLength = parseSize(v); },
@@ -129,7 +132,7 @@ const FILE_SETTINGS: Record<string, (o: Mutable<ParquetWriteOptions>, v: string)
 /** Settings of DataFusion that say how to read, or how many threads write. They are accepted and have no effect here. */
 const IGNORED = new Set(['enable_page_index', 'pruning', 'skip_metadata', 'metadata_size_hint', 'pushdown_filters', 'reorder_filters', 'force_filter_selections', 'schema_force_view_types', 'binary_as_string',
   'coerce_int96', 'coerce_int96_tz', 'bloom_filter_on_read', 'max_predicate_cache_size', 'max_in_list_size', 'enable_rle_to_dictionary', 'row_group_range_assignment', 'allow_single_file_parallelism',
-  'maximum_parallel_row_group_writers', 'maximum_buffered_record_batches_per_stream', 'write_row_group_number_distinct_values', 'content_defined_chunking']);
+  'maximum_parallel_row_group_writers', 'maximum_buffered_record_batches_per_stream', 'content_defined_chunking']);
 
 /** Reads settings by DataFusion's names: `compression`, `compression::column` or `metadata::key`. Starts from `base`. */
 export function parseWriteOptions(settings: Iterable<readonly [string, string]>, base: ParquetWriteOptions = {}): ParquetWriteOptions {

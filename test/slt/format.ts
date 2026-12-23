@@ -3,6 +3,7 @@ import type { RecordBatch } from '../../src/arrow/batch.ts';
 import { type DataType, type Schema, isDecimal, isInteger, isString } from '../../src/arrow/datatype.ts';
 import { DEFAULT_FORMAT, formatter } from '../../src/arrow/display.ts';
 import type { Vector } from '../../src/arrow/vector.ts';
+import { DataFusionError } from '../../src/util/errors.ts';
 
 const NULL_TEXT = { ...DEFAULT_FORMAT, null: 'NULL' };
 
@@ -46,7 +47,7 @@ function cellFormat(t: DataType, spark: boolean): Cell {
     case 'Float16': case 'Float32': return (v, i) => floatText(v.get(i) as number, 12, true);
     case 'Utf8': case 'LargeUtf8': case 'Utf8View': return (v, i) => { const s = v.get(i) as string; return s === '' ? '(empty)' : s.replace(/\n+$/, '').replaceAll('\0', '\\0'); };
     case 'Dictionary': return cellFormat(t.value, spark);
-    default: { const f = formatter(t, NULL_TEXT); return (v, i) => f(v.get(i) as never); }
+    default: { const f = formatter(t, NULL_TEXT); return (v, i) => { try { return f(v.get(i) as never); } catch (e) { if (e instanceof DataFusionError) return `ERROR: ${e.detail}`; throw e; } }; }
   }
 }
 /** Every cell of the result as text; a last cell of several lines becomes rows of their own. */

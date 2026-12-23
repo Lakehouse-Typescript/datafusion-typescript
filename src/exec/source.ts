@@ -70,7 +70,11 @@ export class DataSourceExec extends ExecutionPlan {
   override sortedBy(keys: readonly PhysicalSortKey[]): SortPushdown | null { const r = this.source.sortedBy(keys); return r === null ? null : { plan: this.over(r.source), exact: r.exact }; }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const shared = ctx.shared(this, () => this.source.share(ctx.config), 'source');
-    for await (const b of this.source.open(partition, ctx, this, shared)) yield* splitBatch(b, ctx.batchSize);
+    const size = ctx.batchSize, split = this.source.measured ? ctx.metrics(this).count('batches_split', partition, { category: 'rows' }) : null;
+    for await (const b of this.source.open(partition, ctx, this, shared)) {
+      if (b.numRows > size) split?.add(Math.ceil(b.numRows / size));
+      yield* splitBatch(b, size);
+    }
   }
 }
 

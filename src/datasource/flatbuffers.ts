@@ -18,8 +18,8 @@ export class FbTable {
     this.vtable = at - view.getInt32(at, true);
     if (this.vtable < 0 || this.vtable + 4 > b.length) throw corrupt();
     const size = view.getUint16(this.vtable, true);
-    if (size < 4 || this.vtable + size > b.length) throw corrupt();
-    this.slots = (size - 4) >> 1;
+    if (this.vtable + size > b.length) throw corrupt();
+    this.slots = Math.max(0, (size - 4) >> 1);
   }
   static root(b: Uint8Array): FbTable {
     if (b.length < 8) throw corrupt();
@@ -80,10 +80,9 @@ export const i64At = (v: DataView, p: number): number => v.getInt32(p + 4, true)
 
 /** The value of a table's field: a scalar of 1, 2, 4 or 8 bytes, or (`ref`) something written before. Null leaves the field out. */
 export type FbField = { size: 1 | 2 | 4 | 8; value: number } | { ref: number } | null;
-export const i8 = (value: number): FbField => ({ size: 1, value });
-export const i16 = (value: number): FbField => ({ size: 2, value });
-export const i32 = (value: number): FbField => ({ size: 4, value });
-export const i64 = (value: number): FbField => ({ size: 8, value });
+/** Scalars are left out when they are what a reader takes for a field that is not there. */
+const scalar = (size: 1 | 2 | 4 | 8) => (value: number, usual = 0): FbField => (value === usual ? null : { size, value });
+export const i8 = scalar(1), i16 = scalar(2), i32 = scalar(4), i64 = scalar(8);
 export const ref = (r: number | null): FbField => (r === null ? null : { ref: r });
 
 /** Writes from the back to the front. References are distances from the end of the buffer. */
@@ -91,9 +90,14 @@ export class FbBuilder {
   private b = new Uint8Array(1024);
   private v = new DataView(this.b.buffer);
   private n = 0;
+  /** The widest value so far, which the whole buffer is aligned to. */
+  private widest = 4;
+  /** Where the field offsets of tables are, by their content: tables alike share them. */
+  private readonly shapes = new Map<string, number>();
   /** Reserves `size` bytes such that what follows them is aligned after `extra` more bytes. */
   private prep(align: number, extra: number): void {
     const pad = -(this.n + extra) & (align - 1);
+    if (align > this.widest) this.widest = align;
     while (this.n + pad + extra + 16 > this.b.length) {
       const x = new Uint8Array(this.b.length * 2);
       x.set(this.b, x.length - this.b.length);
@@ -141,31 +145,31 @@ export class FbBuilder {
     this.put(4, items.length / width);
     return this.n;
   }
-  table(fields: readonly FbField[]): number {
-    const start = this.n, at = new Array<number>(fields.length).fill(0);
-    const order = fields.map((f, i) => i).filter((i) => fields[i] !== null).sort((a, b) => sizeOf(fields[a]!) - sizeOf(fields[b]!));
-    for (const i of order) {
-      const f = fields[i]!, size = sizeOf(f);
+  /** Fields are given with their numbers, in the order in which to write them. */
+  table(...fields: readonly (readonly [number: number, value: FbField])[]): number {
+    const start = this.n, at: number[] = [];
+    for (const [k, f] of fields) {
+      if (f === null) continue;
+      const size = 'ref' in f ? 4 : f.size;
       this.prep(size, size);
       if ('ref' in f) this.putRef(f.ref); else this.put(f.size, f.value);
-      at[i] = this.n;
+      at[k] = this.n;
     }
     this.prep(4, 4);
     this.put(4, 0);
-    const table = this.n;
-    let count = fields.length;
-    while (count > 0 && at[count - 1] === 0) count--;
-    this.prep(2, 0);
-    for (let i = count - 1; i >= 0; i--) this.put(2, at[i] === 0 ? 0 : table - at[i]!);
-    this.put(2, table - start);
-    this.put(2, 4 + count * 2);
-    this.v.setInt32(this.b.length - table, this.n - table, true);
+    const table = this.n, shape = [4 + at.length * 2, table - start, ...Array.from(at, (x) => (x === undefined ? 0 : table - x))], key = shape.join();
+    let known = this.shapes.get(key);
+    if (known === undefined) {
+      this.prep(2, 0);
+      for (let i = shape.length - 1; i >= 0; i--) this.put(2, shape[i]!);
+      this.shapes.set(key, (known = this.n));
+    }
+    this.v.setInt32(this.b.length - table, known - table, true);
     return table;
   }
   finish(root: number): Uint8Array {
-    this.prep(8, 4);
+    this.prep(this.widest, 4);
     this.putRef(root);
     return this.b.slice(this.b.length - this.n);
   }
 }
-const sizeOf = (f: Exclude<FbField, null>): number => ('ref' in f ? 4 : f.size);

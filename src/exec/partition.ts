@@ -2,18 +2,23 @@
 /* Spreading rows over partitions and bringing them back together. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { hashRows } from '../arrow/intern.ts';
+import { batchSize } from '../arrow/size.ts';
 import { rowComparator } from '../arrow/sort.ts';
 import { Vector, concat, toVector } from '../arrow/vector.ts';
 import type { Config } from '../session/config.ts';
 import { internalErr, notImpl } from '../util/errors.ts';
 import type { PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts';
+import type { Metric, MetricSet } from '../physical/metrics.ts';
 import { HashPartitioning, type Partitioning, type RangePartitioning, RoundRobin, UnknownPartitioning } from '../physical/partitioning.ts';
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterPhase, type LimitBehavior, PlanProperties, type SortPushdown, type TaskContext, passFilters } from '../physical/plan.ts';
 import { throughProjection } from '../physical/projection.ts';
 import { type Statistics, type StatisticsOf, limitStatistics, mapPrecision, roughly, unknownColumns } from '../physical/statistics.ts';
 import { Coalescer, mergePartitions, mixPartitions } from './batches.ts';
+import type { MemoryReservation } from './memory.ts';
 import { mergeSorted } from './merge.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
+import { SpillQueue } from './spill-pool.ts';
+import type { Spiller } from './spill.ts';
 
 /** Reads all partitions into one, in no particular order. */
 export class CoalescePartitionsExec extends ExecutionPlan {
@@ -99,43 +104,110 @@ export function partitioner(p: Partitioning, input: number, inputs: number): (b:
   }
 }
 
-interface Lane { readonly queue: RecordBatch[]; open: boolean; done: boolean; failure: { readonly error: unknown } | null; wake: (() => void) | null }
+interface Lane {
+  /** What waits to be read. Null stands for a batch that is on disk. */
+  readonly queue: (RecordBatch | null)[];
+  open: boolean;
+  done: boolean;
+  failure: { readonly error: unknown } | null;
+  wake: (() => void) | null;
+  readonly store: Store | null;
+}
+/** Keeps account of the batches of a lane if memory is limited. */
+class Store {
+  readonly memory: MemoryReservation;
+  readonly disk: SpillQueue;
+  /** Bytes of each batch in memory, as they were when the batch came. */
+  private readonly sizes: number[] = [];
+  private held = 0;
+  constructor(memory: MemoryReservation, spiller: Spiller) { this.memory = memory; this.disk = new SpillQueue(spiller); }
+  /** False if there is no memory left for the batch. */
+  pay(b: RecordBatch): boolean {
+    const n = batchSize(b.columns);
+    if (!this.memory.tryGrow(n)) return false;
+    this.sizes.push(n);
+    this.held += n;
+    return true;
+  }
+  /** The oldest batch in memory has been taken. */
+  taken(): void { const n = this.sizes.shift()!; this.held -= n; this.memory.shrink(n); }
+  async close(): Promise<void> { this.memory.shrink(this.held); this.held = this.sizes.length = 0; await this.disk.close(); }
+}
 /**
- * Carries batches from input partitions to output partitions. Inputs only wait while every output still has something to
- * read: a slow output can then never keep the others, which it may depend on, from getting their rows.
+ * Carries batches from input partitions to output partitions. An input only waits while every output still has something
+ * to read from it: a slow output can then never keep the others, which it may depend on, from getting their rows.
  */
 class Exchange {
   /** One lane per output, or one per output and input where the order within each input matters. */
-  readonly lanes: Lane[];
+  readonly lanes: readonly Lane[];
+  /** The lanes that each input fills. */
+  private readonly gates: readonly (readonly Lane[])[];
   private readonly waiting: (() => void)[] = [];
   private started = false;
   private readonly start: (x: Exchange) => void;
-  constructor(count: number, start: (x: Exchange) => void) {
-    this.lanes = Array.from({ length: count }, () => ({ queue: [], open: true, done: false, failure: null, wake: null }));
+  constructor(stores: readonly (Store | null)[], perInput: number, start: (x: Exchange) => void) {
+    this.lanes = stores.map((store) => ({ queue: [], open: true, done: false, failure: null, wake: null, store }));
+    this.gates = Array.from({ length: perInput }, (_, i) => this.lanes.filter((_, k) => k % perInput === i));
     this.start = start;
   }
-  get abandoned(): boolean { return this.lanes.every((l) => !l.open || l.done); }
+  /** Whether batches are paid for. */
+  get limited(): boolean { return this.lanes.length > 0 && this.lanes[0]!.store !== null; }
+  private gate(input: number): readonly Lane[] { return this.gates[input % this.gates.length]!; }
+  /** Whether nobody waits for rows of this input any longer. */
+  abandoned(input: number): boolean { return this.gate(input).every((l) => !l.open || l.done); }
   private notify(l: Lane): void { const w = l.wake; l.wake = null; w?.(); }
   private release(): void { for (const w of this.waiting.splice(0)) w(); }
   put(lane: number, b: RecordBatch): void { const l = this.lanes[lane]!; if (l.open) { l.queue.push(b); this.notify(l); } }
-  /** Resolves once some output has run out of rows. */
-  async room(): Promise<void> { while (this.lanes.every((l) => !l.open || l.done || l.queue.length > 0) && !this.abandoned) await new Promise<void>((r) => this.waiting.push(r)); }
-  abandon(): void { for (const l of this.lanes) { l.open = false; l.queue.length = 0; } this.release(); }
+  /** Like `put`, for limited memory: the batch goes to disk if there is none left. Then waits for room. */
+  async pay(lane: number, input: number, b: RecordBatch): Promise<void> {
+    const l = this.lanes[lane]!, store = l.store!;
+    if (!l.open) return;
+    const kept = store.pay(b);
+    if (!kept) await store.disk.push(b);
+    await this.room(input);
+    if (l.open) { l.queue.push(kept ? b : null); this.notify(l); }
+  }
+  /** Resolves once some output has run out of rows from this input. */
+  async room(input: number): Promise<void> { const g = this.gate(input); while (g.every((l) => !l.open || l.done || l.queue.length > 0) && !this.abandoned(input)) await new Promise<void>((r) => this.waiting.push(r)); }
+  private close(l: Lane): Promise<void> | undefined { l.open = false; l.queue.length = 0; return l.store?.close(); }
+  abandon(): void { for (const l of this.lanes) this.close(l)?.catch(() => {}); this.release(); }
   finish(lane: number): void { const l = this.lanes[lane]!; l.done = true; this.notify(l); this.release(); }
   fail(error: unknown): void { for (const l of this.lanes) { l.failure ??= { error }; l.done = true; this.notify(l); } this.release(); }
   async *read(lane: number): AsyncGenerator<RecordBatch, void, undefined> {
-    const l = this.lanes[lane]!;
+    const l = this.lanes[lane]!, { store } = l;
     if (!this.started) { this.started = true; this.start(this); }
     try {
       for (;;) {
         const b = l.queue.shift();
-        if (b !== undefined) { if (l.queue.length === 0) this.release(); yield b; continue; }
+        if (b !== undefined) {
+          if (l.queue.length === 0) this.release();
+          if (store !== null && b !== null) store.taken();
+          yield b ?? (await store!.disk.take());
+          continue;
+        }
         if (l.failure !== null) throw l.failure.error;
         if (l.done) return;
         await new Promise<void>((r) => { l.wake = r; });
       }
-    } finally { l.open = false; l.queue.length = 0; this.release(); }
+    } finally { const closed = this.close(l); this.release(); await closed; }
   }
+}
+/** How long the steps for one input take, for EXPLAIN ANALYZE. */
+class Clock {
+  private readonly fetch: Metric;
+  private readonly split: Metric;
+  private readonly sends: readonly Metric[];
+  private at = performance.now();
+  constructor(m: MetricSet, input: number, outputs: number) {
+    this.fetch = m.time('fetch_time', input);
+    this.split = m.time('repartition_time', input);
+    this.sends = Array.from({ length: outputs }, (_, o) => m.time('send_time', input, { labels: { outputPartition: String(o) } }));
+  }
+  /** Counts the time since the last call for this step. */
+  private count(m: Metric): void { const now = performance.now(); m.value += Math.round((now - this.at) * 1e6); this.at = now; }
+  fetched(): void { this.count(this.fetch); }
+  divided(): void { this.count(this.split); }
+  sent(output: number): void { this.count(this.sends[output]!); }
 }
 
 export class RepartitionExec extends ExecutionPlan {
@@ -191,34 +263,60 @@ export class RepartitionExec extends ExecutionPlan {
     return next === null ? null : new RepartitionExec(this.input, next, this.keepsOrder);
   }
   protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-    const { input, to, keepsOrder, schema } = this, inputs = input.partitioning.count, outputs = to.count, perInput = keepsOrder ? inputs : 1;
-    const x = ctx.shared(this, () => new Exchange(outputs * perInput, (e) => this.pump(e, ctx)));
-    const lanes = Array.from({ length: perInput }, (_, i) => x.read(partition * perInput + i));
-    if (keepsOrder) { yield* mergeSorted(lanes, input.ordering!, schema, ctx, {}); return; }
-    const ready = new Coalescer(schema, ctx.batchSize);
-    for await (const b of lanes[0]!) { ready.push(b); for (let r = ready.take(); r !== null; r = ready.take()) yield r; }
-    ready.finish();
-    for (let r = ready.take(); r !== null; r = ready.take()) yield r;
+    const { input, keepsOrder, schema } = this, inputs = input.partitioning.count, perInput = keepsOrder ? inputs : 1, spiller = ctx.spiller(this, schema, partition);
+    const x = ctx.shared(this, () => this.exchange(perInput, spiller, ctx)), lanes = Array.from({ length: perInput }, (_, i) => x.read(partition * perInput + i)), store = x.lanes[partition * perInput]?.store ?? null;
+    try {
+      if (keepsOrder) { yield* mergeSorted(lanes, input.ordering!, schema, ctx, { memory: store === null ? null : ctx.reserve(`RepartitionExec[Merge ${partition}]`) }); return; }
+      // Under a limit, batches are put together before they are paid for.
+      if (store !== null) { yield* lanes[0]!; return; }
+      const ready = new Coalescer(schema, ctx.batchSize);
+      for await (const b of lanes[0]!) { ready.push(b); yield* ready.drain(); }
+      ready.finish();
+      yield* ready.drain();
+    } finally { store?.memory.close(); }
+  }
+  private exchange(perInput: number, spiller: Spiller, ctx: TaskContext): Exchange {
+    const stores: (Store | null)[] = [], outputs = this.to.count, metrics = ctx.analyze ? ctx.metrics(this) : null;
+    // Must come before the reservations: at the end of the query, batches give back their memory first.
+    ctx.atEnd(() => { x.abandon(); });
+    for (let o = 0; o < outputs; o++) {
+      const memory = ctx.reserve(`RepartitionExec[${o}]`, true);
+      for (let i = 0; i < perInput; i++) stores.push(memory.limited ? new Store(memory, spiller) : null);
+    }
+    const clocks = metrics === null ? null : Array.from({ length: this.input.partitioning.count }, (_, i) => new Clock(metrics, i, outputs));
+    const x = new Exchange(stores, perInput, (e) => this.pump(e, clocks, ctx));
+    return x;
   }
   /** Reads all input partitions at once. */
-  private pump(x: Exchange, ctx: TaskContext): void {
-    const { input, to, keepsOrder } = this, inputs = input.partitioning.count, all = Array.from({ length: to.count }, (_, i) => i);
+  private pump(x: Exchange, clocks: readonly Clock[] | null, ctx: TaskContext): void {
+    const { input, to, keepsOrder, schema } = this, inputs = input.partitioning.count, all = Array.from({ length: to.count }, (_, i) => i), { limited } = x;
+    const joined = limited && !keepsOrder ? all.map(() => new Coalescer(schema, ctx.batchSize)) : null;
     let open = inputs;
-    ctx.atEnd(() => x.abandon());
     mixPartitions(input, ctx);
     if (inputs === 0) for (const o of all) x.finish(o);
     for (let i = 0; i < inputs; i++) {
+      const lane = (o: number): number => (keepsOrder ? o * inputs + i : o), clock = clocks?.[i];
+      const send = async (o: number, b: RecordBatch): Promise<void> => {
+        if (joined === null) { await x.pay(lane(o), i, b); return; }
+        joined[o]!.push(b);
+        for (const full of joined[o]!.drain()) await x.pay(o, i, full);
+      };
       void (async () => {
         try {
           const split = partitioner(to, i, inputs);
           for await (const b of input.execute(i, ctx)) {
-            if (b.numRows > 0) for (const p of split(b)) x.put(keepsOrder ? p.to * inputs + i : p.to, p.rows);
-            await x.room();
-            if (x.abandoned) break;
+            clock?.fetched();
+            const parts = b.numRows > 0 ? split(b) : [];
+            clock?.divided();
+            for (const p of parts) { if (limited) await send(p.to, p.rows); else x.put(lane(p.to), p.rows); clock?.sent(p.to); }
+            if (!limited) { await x.room(i); clock?.sent(parts.at(-1)?.to ?? 0); }
+            if (x.abandoned(i)) break;
           }
+          clock?.fetched();
+          open--;
+          if (joined !== null && open === 0) for (const o of all) { joined[o]!.finish(); for (const b of joined[o]!.drain()) await x.pay(o, i, b); x.finish(o); }
         } catch (e) { x.fail(e); return; }
-        open--;
-        if (keepsOrder) for (const o of all) x.finish(o * inputs + i); else if (open === 0) for (const o of all) x.finish(o);
+        if (keepsOrder) for (const o of all) x.finish(lane(o)); else if (open === 0) for (const o of all) x.finish(o);
       })();
     }
   }

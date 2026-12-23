@@ -146,7 +146,7 @@ export interface Accumulator {
   state?(numGroups: number): Vector[];
   /** Merges rows of intermediate state produced by `state`. */
   merge?(state: readonly Vector[], groups: Int32Array, numGroups: number): void;
-  /** Bytes held, roughly. */
+  /** Bytes that DataFusion's implementation takes for the same groups. This decides when a memory limit is reached. */
   byteSize?(): number;
 }
 export interface AggregateFunction {
@@ -162,10 +162,14 @@ export interface AggregateFunction {
   stateTypes?(args: AggregateArgs): DataType[];
   /** The result depends on the order rows arrive in (array_agg, first_value). */
   readonly orderSensitive?: boolean;
+  /** Only that many rows of each group matter: the first ones, or the last if negative. */
+  readonly rowsNeeded?: (args: AggregateArgs) => number;
   /** DISTINCT changes nothing (min, max, bit_and). */
   readonly ignoresDistinct?: boolean;
   /** DISTINCT is not implemented (stddev, corr, nth_value). */
   readonly rejectsDistinct?: boolean;
+  /** Window frames whose start moves are an error. */
+  readonly rejectsSliding?: boolean;
   /** Written as `f(x) WITHIN GROUP (ORDER BY y)`; the ordered expression is passed as the first argument. */
   readonly withinGroup?: boolean;
   /** Whether IGNORE NULLS / RESPECT NULLS is allowed. */

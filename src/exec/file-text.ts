@@ -2,6 +2,7 @@
 /* Scans of CSV, JSON, Arrow and Avro files, which are read from start to end. */
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Schema } from '../arrow/datatype.ts';
+import { sizeRead } from '../arrow/size.ts';
 import { AvroReader } from '../datasource/avro.ts';
 import { type Compression, decompress, sourceChunks } from '../datasource/compression.ts';
 import { type CsvOptions, readCsv } from '../datasource/csv.ts';
@@ -27,11 +28,13 @@ interface Reading { readonly columns: readonly number[]; readonly batchSize: num
 abstract class PlainSource extends FormatSource {
   /** Gives the columns at the asked for positions of the table's files. */
   protected abstract batches(source: ByteSource, r: Reading): Batches;
+  /** Tells how much memory a batch would have in the original. */
+  protected sized(_: RecordBatch): void { /* Not known for all formats. */ }
   reader({ scan, ctx }: FileRun): (file: PartitionedFile) => AsyncGenerator<RecordBatch, void, undefined> {
-    const split = new SplitProjection(this.projection, this.table), { columns } = split, { compression, store } = scan, { batchSize } = ctx, batches = this.batches.bind(this);
+    const split = new SplitProjection(this.projection, this.table), { columns } = split, { compression, store } = scan, { batchSize } = ctx, batches = this.batches.bind(this), sized = this.sized.bind(this);
     return async function* (file) {
       const finish = split.finisher(file), source = await store.open(file.path);
-      try { for await (const b of batches(source, { columns, batchSize, compression, file })) yield finish(b); } finally { await source.close?.(); }
+      try { for await (const b of batches(source, { columns, batchSize, compression, file })) { sized(b); yield finish(b); } } finally { await source.close?.(); }
     };
   }
 }
@@ -63,6 +66,7 @@ export class CsvSource extends PlainSource {
   override get splits(): boolean { return !this.newlinesInValues; }
   override detail(format: DisplayFormat): string { return format === 'tree' ? '' : `, has_header=${this.options.hasHeader !== false}`; }
   withProjection(ps: readonly ProjectionExpr[]): FormatSource { return new CsvSource(this.table, { ...this.options, newlinesInValues: this.newlinesInValues }, ps); }
+  protected override sized(b: RecordBatch): void { for (const c of b.columns) sizeRead(c, 'csv'); }
   protected batches(source: ByteSource, r: Reading): Batches {
     const { options: o } = this, { columns: projection, batchSize, file } = r;
     return readCsv(textOf(source, r, o.terminator?.charCodeAt(0)), this.table.file, { ...o, hasHeader: o.hasHeader !== false && file.start === 0, projection, batchSize });
@@ -73,6 +77,7 @@ export class JsonSource extends PlainSource {
   private readonly newlineDelimited: boolean;
   constructor(table: TableSchema, newlineDelimited = true, projection: readonly ProjectionExpr[] | null = null) { super(table, projection); this.newlineDelimited = newlineDelimited; }
   withProjection(ps: readonly ProjectionExpr[]): FormatSource { return new JsonSource(this.table, this.newlineDelimited, ps); }
+  protected override sized(b: RecordBatch): void { for (const c of b.columns) sizeRead(c, 'json'); }
   protected batches(source: ByteSource, r: Reading): Batches {
     const { newlineDelimited } = this, { columns: projection, batchSize, file } = r;
     if (!newlineDelimited && file.range !== null) throw notImpl('JSON array format does not support range-based file scanning. Disable repartition_file_scans or use newline-delimited JSON format.');

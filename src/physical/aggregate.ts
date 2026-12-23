@@ -221,10 +221,12 @@ export class AggregateFunctionExpr {
       ordersByArgument: this.orderBy.length > 0 && this.orderBy[0]!.expr.equals(this.args[0]!),
     };
   }
+  /** Whether rows are used in the order they arrive in. The plan sees to it that this is the right one. */
+  get trustsOrder(): boolean { return this.preordered || this.func === builtIn('nth_value'); }
   accumulatorArgs(session: FunctionSession, grouped = false): AggregateArgs {
     return {
       argFields: this.argFields, argTypes: this.argFields.map((f) => f.type), scalars: this.args.map((a) => (a.kind === 'literal' ? a.value : null)), returnField: this.returnField, distinct: this.distinct, ignoreNulls: this.ignoreNulls,
-      orderBy: this.orderBy.map(({ descending, nullsFirst }) => ({ descending, nullsFirst })), orderByTypes: this.orderTypes, session, grouped, presorted: this.preordered,
+      orderBy: this.orderBy.map(({ descending, nullsFirst }) => ({ descending, nullsFirst })), orderByTypes: this.orderTypes, session, grouped, presorted: this.trustsOrder,
     };
   }
   /**

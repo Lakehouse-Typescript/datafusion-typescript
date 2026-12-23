@@ -78,6 +78,8 @@ export class RecursiveQueryExec extends ExecutionPlan {
       }
       if (rows === 0) return;
       await ctx.breathe();
+      // What a round has learned about rows that matter is not true for the next one.
+      for (const p of everyPlan(step)) for (const f of p.dynamicFilters()) f.reset();
       source = step.execute(0, ctx.again(this.table, added));
     }
   }

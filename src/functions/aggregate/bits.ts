@@ -6,6 +6,7 @@ import type { Accumulator, AggregateFunction } from '../types.ts';
 import { norm } from '../../util/num.ts';
 import { cls, perKey } from '../../util/specialize.ts';
 import { NullResult } from './minmax.ts';
+import { widthOf } from '../../arrow/size.ts';
 import { doc, fit, whereNonZero } from './state.ts';
 
 type BitOp = '&' | '|' | '^';
@@ -76,7 +77,7 @@ class Bits implements Accumulator {
     return Vector.from(type, out);
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.lo.byteLength * 2 + this.cnt.byteLength; }
+  byteSize(): number { return this.lo.length * widthOf(this.type)!; }
 }
 const bit = (name: string, op: BitOp, word: string): AggregateFunction => ({
   name,
@@ -107,7 +108,7 @@ class Bools implements Accumulator {
     return new Vector(D.Boolean, numGroups, out, whereNonZero(seen, numGroups));
   }
   state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.seen.byteLength; }
+  byteSize(): number { return this.seen.length / 4; }
 }
 const bool = (name: string, and: boolean, text: string): AggregateFunction => ({
   name,

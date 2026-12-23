@@ -3,6 +3,7 @@ import { DataType as D, debugStr, debugType, intWidth, isInteger, isNumeric, isS
 import { Scalar, Vector, type Datum, type Raw } from '../../arrow/vector.ts';
 import { scalarText } from '../../logical/expr.ts';
 import { DataFusionError, execErr, planErr } from '../../util/errors.ts';
+import { log10 } from '../../util/libm.ts';
 import { cmpNaN, pow10, rustFloat } from '../../util/num.ts';
 import { DAY_SECONDS, NS_PER_DAY, strftime } from '../../util/time.ts';
 import { sig, signature } from '../signature.ts';
@@ -181,7 +182,7 @@ function floatParts(x: number): [negative: boolean, exponent: number, mantissa: 
 const isNegative = (x: number): boolean => x < 0 || Object.is(x, -0) || (x !== x && cmpNaN(x, NaN) < 0);
 const tenTo = (e: number): number => Number(`1e${e}`);
 /** The decimal exponent, or the least and greatest 32-bit integers for zero and infinity. */
-const exponentOf = (x: number): number => { const e = Math.floor(Math.log10(x)); return e === e ? Math.min(Math.max(e, -2147483648), 2147483647) : 0; };
+const exponentOf = (x: number): number => { const e = Math.floor(log10(x)); return e === e ? Math.min(Math.max(e, -2147483648), 2147483647) : 0; };
 const showExponent = (e: number): string => (e < 0 ? '-' : '+') + String(Math.abs(e)).padStart(2, '0');
 function checkGrouping({ flags, kind }: Spec): void {
   if (flags.has(',') && (kind === 'e' || kind === 'E')) throw execErr(`Grouping separator ',' flag is not compatible with scientific notation conversion '${kind}'`);
@@ -268,7 +269,7 @@ function decimals(spec: Spec, { scale }: DecimalType): Show {
     let number: string;
     if (kind === 'f') number = plain(abs, precision);
     else if (!compact) number = scientific(x, precision);
-    else { const digits = precision || 1, log = Math.log10(x); number = log < -4 || log >= digits ? scientific(x, digits - 1) : plain(abs, digits - 1 - Math.floor(log)); }
+    else { const digits = precision || 1, log = log10(x); number = log < -4 || log >= digits ? scientific(x, digits - 1) : plain(abs, digits - 1 - Math.floor(log)); }
     return signed(spec, v < 0n, number);
   };
 }
@@ -294,7 +295,7 @@ const timeName = (t: DataType): string => { const s = t.kind + ('unit' in t ? t.
 /** Which conversions a type has besides that to text, and the function for them. */
 function conversionsOf(t: DataType): readonly [letters: string, name: string, make?: (spec: Spec) => Show] | null {
   switch (t.kind) {
-    case 'Boolean': return ['bB', 'boolean array', (s) => { const show = texts(s); return (v) => show(String(v)); }];
+    case 'Boolean': return ['bB', 'boolean array', (s) => { const show = texts(s); return (v) => show(v ? 'true' : 'false'); }];
     case 'Int8': case 'Int16': case 'Int32': case 'Int64': case 'UInt8': case 'UInt16': case 'UInt32': case 'UInt64': return ['doxXcC', t.kind, (s) => integers(s, t)];
     case 'Float16': case 'Float32': case 'Float64': return ['eEfgGaA', t.kind, floats];
     case 'Decimal128': case 'Decimal256': return ['eEfgG', t.kind, (s) => decimals(s, t)];
@@ -306,7 +307,7 @@ function conversionsOf(t: DataType): readonly [letters: string, name: string, ma
 /** Floats are the numbers they equal, and decimals and times the integers they are stored as. */
 function textOf(t: DataType): Show {
   if (t.kind === 'Float16' || t.kind === 'Float32' || t.kind === 'Float64') return (v) => { const x = v as number; return Number.isFinite(x) || x !== x ? rustFloat(x, t.kind !== 'Float64') : x < 0 ? '-Infinity' : 'Infinity'; };
-  return String;
+  return t.kind === 'Boolean' ? (v) => (v ? 'true' : 'false') : String;
 }
 function shower(spec: Spec, t: DataType): Show {
   const show = texts(spec);

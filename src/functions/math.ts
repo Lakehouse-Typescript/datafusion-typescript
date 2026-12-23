@@ -7,8 +7,10 @@ import { decimalLimit, mapWide, overDict } from '../arrow/arith.ts';
 import { fitsInt, precisionError } from '../arrow/cast.ts';
 import { decimalCoercion } from '../arrow/coercion.ts';
 import { CastExpr, LiteralExpr, type Expr } from '../logical/expr.ts';
-import { I64_MAX, f16round, norm, pow10, pow10n } from '../util/num.ts';
+import { I64_MAX, f16round, norm, pow10, pow10n, powi } from '../util/num.ts';
 import { computeErr, execErr, notImpl, planErr } from '../util/errors.ts';
+import * as f64 from '../util/libm.ts';
+import * as f32 from '../util/libm32.ts';
 import { cls, perKey } from '../util/specialize.ts';
 import { awayFromZero, constant, curveOrder, increasing, increasingInFirst, logOrder, stepOrder } from './ordering.ts';
 import { exactly, implicitly, native, sig, signature, type Signature } from './signature.ts';
@@ -58,18 +60,6 @@ function wide2(args: readonly Datum[], ctx: CallContext, t: DataType, f: (a: num
   return mapWide(t, ctx.n, valid, (i) => f(xd[i]!, yd[i]!));
 }
 
-/** Rust's `powi`: repeated squaring, so results differ from `**` in the last digits. */
-export function powi(base: number, n: number, f32 = false): number {
-  const r = f32 ? Math.fround : (v: number): number => v;
-  let e = Math.abs(n), b = base, out = 1;
-  for (;;) {
-    if (e % 2 === 1) out = r(out * b);
-    e = Math.floor(e / 2);
-    if (e === 0) break;
-    b = r(b * b);
-  }
-  return n < 0 ? r(1 / out) : out;
-}
 /** Rounds half away from zero. */
 export const roundAway = (v: number): number => { const t = Math.trunc(v), d = v - t; return d >= 0.5 ? t + 1 : d <= -0.5 ? t - 1 : t; };
 
@@ -86,8 +76,6 @@ function unary(name: string, description: string, f: (x: number) => number, sing
 }
 const F32 = Math.fround, PI32 = Math.fround(Math.PI);
 const DEG = 180 / Math.PI, RAD = Math.PI / 180, DEG32 = Math.fround(57.29577951308232), RAD32 = Math.fround(PI32 / 180);
-// Rust computes this one from a logarithm instead of calling the C library.
-const atanh = (x: number): number => 0.5 * Math.log1p((2 * x) / (1 - x));
 
 const sqrt: ScalarFunction = {
   name: 'sqrt', ordering: curveOrder('sqrt')!, strict: true, signature: floatSig, returnType: floatType, doc: doc('Returns the square root of a number.', 'sqrt(numeric_expression)'),
@@ -102,7 +90,7 @@ const sqrt: ScalarFunction = {
 const atan2: ScalarFunction = {
   name: 'atan2', strict: true, signature: signature(sig.uniform(2, D.Float64, D.Float32)), returnType: floatType,
   doc: doc('Returns the arc tangent or inverse tangent of `expression_y / expression_x`.', 'atan2(expression_y, expression_x)'),
-  invoke: ([y, x], ctx) => each2('atan2', y!, x!, ctx.n, ctx.returnType, Math.atan2),
+  invoke: ([y, x], ctx) => each2('atan2', y!, x!, ctx.n, ctx.returnType, ctx.returnType.kind === 'Float32' ? f32.atan2 : f64.atan2),
 };
 
 // ----------------------------------------------------------------------------------------------- abs, ceil, floor
@@ -273,7 +261,7 @@ Returns the second argument otherwise.`, 'nanvl(expression_x, expression_y)'),
 
 const nullLiteral = (t: DataType): Expr => new LiteralExpr(Scalar.null(t));
 const asFloat = implicitly('Float', ['Numeric'], native.Float64);
-const f16 = exactly(native.Float16), f32 = implicitly(native.Float32, [native.Float16], native.Float32);
+const half = exactly(native.Float16), single = implicitly(native.Float32, [native.Float16], native.Float32);
 const logType = (types: readonly DataType[]): DataType => { const t = types.at(-1)!; return t.kind === 'Float16' || t.kind === 'Float32' ? t : D.Float64; };
 /** Logarithm of an unscaled decimal: exact when it is a power of a whole base. */
 function logDecimal(v: number | bigint, scale: number, base: number, unsignedMax: bigint): number {
@@ -283,13 +271,13 @@ function logDecimal(v: number | bigint, scale: number, base: number, unsignedMax
     while (p < x) { p *= b; k++; }
     if (p === x) return k;
   }
-  return Math.log(Number(v) / powi(10, scale)) / Math.log(base);
+  return f64.log(Number(v) / powi(10, scale)) / f64.log(base);
 }
 const log: ScalarFunction = {
   name: 'log', ordering: logOrder, strict: true,
   signature: signature(sig.oneOf(
     sig.coercible(exactly('Decimal')), sig.coercible(asFloat), sig.coercible(asFloat, exactly('Decimal')),
-    sig.coercible(f16, f16), sig.coercible(f32, f32), sig.coercible(f64OfAny, f64OfAny))),
+    sig.coercible(half, half), sig.coercible(single, single), sig.coercible(f64OfAny, f64OfAny))),
   returnType: (a) => logType(a.types),
   doc: { ...doc('Returns the base-x logarithm of a number. Can either provide a specified base, or if omitted then takes the base-10 of a number.', 'log(base, numeric_expression)\nlog(numeric_expression)'), args: ['base', 'numeric_expression'] },
   invoke(args, ctx) {
@@ -303,9 +291,10 @@ const log: ScalarFunction = {
       const v = toVector(value, ctx.n), b = toVector(base, ctx.n);
       return Vector.from(t, Array.from({ length: ctx.n }, (_, i) => f(v.get(i), b.get(i))));
     }
-    if (t.kind === 'Float64') return each2('log', value, base, ctx.n, t, (v, b) => Math.log(v) / Math.log(b));
     // Half precision is computed in single precision, then rounded.
-    return each2('log32', value, base, ctx.n, t, (v, b) => F32(F32(Math.log(v)) / F32(Math.log(b))));
+    const ln = t.kind === 'Float64' ? f64.log : f32.log;
+    if (base instanceof Scalar && base.value !== null) { const by = ln(base.value as number); return each('log|s', value, t, (v) => ln(v) / by); }
+    return each2('log', value, base, ctx.n, t, (v, b) => ln(v) / ln(b));
   },
   simplify(args, info) {
     const types = args.map((a) => info.typeOf(a));
@@ -313,8 +302,6 @@ const log: ScalarFunction = {
   },
 };
 
-/** Rust's `powf`, which unlike `**` gives 1 for `1^NaN` and `(-1)^±inf`. */
-export const powf = (a: number, b: number): number => (a === 1 || (a === -1 && (b === Infinity || b === -Infinity)) ? 1 : a ** b);
 const isWhole = (s: Scalar, k: 0 | 1): boolean => {
   if (s.value === null) return false;
   if (isDecimal(s.type)) return s.value === (k === 0 ? 0 : s.type.scale < 0 ? NaN : norm(pow10(s.type.scale)));
@@ -331,7 +318,7 @@ const power: ScalarFunction = {
       const x = plain(b!, ctx.n), y = plain(e!, ctx.n), xd = x.data as NumData, yd = y.data as NumData, valid = andValidity(x.validity, y.validity);
       for (let i = 0; i < ctx.n; i++) if (xd[i] === 0 && yd[i]! < 0 && (valid === null || valid[i] === 1)) throw zeroPower();
     }
-    return each2('power', b!, e!, ctx.n, D.Float64, powf);
+    return each2('power', b!, e!, ctx.n, D.Float64, f64.pow);
   },
   simplify([base, exponent], info) {
     const bt = info.typeOf(base!), et = info.typeOf(exponent!);
@@ -493,30 +480,30 @@ The random seed is unique to each row.`, 'random()'),
 
 export const mathFunctions: readonly ScalarFunction[] = [
   abs,
-  unary('acos', 'Returns the arc cosine or inverse cosine of a number.', Math.acos),
-  unary('acosh', 'Returns the area hyperbolic cosine or inverse hyperbolic cosine of a number.', Math.acosh),
-  unary('asin', 'Returns the arc sine or inverse sine of a number.', Math.asin),
-  unary('asinh', 'Returns the area hyperbolic sine or inverse hyperbolic sine of a number.', Math.asinh),
-  unary('atan', 'Returns the arc tangent or inverse tangent of a number.', Math.atan),
+  unary('acos', 'Returns the arc cosine or inverse cosine of a number.', f64.acos, f32.acos),
+  unary('acosh', 'Returns the area hyperbolic cosine or inverse hyperbolic cosine of a number.', f64.acosh, f32.acosh),
+  unary('asin', 'Returns the arc sine or inverse sine of a number.', f64.asin, f32.asin),
+  unary('asinh', 'Returns the area hyperbolic sine or inverse hyperbolic sine of a number.', f64.asinh, f32.asinh),
+  unary('atan', 'Returns the arc tangent or inverse tangent of a number.', f64.atan, f32.atan),
   atan2,
-  unary('atanh', 'Returns the area hyperbolic tangent or inverse hyperbolic tangent of a number.', atanh),
-  unary('cbrt', 'Returns the cube root of a number.', Math.cbrt),
+  unary('atanh', 'Returns the area hyperbolic tangent or inverse hyperbolic tangent of a number.', f64.atanh, f32.atanh),
+  unary('cbrt', 'Returns the cube root of a number.', f64.cbrt, f32.cbrt),
   floorCeil('ceil', 'Returns the nearest integer greater than or equal to a number.'),
-  unary('cos', 'Returns the cosine of a number.', Math.cos),
-  unary('cosh', 'Returns the hyperbolic cosine of a number.', Math.cosh),
-  unary('cot', 'Returns the cotangent of a number.', (x) => 1 / Math.tan(x), (x) => 1 / F32(Math.tan(x))),
+  unary('cos', 'Returns the cosine of a number.', f64.cos, f32.cos),
+  unary('cosh', 'Returns the hyperbolic cosine of a number.', f64.cosh, f32.cosh),
+  unary('cot', 'Returns the cotangent of a number.', (x) => 1 / f64.tan(x), (x) => 1 / f32.tan(x)),
   unary('degrees', 'Converts radians to degrees.', (x) => x * DEG, (x) => x * DEG32),
-  unary('exp', 'Returns the base-e exponential of a number.', Math.exp),
+  unary('exp', 'Returns the base-e exponential of a number.', f64.exp, f32.exp),
   factorial,
   floorCeil('floor', 'Returns the nearest integer less than or equal to a number.'),
   gcd,
   predicate('isnan', 'Returns true if a given number is +NaN or -NaN otherwise returns false.', Number.isNaN, null),
   predicate('iszero', 'Returns true if a given number is +0.0 or -0.0 otherwise returns false.', (x) => x === 0, (x) => x == 0),
   lcm,
-  unary('ln', 'Returns the natural logarithm of a number.', Math.log),
+  unary('ln', 'Returns the natural logarithm of a number.', f64.log, f32.log),
   log,
-  unary('log2', 'Returns the base-2 logarithm of a number.', Math.log2),
-  unary('log10', 'Returns the base-10 logarithm of a number.', Math.log10),
+  unary('log2', 'Returns the base-2 logarithm of a number.', f64.log2, f32.log2),
+  unary('log10', 'Returns the base-10 logarithm of a number.', f64.log10, f32.log10),
   nanvl,
   pi,
   power,
@@ -527,10 +514,10 @@ export const mathFunctions: readonly ScalarFunction[] = [
 Negative numbers return \`-1\`.
 Zero returns \`0\`.
 Positive numbers return \`1\`.`, (x) => (x > 0 ? 1 : x < 0 ? -1 : x === 0 ? 0 : x)),
-  unary('sin', 'Returns the sine of a number.', Math.sin),
-  unary('sinh', 'Returns the hyperbolic sine of a number.', Math.sinh),
+  unary('sin', 'Returns the sine of a number.', f64.sin, f32.sin),
+  unary('sinh', 'Returns the hyperbolic sine of a number.', f64.sinh, f32.sinh),
   sqrt,
-  unary('tan', 'Returns the tangent of a number.', Math.tan),
-  unary('tanh', 'Returns the hyperbolic tangent of a number.', Math.tanh),
+  unary('tan', 'Returns the tangent of a number.', f64.tan, f32.tan),
+  unary('tanh', 'Returns the hyperbolic tangent of a number.', f64.tanh, f32.tanh),
   trunc,
 ];

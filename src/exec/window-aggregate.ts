@@ -6,10 +6,12 @@ import { type Raw, Vector, concat, maskToIndices } from '../arrow/vector.ts';
 import { aggregateFunctions, createSliding } from '../functions/aggregate/index.ts';
 import { avg, count, sum } from '../functions/aggregate/numeric.ts';
 import { max, min } from '../functions/aggregate/minmax.ts';
+import { constantFraction, interpolate, median, percentileCont } from '../functions/aggregate/collect.ts';
 import { allValid, fit, fromDoubles, whereNonZero } from '../functions/aggregate/state.ts';
 import type { Accumulator, FunctionSession, WindowEvaluator, WindowRows } from '../functions/types.ts';
 import { notImpl } from '../util/errors.ts';
 import { MAX_SAFE, norm } from '../util/num.ts';
+import { SortedNumbers } from '../util/sorted-numbers.ts';
 import { cmpStr, cmpTotal } from '../arrow/compare.ts';
 import { numbersOf } from './topk.ts';
 import type { AggregateWindow } from './window-expr.ts';
@@ -346,6 +348,77 @@ class MovingDistinct extends Moving {
   result(): Vector { return new Vector(D.Int64, this.out.length, this.out); }
 }
 
+/** Variance and standard deviation, by Welford's method. */
+class MovingVariance extends Moving {
+  /** 1 divides by n - 1, 0 by n. */
+  private readonly less: 0 | 1;
+  private readonly root: boolean;
+  private d: Float64Array = new Float64Array(0);
+  private valid: Uint8Array | null = null;
+  private n = 0;
+  private mean = 0;
+  private m2 = 0;
+  private out = new Float64Array(0);
+  private counts = new Float64Array(0);
+  constructor(less: 0 | 1, root: boolean) { super(); this.less = less; this.root = root; }
+  protected clear(): void { this.n = this.mean = this.m2 = 0; }
+  protected load([v]: readonly Vector[], n: number): void { this.d = v!.data as Float64Array; this.valid = v!.validBytes(); this.out = new Float64Array(n); this.counts = new Float64Array(n); }
+  run({ start, end, base }: Bounds, from: number, to: number): void {
+    const { d, valid, out, counts, less } = this;
+    let { n, mean, m2, from: s, to: e } = this;
+    for (let i = from; i < to; i++) {
+      const a = start[i]!, b = end[i]!, empty = a >= b, leave = empty ? e : a;
+      if (!empty) for (; e < b; e++) if (valid === null || valid[e] === 1) { const x = d[e]!, d1 = x - mean; n++; mean = d1 / n + mean; m2 += d1 * (x - mean); }
+      for (; s < leave; s++) {
+        if (valid !== null && valid[s] === 0) continue;
+        if (--n === 0) { mean = m2 = 0; continue; }
+        const x = d[s]!, d1 = mean - x;
+        mean = d1 / n + mean;
+        m2 -= d1 * (mean - x);
+      }
+      if (a > s) s = a;
+      if (empty) { e = b; n = 0; mean = 0; m2 = 0; }
+      const k = n - less;
+      // Exactly zero for one value, whatever others have left behind.
+      if (k > 0) { counts[i - base] = k; out[i - base] = k === 1 && less === 0 ? 0 : m2 / k; }
+    }
+    this.n = n; this.mean = mean; this.m2 = m2; this.from = s; this.to = e;
+  }
+  result(): Vector {
+    const { out } = this, n = out.length;
+    if (this.root) for (let i = 0; i < n; i++) out[i] = Math.sqrt(out[i]!);
+    return new Vector(D.Float64, n, out, whereNonZero(this.counts, n));
+  }
+}
+/** median and percentile_cont of floats. */
+class MovingPercentile extends Moving {
+  private readonly type: DataType;
+  private readonly fraction: number;
+  private readonly sorted = new SortedNumbers();
+  private d: Float64Array = new Float64Array(0);
+  private valid: Uint8Array | null = null;
+  private out = new Float64Array(0);
+  private counts = new Float64Array(0);
+  constructor(type: DataType, fraction: number) { super(); this.type = type; this.fraction = fraction; }
+  protected clear(): void { this.sorted.clear(); }
+  protected load([v]: readonly Vector[], n: number): void { this.d = v!.data as Float64Array; this.valid = v!.validBytes(); this.out = new Float64Array(n); this.counts = new Float64Array(n); }
+  run({ start, end, base }: Bounds, from: number, to: number): void {
+    const { d, valid, out, counts, sorted, fraction } = this;
+    for (let i = from; i < to; i++) {
+      const a = start[i]!, b = end[i]!, empty = a >= b, leave = empty ? this.to : a;
+      if (!empty) for (; this.to < b; this.to++) if (valid === null || valid[this.to] === 1) sorted.add(d[this.to]!);
+      for (; this.from < leave; this.from++) if (valid === null || valid[this.from] === 1) sorted.remove(d[this.from]!);
+      if (a > this.from) this.from = a;
+      this.to = b;
+      const n = (counts[i - base] = sorted.size);
+      if (n === 0) continue;
+      const at = fraction * (n - 1), k = Math.floor(at), low = sorted.at(k);
+      out[i - base] = at === k ? low : interpolate(low, sorted.at(k + 1), at - k);
+    }
+  }
+  result(): Vector { const n = this.out.length; return fromDoubles(this.type, this.out, n, whereNonZero(this.counts, n)); }
+}
+
 /** Any other aggregate, by way of its accumulator. */
 class MovingAny extends Moving {
   override readonly coded = true;
@@ -406,7 +479,9 @@ class EachFrame extends Moving {
 
 const FROM_SCRATCH = new Set(['median', 'percentile_cont', 'array_agg', 'corr', 'covar_samp', 'covar_pop', 'stddev', 'stddev_pop', 'var', 'var_pop', 'bit_xor', 'count', 'sum', 'min', 'max', 'avg']);
 const builtIn = new Set(aggregateFunctions);
-const cannotSlide = ({ aggregate: { func, distinct } }: AggregateWindow): boolean => builtIn.has(func) && !func.name.startsWith('regr_') && (!FROM_SCRATCH.has(func.name) || (distinct && ['avg', 'bit_xor', 'stddev', 'stddev_pop', 'var', 'var_pop'].includes(func.name)));
+/** What to take off the count, and whether the result is a root. */
+const VARIANCES = new Map(([['var', 1, false], ['var_pop', 0, false], ['stddev', 1, true], ['stddev_pop', 0, true]] as const).map(([name, less, root]) => [aggregateFunctions.find((f) => f.name === name)!, { less, root }]));
+const cannotSlide = ({ aggregate: { func, distinct } }: AggregateWindow): boolean => func.rejectsSliding === true || builtIn.has(func) && !func.name.startsWith('regr_') && (!FROM_SCRATCH.has(func.name) || (distinct && ['avg', 'bit_xor', 'stddev', 'stddev_pop', 'var', 'var_pop'].includes(func.name)));
 function sliding(call: AggregateWindow, session: FunctionSession): Accumulator | null { const { aggregate: a } = call; return a.distinct ? null : createSliding(a.func, a.accumulatorArgs(session)); }
 
 function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
@@ -423,6 +498,12 @@ function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
       return acc.evaluate(n);
     };
     return new MovingSum(func.stateTypes!(a.accumulatorArgs(session))[1]!, finish);
+  }
+  const variance = distinct ? undefined : VARIANCES.get(func);
+  if (variance !== undefined) return new MovingVariance(variance.less, variance.root);
+  if (!distinct && (func === median || func === percentileCont) && isFloat(input)) {
+    const args = a.accumulatorArgs(session), fraction = constantFraction(func, args);
+    if (fraction !== null) return new MovingPercentile(input, fraction);
   }
   if (grows) return new MovingAny(call, session, false);
   if (distinct && func === sum && to.kind !== 'Int64') throw notImpl(`SUM(DISTINCT) over sliding window frames is only supported for Int64, got ${typeToString(type)}`);

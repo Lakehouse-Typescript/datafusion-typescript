@@ -2,15 +2,17 @@
 import { DataType as D, type DataType, valueType } from '../../arrow/datatype.ts';
 import { Vector, concat, type Raw } from '../../arrow/vector.ts';
 import { cmpRaw } from '../../arrow/compare.ts';
+import { GrowingBytes, widthOf } from '../../arrow/size.ts';
 import { rowComparator, type SortOptions } from '../../arrow/sort.ts';
 import { sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
-import { doc, fit } from './state.ts';
+import { ObjectBytes, doc, fit } from './state.ts';
 
 /** Keeps one row per group. Rows are copied out of their batches and thinned out when most have been replaced. */
 class Kept {
   private readonly type: DataType;
   private parts: Vector[] = [];
+  private readonly bytes = new GrowingBytes();
   /** Rows in `parts`. */
   total = 0;
   /** One more than the position of each group's row in `parts`; 0 without a row. */
@@ -32,7 +34,11 @@ class Kept {
     this.resize(numGroups);
     return this.total === 0 ? Vector.nulls(this.type, numGroups) : this.joined().take(this.at.slice(0, numGroups).map((x) => x - 1), true);
   }
-  byteSize(): number { return this.at.byteLength + this.parts.reduce((s, p) => s + p.byteSize(), 0); }
+  /** Rows that others have replaced do not count. */
+  byteSize(groups: number): number {
+    const width = widthOf(this.type), n = this.at.length;
+    return width !== null ? n * width : n * 24 + this.bytes.of(this.parts) * Math.min(1, groups / this.total);
+  }
 }
 
 /**
@@ -46,6 +52,7 @@ class Edge implements Accumulator {
   /** Of rows with equal ORDER BY values in a batch, the last one wins. */
   private readonly lateTies: boolean;
   private readonly kept: Kept;
+  private readonly bytes = new ObjectBytes();
   /** The kept row's ORDER BY values, per column and group. */
   private readonly keys: Raw[][];
   /** One more than the best row of the current batch, per group; 0 between batches. */
@@ -72,6 +79,7 @@ class Edge implements Accumulator {
   private offer(v: Vector, order: readonly Vector[], usable: Uint8Array | null, groups: Int32Array, numGroups: number, sorted = false): void {
     const { kept, last, lateTies } = this, n = v.length, rows: number[] = [], base = kept.total;
     kept.resize(numGroups);
+    this.bytes.note(n, numGroups);
     const at = kept.at;
     if (order.length === 0) {
       if (numGroups === 1) {
@@ -113,7 +121,7 @@ class Edge implements Accumulator {
     const keys = this.keys.map((k, c) => Vector.from(this.args.orderByTypes[c]!, Array.from({ length: numGroups }, (_, g) => k[g] ?? null)));
     return [v, ...keys, new Vector(D.Boolean, numGroups, Uint8Array.from(this.kept.at.subarray(0, numGroups), (x) => (x === 0 ? 0 : 1)))];
   }
-  byteSize(): number { return this.kept.byteSize(); }
+  byteSize(): number { const { kept, keys } = this; const { groups } = this.bytes; return keys.length === 0 ? this.bytes.of(88) : kept.byteSize(groups) + 24 * kept.at.length + 64 * keys.length * groups; }
 }
 /** Types for which DataFusion has no form of these functions that handles many groups at once. */
 const UNGROUPED: ReadonlySet<DataType['kind']> = new Set<DataType['kind']>(['Null', 'Boolean', 'Interval', 'Duration', 'FixedSizeBinary', 'Union', 'Dictionary', 'RunEndEncoded']);

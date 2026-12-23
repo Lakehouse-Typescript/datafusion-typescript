@@ -61,6 +61,7 @@ export class JoinTable implements KeySet {
     let slots: Int32Array;
     if (extent !== null) offsets(cls(whole!.data))(whole!.data as NumData, usable, extent.low, extent.span, (slots = new Int32Array(n)));
     else {
+      this.hash!.expect(n);
       slots = this.hash!.intern(keys, n);
       if (usable !== null) for (let i = 0; i < n; i++) if (usable[i] === 0) slots[i] = -1;
     }

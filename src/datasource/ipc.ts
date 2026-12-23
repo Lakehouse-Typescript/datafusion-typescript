@@ -126,50 +126,52 @@ class SchemaWriter {
   private ids = 0;
   schema(s: Schema): { at: number; layouts: Layout[] } {
     const fields = s.fields.map((f) => this.field(f)), list = this.fb.refs(fields.map((f) => f.at)), meta = this.meta(s.metadata);
-    return { at: this.fb.table([null, ref(list), meta]), layouts: fields.map((f) => f.layout) };
+    return { at: this.fb.table([1, ref(list)], [2, meta]), layouts: fields.map((f) => f.layout) };
   }
   meta(m: Metadata): FbField {
-    const kv = Object.entries(m);
+    const kv = Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1));
     if (kv.length === 0) return null;
-    return ref(this.fb.refs(kv.map(([k, v]) => { const key = this.fb.string(k), value = this.fb.string(v); return this.fb.table([ref(key), ref(value)]); })));
+    return ref(this.fb.refs(kv.map(([k, v]) => { const key = this.fb.string(k), value = this.fb.string(v); return this.fb.table([0, ref(key)], [1, ref(value)]); })));
   }
-  private int(t: DataType): number { return this.fb.table([i32(Number(/\d+$/.exec(t.kind)![0])), t.kind.startsWith('U') ? null : i8(1)]); }
+  private int(t: DataType): number { return this.fb.table([1, i8(t.kind.startsWith('U') ? 0 : 1)], [0, i32(Number(/\d+$/.exec(t.kind)![0]))]); }
   private field(f: Field): { at: number; layout: Layout } {
     const { fb } = this, value = f.type.kind === 'Dictionary' ? f.type.value : f.type;
     if (value.kind === 'Dictionary') throw notImpl('Arrow IPC with a dictionary of dictionaries');
-    const kids = childFields(value).map((c) => this.field(c)), children = fb.refs(kids.map((k) => k.at));
+    const meta = this.meta(f.metadata), name = fb.string(f.name), primitive = /^U?Int\d|^Float/.test(value.kind);
+    // The original writes the empty list of children before some types and after others.
+    const before = primitive ? fb.refs([]) : -1, kids = childFields(value).map((c) => this.field(c)), [kind, type] = this.type(value), children = primitive ? before : fb.refs(kids.map((k) => k.at));
     let layout: Layout = { type: value, dictId: -1, children: kids.map((k) => k.layout) }, dict: number | null = null;
     if (f.type.kind === 'Dictionary') {
       layout = { type: f.type, dictId: this.ids++, children: [layout] };
-      dict = fb.table([i64(layout.dictId), ref(this.int(f.type.key))]);
+      dict = this.int(f.type.key);
+      dict = fb.table([0, i64(layout.dictId)], [1, ref(dict)]);
     }
-    const name = fb.string(f.name), [kind, type] = this.type(value), meta = this.meta(f.metadata);
-    return { at: fb.table([ref(name), i8(f.nullable ? 1 : 0), i8(kind), ref(type), ref(dict), ref(children), meta]), layout };
+    return { at: fb.table([0, ref(name)], [4, ref(dict)], [2, i8(kind)], [1, i8(f.nullable ? 1 : 0)], [5, ref(children)], [3, ref(type)], [6, meta]), layout };
   }
   private type(t: DataType): [kind: number, at: number] {
-    const { fb } = this, plain = (kind: number): [number, number] => [kind, fb.table([])];
+    const { fb } = this, plain = (kind: number): [number, number] => [kind, fb.table()];
     switch (t.kind) {
       case 'Null': return plain(1);
       case 'Int8': case 'Int16': case 'Int32': case 'Int64': case 'UInt8': case 'UInt16': case 'UInt32': case 'UInt64': return [2, this.int(t)];
-      case 'Float16': return [3, fb.table([i16(0)])];
-      case 'Float32': return [3, fb.table([i16(1)])];
-      case 'Float64': return [3, fb.table([i16(2)])];
+      case 'Float16': return [3, fb.table()];
+      case 'Float32': return [3, fb.table([0, i16(1)])];
+      case 'Float64': return [3, fb.table([0, i16(2)])];
       case 'Binary': return plain(4);
       case 'Utf8': return plain(5);
       case 'Boolean': return plain(6);
-      case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return [7, fb.table([i32(t.precision), i32(t.scale), i32(Number(t.kind.slice(7)))])];
-      case 'Date32': return [8, fb.table([i16(0)])];
-      case 'Date64': return [8, fb.table([i16(1)])];
-      case 'Time32': case 'Time64': return [9, fb.table([i16(UNITS.indexOf(t.unit)), i32(t.kind === 'Time32' ? 32 : 64)])];
-      case 'Timestamp': { const tz = t.tz === null ? null : fb.string(t.tz); return [10, fb.table([i16(UNITS.indexOf(t.unit)), ref(tz)])]; }
-      case 'Interval': return [11, fb.table([i16(INTERVALS.indexOf(t.unit))])];
+      case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return [7, fb.table([0, i32(t.precision)], [1, i32(t.scale)], [2, i32(Number(t.kind.slice(7)), 128)])];
+      case 'Date32': return [8, fb.table([0, i16(0, 1)])];
+      case 'Date64': return [8, fb.table()];
+      case 'Time32': case 'Time64': return [9, fb.table([1, i32(t.kind === 'Time32' ? 32 : 64, 32)], [0, i16(UNITS.indexOf(t.unit), 1)])];
+      case 'Timestamp': { const tz = fb.string(t.tz ?? ''); return [10, fb.table([0, i16(UNITS.indexOf(t.unit))], [1, t.tz === null ? null : ref(tz)])]; }
+      case 'Interval': return [11, fb.table([0, i16(INTERVALS.indexOf(t.unit))])];
       case 'List': return plain(12);
       case 'Struct': return plain(13);
-      case 'Union': { const ids = fb.i32s(t.fields.map((f) => f[0])); return [14, fb.table([i16(t.mode === 'Dense' ? 1 : 0), ref(ids)])]; }
-      case 'FixedSizeBinary': return [15, fb.table([i32(t.size)])];
-      case 'FixedSizeList': return [16, fb.table([i32(t.size)])];
-      case 'Map': return [17, fb.table([i8(t.sorted ? 1 : 0)])];
-      case 'Duration': return [18, fb.table([i16(UNITS.indexOf(t.unit))])];
+      case 'Union': { const ids = fb.i32s(t.fields.map((f) => f[0])); return [14, fb.table([0, i16(t.mode === 'Dense' ? 1 : 0)], [1, ref(ids)])]; }
+      case 'FixedSizeBinary': return [15, fb.table([0, i32(t.size)])];
+      case 'FixedSizeList': return [16, fb.table([0, i32(t.size)])];
+      case 'Map': return [17, fb.table([0, i8(t.sorted ? 1 : 0)])];
+      case 'Duration': return [18, fb.table([0, i16(UNITS.indexOf(t.unit), 1)])];
       case 'LargeBinary': return plain(19);
       case 'LargeUtf8': return plain(20);
       case 'LargeList': return plain(21);
@@ -195,10 +197,10 @@ function frame(meta: Uint8Array, align = 8): Uint8Array {
 }
 function schemaMessage(schema: Schema, align = 8): { bytes: Uint8Array; layouts: Layout[] } {
   const w = new SchemaWriter(), { at, layouts } = w.schema(schema);
-  return { bytes: frame(w.fb.finish(w.fb.table([i16(V5), i8(HEADER_SCHEMA), ref(at), i64(0)])), align), layouts };
+  return { bytes: frame(w.fb.finish(w.fb.table([0, i16(V5)], [1, i8(HEADER_SCHEMA)], [2, ref(at)])), align), layouts };
 }
 /** The message a stream starts with, which is also how Parquet files keep an Arrow schema. */
-export const encodeSchemaMessage = (schema: Schema): Uint8Array => schemaMessage(schema).bytes;
+export const encodeSchemaMessage = (schema: Schema): Uint8Array => schemaMessage(schema, 4).bytes;
 export function decodeSchemaMessage(bytes: Uint8Array): Schema {
   return guard(() => {
     if (bytes.length < 8) throw ipcErr('the schema message is too short');
@@ -561,7 +563,8 @@ export class IpcStreamReader {
         const body = plainBytes(q.take(msg.size));
         if (msg.kind === HEADER_DICTIONARY) guard(() => { readDictionary(msg.header, msg.version, body, values, dicts); });
         else if (msg.kind === HEADER_BATCH) yield guard(() => { const h = readHead(msg.header, msg.version); return readBatch(h, schema, layouts, projection, out, bodySlice(body, h.buffers), dicts); });
-        else throw ipcErr(`unexpected message of kind ${msg.kind} in a stream`);
+        else if (msg.kind === HEADER_SCHEMA) throw ipcErr('Expected a record batch, but found a schema');
+        else throw arrowErr(`Parser error: Unsupported message header type in IPC stream: '${['NONE', '', '', '', 'Tensor', 'SparseTensor'][msg.kind] ?? msg.kind}'`);
       }
     } finally { await q.close(); }
   }
@@ -954,11 +957,11 @@ export class IpcWriter {
   private message(kind: number, rows: number, write: (w: BodyWriter) => void, dictId = 0, delta = false): void {
     const w = new BodyWriter(this);
     write(w);
-    const fb = new FbBuilder(), nodes = fb.i64s(w.nodes, 2), buffers = fb.i64s(w.buffers, 2), variadic = w.variadic.length === 0 ? null : fb.i64s(w.variadic);
-    const codec = this.compression === 'uncompressed' ? null : fb.table([i8(this.compression === 'zstd' ? 1 : 0), i8(0)]);
-    let header = fb.table([i64(rows), ref(nodes), ref(buffers), ref(codec), ref(variadic)]);
-    if (kind === HEADER_DICTIONARY) header = fb.table([i64(dictId), ref(header), i8(delta ? 1 : 0)]);
-    const meta = frame(fb.finish(fb.table([i16(V5), i8(kind), ref(header), i64(w.size)])), this.alignment);
+    const fb = new FbBuilder(), codec = this.compression === 'uncompressed' ? null : fb.table([0, i8(this.compression === 'zstd' ? 1 : 0)]);
+    const buffers = fb.i64s(w.buffers, 2), nodes = fb.i64s(w.nodes, 2), variadic = w.variadic.length === 0 ? null : fb.i64s(w.variadic);
+    let header = fb.table([0, i64(rows)], [1, ref(nodes)], [2, ref(buffers)], [3, ref(codec)], [4, ref(variadic)]);
+    if (kind === HEADER_DICTIONARY) header = fb.table([0, i64(dictId)], [1, ref(header)], [2, i8(delta ? 1 : 0)]);
+    const meta = frame(fb.finish(fb.table([0, i16(V5)], [1, i8(kind)], [3, i64(w.size)], [2, ref(header)])), this.alignment);
     (kind === HEADER_BATCH ? this.blocks : this.dictBlocks).push(this.written, meta.length, w.size);
     this.push(meta);
     for (const p of w.parts) this.push(p);
@@ -970,8 +973,8 @@ export class IpcWriter {
   finish(): Uint8Array {
     this.push(Uint8Array.of(255, 255, 255, 255, 0, 0, 0, 0));
     if (!this.file) return this.flush();
-    const w = new SchemaWriter(), { at } = w.schema(this.schema), dicts = w.fb.i64s(this.dictBlocks, 3), blocks = w.fb.i64s(this.blocks, 3), meta = w.meta(this.metadata);
-    const footer = w.fb.finish(w.fb.table([i16(V5), ref(at), ref(dicts), ref(blocks), meta])), size = new Uint8Array(4);
+    const w = new SchemaWriter(), dicts = w.fb.i64s(this.dictBlocks, 3), blocks = w.fb.i64s(this.blocks, 3), { at } = w.schema(this.schema), meta = w.meta(this.metadata);
+    const footer = w.fb.finish(w.fb.table([0, i16(V5)], [1, ref(at)], [2, ref(dicts)], [3, ref(blocks)], [4, meta])), size = new Uint8Array(4);
     new DataView(size.buffer).setInt32(0, footer.length, true);
     for (const b of [footer, size, MAGIC]) this.push(b);
     return this.flush();

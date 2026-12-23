@@ -47,6 +47,9 @@ export class Parser {
   private pos = 0;
   private depth: number;
   private readonly limit: number;
+  /** Why no expression starts at a token, and why the word there is not the start of its own syntax, such as CASE. */
+  private readonly failed = new Map<number, unknown>();
+  private readonly failedWords = new Map<number, unknown>();
   constructor(sql: string, dialect: Dialect = GENERIC, recursionLimit = 50) {
     this.sql = sql; this.dialect = dialect; this.limit = recursionLimit; this.depth = recursionLimit;
     this.tokens = tokenize(sql, dialect);
@@ -72,8 +75,9 @@ export class Parser {
     const p = this.pos, d = this.depth;
     try { return f(); } catch (e) { if (e instanceof DataFusionError && !e.message.includes('RecursionLimit')) { this.pos = p; this.depth = d; return null; } throw e; }
   }
+  private room(): void { if (this.depth === 0) throw new DataFusionError('SQL_PARSE', `RecursionLimitExceeded (current limit: ${this.limit})`); }
   private nest<T>(f: () => T): T {
-    if (this.depth === 0) throw new DataFusionError('SQL_PARSE', `RecursionLimitExceeded (current limit: ${this.limit})`);
+    this.room();
     this.depth--;
     try { return f(); } finally { this.depth++; }
   }
@@ -146,7 +150,8 @@ export class Parser {
   /** One data type and nothing after it. */
   singleType(): SqlType { const t = this.dataType(); if (this.peek().kind !== 'eof') this.fail('end of type'); return t; }
 
-  statement(): Statement {
+  statement(): Statement { return this.nest(() => this.statementInner()); }
+  private statementInner(): Statement {
     const start = this.pos, t = this.next();
     if (t.kind === 'op' && t.value === '(') { this.pos--; return { k: 'query', query: this.query() }; }
     switch (t.kw) {
@@ -1062,8 +1067,9 @@ export class Parser {
     const [asc, nullsFirst] = this.orderOptions(), fill = this.kws('WITH', 'FILL');
     return { expr, asc, nullsFirst, fill };
   }
-  expr(): SqlExpr { return this.nest(() => this.subexpr(0)); }
-  private subexpr(precedence: number): SqlExpr {
+  expr(): SqlExpr { return this.subexpr(0); }
+  private subexpr(precedence: number): SqlExpr { return this.nest(() => this.subexprInner(precedence)); }
+  private subexprInner(precedence: number): SqlExpr {
     let e = this.compound(this.prefix(), []);
     if (this.kw('COLLATE')) { this.objectName(); e = { k: 'unsupported', what: 'Collate' }; }
     for (;;) {
@@ -1183,7 +1189,14 @@ export class Parser {
     if (!STRINGS.has(n.kind) && !(n.kind === 'op' && n.value === '(') && !['PRECISION', 'WITH', 'WITHOUT', 'VARYING', 'UNSIGNED', 'SIGNED', 'INTEGER'].includes(n.kw)) return null;
     return this.attempt((): SqlExpr => { const type = this.dataType(); if (!STRINGS.has(this.peek().kind)) this.fail('a value'); return { k: 'typed', type, value: this.value() }; });
   }
-  private prefix(): SqlExpr { return this.nest(() => this.prefixInner()); }
+  private prefix(): SqlExpr {
+    // The original tries a data type first, which takes one more level.
+    this.room();
+    // Every word can be read in two ways, so a failure must not be repeated by those that contain it: the time would double with each.
+    const at = this.pos, known = this.failed.get(at);
+    if (known !== undefined) throw known;
+    try { return this.prefixInner(); } catch (e) { this.failed.set(at, e); throw e; }
+  }
   private prefixInner(): SqlExpr {
     const t = this.peek();
     if (t.kind === 'word') {
@@ -1191,17 +1204,14 @@ export class Parser {
         const typed = this.typedLiteral(t);
         if (typed !== null) return typed;
         this.pos++;
-        const p = this.pos, d = this.depth;
-        try { const e = this.reserved(t); if (e !== null) return e; }
+        const p = this.pos, d = this.depth, known = this.failedWords.get(p);
+        try { if (known !== undefined) throw known; const e = this.reserved(t); if (e !== null) return e; }
         catch (err) {
+          this.failedWords.set(p, err);
           if (!(err instanceof DataFusionError) || IDENT_RESERVED.has(t.kw)) throw err;
           this.pos = p; this.depth = d;
           const plain = this.attempt(() => this.unreserved(t));
           if (plain === null) throw err;
-          // Keep the more helpful error when the plain reading leads nowhere.
-          const n = this.peek();
-          if (plain.k === 'ident' && (n.kind === 'word' && n.kw !== '' && COLUMN_ALIAS_RESERVED.has(n.kw) || n.kind === 'eof' || n.kind === 'op')) return plain;
-          if (plain.k === 'function' || this.isKw('AS')) return plain;
           return plain;
         }
       } else this.pos++;
@@ -1218,11 +1228,9 @@ export class Parser {
       case '~': return { k: 'unary', op: '~', expr: this.subexpr(PREC.plus) };
       case '!': if (this.has('bangNot')) return { k: 'unary', op: '!', expr: this.subexpr(PREC.not) }; break;
       case '(': {
-        if (this.isSubquery() || (this.has('fromFirst') && this.isKw('FROM')) || (this.isOp('(') && this.startsQuery())) {
-          const query = this.attempt(() => { const q = this.query(); this.expectOp(')'); return q; });
-          if (query !== null) return { k: 'subquery', query };
-          if (this.isSubquery()) { this.query(); this.expectOp(')'); }
-        }
+        const whole = (): SqlExpr => { const query = this.query(); this.expectOp(')'); return { k: 'subquery', query }; };
+        if (this.isSubquery()) return whole();
+        if ((this.has('fromFirst') && this.isKw('FROM')) || (this.isOp('(') && this.startsQuery())) { const e = this.attempt(whole); if (e !== null) return e; }
         if (this.has('lambda')) {
           const l = this.attempt((): SqlExpr => { const params = this.commaList(() => this.ident()); this.expectOp(')'); this.expectOp('->'); return { k: 'lambda', params, body: this.expr() }; });
           if (l !== null) return l;
@@ -1357,7 +1365,8 @@ export class Parser {
     if ((t.kind === 'word' || t.kind === 'string') && (this.dialect.name === 'generic' || this.dialect.name === 'postgresql' || this.dialect.name === 'snowflake')) return t.kind === 'string' ? `'${t.value}'` : t.quote ? `${t.quote}${t.value}${t.quote === '[' ? ']' : t.quote}` : t.value;
     return this.fail('date/time field', t);
   }
-  private interval(): SqlExpr {
+  private interval(): SqlExpr { return this.nest(() => this.intervalInner()); }
+  private intervalInner(): SqlExpr {
     const value = this.has('intervalQualifier') ? this.expr() : this.prefix();
     let leading: string | null = null, leadingPrecision: number | null = null, last: string | null = null, fraction: number | null = null;
     if (UNITS.has(this.peek().kw)) leading = this.dateField();

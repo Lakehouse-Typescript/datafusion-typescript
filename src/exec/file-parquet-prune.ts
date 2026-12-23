@@ -176,7 +176,7 @@ export class PagePredicate {
       const opposite = limit !== null && this.complete ? this.parts.map((p) => inverted(p, file.schema, this.maxInList)) : [null], invertible = opposite.every((p) => p !== null && p.singleColumn !== null), out: GroupAccess[] = [], passing: (readonly RowRange[] | null)[] = [];
       let sure = 0, skipped = 0;
       for (const g of all) {
-        const { group } = g, pages = await file.pageCount(group.index, 0);
+        const { group } = g, pages = (await file.pageStarts(group.index, 0)).length;
         if (g.full) { skipped += pages; sure += rowsOf(g); out.push(g); passing.push(null); continue; }
         const kept = await this.pruneGroup(file, group, pages, m);
         if (kept !== null && kept.length === 0) continue;

@@ -225,7 +225,7 @@ export class ListingTable implements TableProvider {
     if (threshold === 0 || this.partitionColumns.length === 0) return { groups: splitFiles(files, n), partitioning: null };
     const { groups, splits } = splitByPartition(files, n);
     if (groups.length < threshold) return { groups: splitFiles(groups.flatMap((g) => g.files), n), partitioning: null };
-    const keys = ordering(this.partitionColumns.map((c, i) => new PhysicalSortKey(new Column(c.name, first + i))));
+    const keys = ordering(this.partitionColumns.map((c, i) => new PhysicalSortKey(new Column(c.name, first + i), false, true)));
     return { groups, partitioning: keys === null ? null : RangePartitioning.of(keys, splits) };
   }
   /** The groups of a declared partitioning. They stay the same whatever the filters leave of them. */

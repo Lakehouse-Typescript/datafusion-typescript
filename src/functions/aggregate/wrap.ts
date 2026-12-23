@@ -1,12 +1,14 @@
 /* What aggregate calls can ask of any function: DISTINCT, ORDER BY, and state for functions that have none of their own. */
 import { DataType as D, type DataType, Field, valueType } from '../../arrow/datatype.ts';
 import { KeyTable, PairTable } from '../../arrow/intern.ts';
+import { GrowingBytes, room, tableBytes, widthOf } from '../../arrow/size.ts';
 import { sortIndices } from '../../arrow/sort.ts';
 import { Vector, concat } from '../../arrow/vector.ts';
 import { execErr, notImpl } from '../../util/errors.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { median, percentileCont } from './collect.ts';
 import { avg, count, sum } from './numeric.ts';
+import { ObjectBytes } from './state.ts';
 
 /** Row positions arranged by group, keeping the order of `from` within each. Group `g` has those from `offsets[g]` to `offsets[g + 1]`. */
 export function byGroup(groups: Int32Array, numGroups: number, from: Int32Array | null = null): { rows: Int32Array; offsets: Int32Array } {
@@ -47,7 +49,8 @@ class Stored {
   private cols: Vector[][];
   private groups: Int32Array[] = [];
   length = 0;
-  constructor(types: readonly DataType[]) { this.types = types; this.cols = types.map(() => []); }
+  private readonly bytes: readonly GrowingBytes[];
+  constructor(types: readonly DataType[]) { this.types = types; this.cols = types.map(() => []); this.bytes = types.map(() => new GrowingBytes()); }
   add(cols: readonly Vector[], groups: Int32Array, n: number): void {
     if (n === 0) return;
     cols.forEach((c, k) => this.cols[k]!.push(c));
@@ -64,7 +67,8 @@ class Stored {
     }
     return this.groups[0]!;
   }
-  byteSize(): number { return this.length * 4 + this.cols.reduce((s, c) => s + c.reduce((t, v) => t + v.byteSize(), 0), 0); }
+  /** Besides its values, each row has an entry in a list. */
+  byteSize(): number { return this.length * 24 + this.cols.reduce((s, c, k) => s + this.bytes[k]!.of(c), 0); }
 }
 
 /** Types under which distinct values are kept: those of the arguments, or of the sums they go into. */
@@ -84,6 +88,8 @@ class Distinct implements Accumulator {
   private readonly values: KeyTable;
   private readonly pairs = new PairTable();
   private readonly base: Accumulator;
+  private readonly fixed: boolean;
+  private readonly bytes = new ObjectBytes();
   constructor(fn: AggregateFunction, args: AggregateArgs) {
     if (fn === count && args.argTypes.length > 1) throw notImpl('COUNT DISTINCT with multiple arguments');
     this.fn = fn;
@@ -91,6 +97,7 @@ class Distinct implements Accumulator {
     this.at = varying(args);
     const types = distinctTypes(fn, args);
     this.type = packed(types);
+    this.fixed = types.every((t) => widthOf(t) !== null);
     this.values = new KeyTable(types, true, true);
     this.base = fn.create(args);
   }
@@ -100,6 +107,7 @@ class Distinct implements Accumulator {
     this.add(unpack(items, this.at.length), g, numGroups);
   }
   private add(cols: readonly Vector[], groups: Int32Array, numGroups: number): void {
+    this.bytes.note(groups.length, numGroups);
     const n = cols[0]!.length, before = this.pairs.size, ids = this.pairs.ids(this.values.intern(cols, n), groups.length === n ? groups : groups.subarray(0, n), true), fresh = new Int32Array(this.pairs.size - before);
     for (let i = 0, next = before; i < n && next < this.pairs.size; i++) if (ids[i] === next) fresh[next++ - before] = i;
     if (this.args.orderBy.length > 0) return;
@@ -129,9 +137,17 @@ class Distinct implements Accumulator {
     const values = listOf(this.type, pack(this.type, cols.map((c) => c.take(rows)), rows.length), offsets);
     return hasFraction(this.fn) ? [values, Vector.constant(D.Float64, this.fn === median ? 0.5 : this.args.scalars[1]?.value ?? null, numGroups)] : [values];
   }
-  byteSize(): number { return this.values.byteSize() + this.pairs.size * 16 + (this.base.byteSize?.() ?? 0); }
+  /** Counts of numbers and lists have one table for all groups, everything else has one per group. */
+  byteSize(): number {
+    const { fn, fixed, bytes, pairs: { size } } = this;
+    if (fn === count && fixed) return (tableBytes(size, 23) / 8) * 7 + room(bytes.groups) * 8;
+    const values = this.values.columnSizes().reduce((n, c) => n + c.bytes, 0);
+    return fn.name === 'array_agg' ? tableBytes(size, 16) + this.values.size * (values + 24) : bytes.of(180 + tableBytes(size / Math.max(1, bytes.groups), fixed ? widthOf(this.args.argTypes[0]!) ?? 8 : 24)) + (fixed ? 0 : size * values);
+  }
 }
 
+/** Rows group by group. */
+interface Arranged { readonly cols: readonly Vector[]; readonly offsets: Int32Array }
 /** Hands rows over sorted within each group, once they are all there. */
 class Ordered implements Accumulator {
   private readonly fn: AggregateFunction;
@@ -141,6 +157,7 @@ class Ordered implements Accumulator {
   private readonly stored: Stored;
   private readonly keyType: DataType;
   private merged = false;
+  private readonly bytes = new ObjectBytes();
   constructor(fn: AggregateFunction, args: AggregateArgs, reversed: boolean, keyNames: readonly string[]) {
     fn.create(args);
     this.fn = fn;
@@ -151,7 +168,8 @@ class Ordered implements Accumulator {
     this.keyType = orderingType(keyNames, args.orderByTypes);
   }
   update(args: readonly Vector[], groups: Int32Array, numGroups: number, orderBy: readonly Vector[] = []): void { this.add([...this.at.map((i) => args[i]!), ...orderBy], groups, numGroups); }
-  private add(cols: readonly Vector[], groups: Int32Array, _numGroups: number): void {
+  private add(cols: readonly Vector[], groups: Int32Array, numGroups: number): void {
+    this.bytes.note(groups.length, numGroups);
     const v = cols[0]!, n = v.length;
     if (!this.args.ignoreNulls || v.nullCount === 0) { this.stored.add(cols, groups, n); return; }
     const keep = new Int32Array(n - v.nullCount);
@@ -165,12 +183,25 @@ class Ordered implements Accumulator {
     if (values.items.length !== keys.items.length) throw execErr(`ordered ${this.fn.name} payload and ordering state lengths differ: ${values.items.length} vs ${keys.items.length}`);
     this.add([...unpack(values.items, this.at.length), ...keys.items.plain().children], values.groups, numGroups);
   }
-  private sorted(numGroups: number): { cols: readonly Vector[]; offsets: Int32Array } {
+  private sorted(numGroups: number): Arranged {
     const cols = this.stored.columns(), k = this.at.length, keys = this.args.orderBy.map((o, i) => ({ values: cols[k + i]!, ...o }));
     const order = this.args.presorted === true && !this.merged ? Int32Array.from({ length: this.stored.length }, (_, i) => i) : sortIndices(keys, this.stored.length);
     if (this.reversed) order.reverse();
     const { rows, offsets } = byGroup(this.stored.group(), numGroups, order);
     return { cols: cols.map((c) => c.take(rows)), offsets };
+  }
+  /** Leaves out rows that cannot matter for the result. */
+  private needed(all: Arranged): Arranged {
+    const most = this.fn.rowsNeeded?.(this.args), from = all.offsets, numGroups = from.length - 1;
+    if (most === undefined) return all;
+    const offsets = new Int32Array(numGroups + 1), rows: number[] = [];
+    for (let g = 0; g < numGroups; g++) {
+      const lo = from[g]!, hi = from[g + 1]!;
+      for (let i = most > 0 ? lo : Math.max(lo, hi + most), end = most > 0 ? Math.min(hi, lo + most) : hi; i < end; i++) rows.push(i);
+      offsets[g + 1] = rows.length;
+    }
+    const at = Int32Array.from(rows);
+    return { cols: all.cols.map((c) => c.take(at)), offsets };
   }
   evaluate(numGroups: number): Vector {
     const { cols, offsets } = this.sorted(numGroups), base = this.fn.create(this.args), n = this.stored.length, groups = new Int32Array(n);
@@ -179,10 +210,10 @@ class Ordered implements Accumulator {
     return base.evaluate(numGroups);
   }
   state(numGroups: number): Vector[] {
-    const { cols, offsets } = this.sorted(numGroups), k = this.at.length, type = packed(this.at.map((i) => this.args.argTypes[i]!)), n = this.stored.length;
+    const { cols, offsets } = this.needed(this.sorted(numGroups)), k = this.at.length, type = packed(this.at.map((i) => this.args.argTypes[i]!)), n = offsets[numGroups]!;
     return [listOf(type, pack(type, cols.slice(0, k), n), offsets), listOf(this.keyType, new Vector(this.keyType, n, new Float64Array(0), null, null, cols.slice(k)), offsets)];
   }
-  byteSize(): number { return this.stored.byteSize(); }
+  byteSize(): number { return this.bytes.of(1000) + this.stored.byteSize(); }
 }
 /** A struct of the ORDER BY values of one row. */
 export const orderingType = (names: readonly string[], types: readonly DataType[]): DataType => D.Struct(names.map((n, i) => new Field(n, types[i]!, true)));

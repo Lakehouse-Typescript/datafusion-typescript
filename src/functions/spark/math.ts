@@ -5,11 +5,12 @@ import { decimalLimit, divByZero, mapWide } from '../../arrow/arith.ts';
 import { castVector, fitsInt } from '../../arrow/cast.ts';
 import { decimalCoercion } from '../../arrow/coercion.ts';
 import { arrowErr, computeErr, execErr, internalErr, notImpl } from '../../util/errors.ts';
-import { I64_MAX, I64_MIN, MAX_SAFE, f16round, norm, pow10, pow10n } from '../../util/num.ts';
+import * as libm from '../../util/libm.ts';
+import { I64_MAX, I64_MIN, MAX_SAFE, f16round, norm, pow10, pow10n, powi } from '../../util/num.ts';
 import { cls, perKey } from '../../util/specialize.ts';
 import { IntervalValue, NS_PER_DAY } from '../../util/time.ts';
 import { allScalar, mapStrict } from '../kernels.ts';
-import { each, each2, mathFunctions as standard, powf, powi, roundAway } from '../math.ts';
+import { each, each2, mathFunctions as standard, roundAway } from '../math.ts';
 import { increasing } from '../ordering.ts';
 import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import type { ReturnArgs, ScalarFunction } from '../types.ts';
@@ -279,7 +280,7 @@ function float2(name: string, a: string, b: string, description: string, f: (x: 
 const pow: ScalarFunction = {
   name: 'pow', aliases: ['power'], strict: true, signature: builtin('power').signature, returnType: () => D.Float64,
   doc: doc('Returns a base expression raised to the power of an exponent. Zero to a negative power is infinity.', 'pow(base, exponent)'),
-  invoke: ([x, y], ctx) => each2('spark pow', x!, y!, ctx.n, D.Float64, (a, b) => (a === 0 && b < 0 ? Infinity : powf(a, b))),
+  invoke: ([x, y], ctx) => each2('spark pow', x!, y!, ctx.n, D.Float64, (a, b) => (a === 0 && b < 0 ? Infinity : libm.pow(a, b))),
 };
 
 // ----------------------------------------------------------------------------------------------- numbers as text
@@ -383,22 +384,22 @@ const width_bucket: ScalarFunction = {
 
 export const mathFunctions: readonly ScalarFunction[] = [
   abs,
-  float2('atan2', 'exprY', 'exprX', 'Returns the angle in radians between the positive x-axis and the point (`exprX`, `exprY`).', Math.atan2),
+  float2('atan2', 'exprY', 'exprX', 'Returns the angle in radians between the positive x-axis and the point (`exprX`, `exprY`).', libm.atan2),
   bin,
   ceil,
-  float1('csc', 'Returns the cosecant of an angle in radians.', (x) => 1 / Math.sin(x)),
-  float1('expm1', 'Returns the exponential of `expr`, less one.', Math.expm1),
+  float1('csc', 'Returns the cosecant of an angle in radians.', (x) => 1 / libm.sin(x)),
+  float1('expm1', 'Returns the exponential of `expr`, less one.', libm.expm1),
   factorial,
   floor,
   hex,
-  float2('hypot', 'expr1', 'expr2', 'Returns the length of the hypotenuse of a right triangle with the given legs.', Math.hypot),
+  float2('hypot', 'expr1', 'expr2', 'Returns the length of the hypotenuse of a right triangle with the given legs.', libm.hypot),
   mod,
   negative,
   pmod,
   pow,
   rint,
   round,
-  float1('sec', 'Returns the secant of an angle in radians.', (x) => 1 / Math.cos(x)),
+  float1('sec', 'Returns the secant of an angle in radians.', (x) => 1 / libm.cos(x)),
   unhex,
   width_bucket,
 ];

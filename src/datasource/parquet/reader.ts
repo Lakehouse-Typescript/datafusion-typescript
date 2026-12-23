@@ -196,8 +196,8 @@ export class ParquetFile {
       return readOffsetIndex(await this.source.read(r.start, r.end - r.start));
     });
   }
-  /** Number of data pages of a leaf column, or 0 when the file has no index of them. */
-  async pageCount(rowGroup: number, leaf: number): Promise<number> { return this.rowGroups[rowGroup]?.meta.columns[leaf] === undefined ? 0 : ((await this.offsetIndex(rowGroup, leaf))?.pages.length ?? 0); }
+  /** First row of each data page of a leaf column. Empty when the file has no index of them. */
+  async pageStarts(rowGroup: number, leaf: number): Promise<readonly number[]> { return this.rowGroups[rowGroup]?.meta.columns[leaf] === undefined ? [] : ((await this.offsetIndex(rowGroup, leaf))?.pages.map((p) => p.firstRow) ?? []); }
   /** Min, max and null count of each page of a leaf column. Null when the file has no page index for it. */
   async pageStatistics(rowGroup: number, leaf: number): Promise<PageStatistics | null> {
     const rg = this.rowGroups[rowGroup], m = rg?.meta.columns[leaf];

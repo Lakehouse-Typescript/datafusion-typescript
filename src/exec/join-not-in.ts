@@ -5,6 +5,7 @@ import { compare } from '../arrow/compare.ts';
 import { type Vector, andValidity, toVector } from '../arrow/vector.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import type { HashJoinExec } from './join-hash.ts';
+import { type BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts';
 import { rowsWhere } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
 import { type JoinFilter, filterPairs, pick } from './join-utils.ts';
@@ -36,13 +37,19 @@ export class NotIn {
   private readonly unknown: Uint8Array;
   private sawRows = false;
   private sawNull = false;
-  constructor({ valueKeys, filter, type }: HashJoinExec, batch: RecordBatch, keys: readonly Vector[]) {
+  constructor({ valueKeys, filter, type }: HashJoinExec, batch: RecordBatch, keys: readonly Vector[], memory: BuildMemory) {
     this.batch = batch; this.keys = keys; this.valueKeys = valueKeys; this.filter = filter;
     this.keepsRight = type === 'RightAnti';
     this.marks = type === 'LeftMark';
     this.global = keys.length === 1 && filter === null;
     this.nulls = nullRows(keys.slice(0, valueKeys));
     this.unknown = new Uint8Array(this.keepsRight ? 0 : batch.numRows);
+    if (memory.counts && !this.global) {
+      const n = batch.numRows, nulls = this.nulls?.length ?? 0, scoped = keys.length > valueKeys;
+      if (!this.keepsRight) memory.take(bitmapBytes(n));
+      if (scoped) memory.take(hashTableBytes(n));
+      if (nulls > 0) { memory.take(96 + Math.ceil(nulls / 8) * 64); if (scoped) memory.take(hashTableBytes(nulls)); }
+    }
     const scope = keys.slice(valueKeys);
     if (scope.length > 0) {
       this.scope = new JoinTable(scope, batch.numRows, false);

@@ -1,60 +1,80 @@
 // Ported from Apache DataFusion's physical-plan/joins/nested_loop_join.rs (Apache-2.0).
 /* Running a nested loop join: each batch of the right input is tried with every row of the left one. */
-import { RecordBatch } from '../arrow/batch.ts';
-import { DataType as D } from '../arrow/datatype.ts';
-import { Vector } from '../arrow/vector.ts';
+import type { RecordBatch } from '../arrow/batch.ts';
+import { batchSize } from '../arrow/size.ts';
 import type { TaskContext } from '../physical/plan.ts';
-import { Coalescer } from './batches.ts';
-import { readBuildSide } from './join-build.ts';
+import { BuildRows } from './join-build.ts';
+import { BuildMemory, bitmapBytes } from './join-memory.ts';
 import type { NestedLoopJoinExec } from './join-nested.ts';
-import { PairFinder, type PairSink } from './join-pairwise.ts';
-import { rowsWhere } from './join-rows.ts';
-import { type JoinMetrics, combine, emitsLeftAtEnd, isExistence, joinMetrics } from './join-utils.ts';
+import { NestedOutput, kept } from './join-nested-output.ts';
+import { SpilledLeft, runInChunks } from './join-nested-spill.ts';
+import { PairFinder } from './join-pairwise.ts';
+import { type JoinMetrics, emitsLeftAtEnd, joinMetrics } from './join-utils.ts';
+import { type SpillWriter, Spiller } from './spill.ts';
 
-interface Build { readonly batch: RecordBatch; readonly visited: Uint8Array | null; readers: number }
-async function build(plan: NestedLoopJoinExec, ctx: TaskContext, m: JoinMetrics | null): Promise<Build> {
-  const { left, right, filter, columns } = plan, used = [...columns, ...(filter?.columns ?? [])].flatMap((c) => (c.side === 'left' ? [c.index] : []));
-  const batch = await readBuildSide(left, 0, ctx, m, used);
-  return { batch, visited: emitsLeftAtEnd(plan.type) ? new Uint8Array(batch.numRows) : null, readers: right.partitioning.count };
+/** The left input, if there is enough memory for it. */
+class Build {
+  readonly batch: RecordBatch;
+  /** One byte per row that has found a partner. */
+  readonly visited: Uint8Array | null;
+  readers: number;
+  private users: number;
+  private readonly memory: BuildMemory;
+  constructor(batch: RecordBatch, visited: Uint8Array | null, readers: number, memory: BuildMemory) { this.batch = batch; this.visited = visited; this.readers = this.users = readers; this.memory = memory; }
+  /** To be called when a partition is done with the rows. */
+  release(): void { if (--this.users === 0) this.memory.reservation.close(); }
 }
-/** Rows of one input that are kept with or without a partner, once it is known which have one. */
-function* kept({ type, schema, columns, left, right }: NestedLoopJoinExec, b: RecordBatch, side: 'left' | 'right', seen: Uint8Array, size: number): Generator<RecordBatch, void, undefined> {
-  const other = RecordBatch.empty((side === 'left' ? right : left).schema), n = b.numRows;
-  const make = (rows: Int32Array | null, count: number, mark: Vector | null): RecordBatch => (side === 'left' ? combine(schema, columns, b, rows, other, null, count, { right: true }, mark) : combine(schema, columns, other, null, b, rows, count, { left: true }, mark));
-  if (type.endsWith('Mark')) { if (n > 0) yield make(null, n, new Vector(D.Boolean, n, seen)); return; }
-  const rows = rowsWhere(seen, type.endsWith('Semi') ? 1 : 0);
-  for (let at = 0; at < rows.length; at += size) { const part = rows.subarray(at, at + size); yield make(part.length === n ? null : part, part.length, null); }
+/** Reads the left input. If it does not fit in memory, all of it goes to disk. */
+async function readLeft(plan: NestedLoopJoinExec, partition: number, ctx: TaskContext, m: JoinMetrics | null, spiller: Spiller): Promise<Build | SpilledLeft> {
+  const { left, right, filter, columns, type } = plan, readers = right.partitioning.count, atEnd = emitsLeftAtEnd(type);
+  const memory = new BuildMemory(ctx, `NestedLoopJoinLoad[${partition}]`, m?.buildMemory ?? null), { reservation } = memory, { limited } = reservation;
+  // Partitions of the right input that run in different processes cannot wait for each other.
+  const canSpill = ctx.config.bool('execution.enable_nlj_coordinated_fallback') || !atEnd || readers <= 1;
+  const rows = new BuildRows(left.schema, limited ? null : [...columns, ...(filter?.columns ?? [])].flatMap((c) => (c.side === 'left' ? [c.index] : [])));
+  let writer: SpillWriter | null = null;
+  const fits = async (bytes: number): Promise<boolean> => {
+    if (memory.tryTake(bytes)) return true;
+    if (!canSpill) memory.take(bytes);
+    writer = new Spiller(left.schema, spiller.folder, spiller.metrics).start('NestedLoopJoin left spill');
+    for (const b of rows.drain()) await writer.append(b);
+    reservation.free();
+    return false;
+  };
+  const count = (n: number): void => { if (m !== null) { m.buildBatches.value++; m.buildRows.value += n; } };
+  try {
+    for await (const b of left.execute(0, ctx)) {
+      if (writer === null && (!memory.counts || (await fits(batchSize(b.columns))))) { count(b.numRows); rows.add(b); continue; }
+      if (b.numRows === 0) continue;
+      count(b.numRows);
+      await writer!.append(b);
+    }
+    if (writer === null && (!atEnd || !memory.counts || (await fits(bitmapBytes(rows.rows))))) {
+      const stop = m?.buildTime.time(), batch = rows.finish();
+      stop?.();
+      return new Build(batch, atEnd ? new Uint8Array(batch.numRows) : null, readers, memory);
+    }
+    const file = await writer!.finish();
+    return file === null ? new Build(rows.finish(), atEnd ? new Uint8Array(0) : null, readers, memory) : new SpilledLeft(file, atEnd, readers, reservation, ctx);
+  } catch (e) { await (writer as SpillWriter | null)?.abort(); throw e; }
 }
-
 export async function* runNestedLoop(plan: NestedLoopJoinExec, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-  const { type, schema, columns, right, filter } = plan, m = joinMetrics(plan, partition, ctx);
-  const selectivity = ctx.analyze ? ctx.metrics(plan).ratio('selectivity', partition, { level: 'summary' }) : null;
-  if (ctx.analyze) ctx.metrics(plan).spills(partition);
-  const b = await ctx.shared(plan, () => build(plan, ctx, m)), finder = new PairFinder(b.batch, filter, ctx.batchSize), out = new Coalescer(schema, ctx.batchSize, null, Infinity);
-  const tracksRight = type === 'Full' || type.startsWith('Right');
-  let rows = 0;
-  const count = (r: RecordBatch): RecordBatch => { rows += r.numRows; selectivity?.addRatio(r.numRows, 0); return r; };
+  const m = joinMetrics(plan, partition, ctx), out = new NestedOutput(plan, partition, ctx), spiller = ctx.spiller(plan, plan.right.schema, partition);
+  const left = await ctx.shared(plan, () => readLeft(plan, partition, ctx, m, spiller));
+  if (left instanceof SpilledLeft) { yield* runInChunks(plan, left, partition, ctx, m, out, spiller); return; }
+  try { yield* runInMemory(plan, left, partition, ctx, m, out); } finally { left.release(); }
+}
+async function* runInMemory(plan: NestedLoopJoinExec, b: Build, partition: number, ctx: TaskContext, m: JoinMetrics | null, out: NestedOutput): AsyncGenerator<RecordBatch, void, undefined> {
+  const { type, right, filter } = plan, finder = new PairFinder(b.batch, filter, ctx.batchSize), tracksRight = type === 'Full' || type.startsWith('Right');
   for await (const batch of right.execute(partition, ctx)) {
     const n = batch.numRows;
     if (m !== null) { m.inputBatches.value++; m.inputRows.value += n; }
     if (n === 0) continue;
     const stop = m?.joinTime.time(), seen = tracksRight ? new Uint8Array(n) : null;
-    const sink: PairSink | null = isExistence(type) ? null : (li, ri) => out.push(combine(schema, columns, b.batch, li, batch, ri, li.length));
-    await finder.run(batch, { left: b.visited, right: seen }, sink, ctx);
-    selectivity?.addRatio(0, b.batch.numRows * n);
+    await out.find(finder, b.batch, b.visited, batch, seen, ctx);
     if (seen !== null) for (const part of kept(plan, batch, 'right', seen, ctx.batchSize)) out.push(part);
     stop?.();
-    for (let r = out.take(); r !== null; r = out.take()) yield count(r);
+    yield* out.ready();
   }
-  if (b.visited !== null && --b.readers === 0) {
-    for (const part of kept(plan, b.batch, 'left', b.visited, ctx.batchSize)) {
-      out.push(part);
-      for (let r = out.take(); r !== null; r = out.take()) yield count(r);
-      await ctx.breathe();
-    }
-  }
-  out.finish();
-  for (let r = out.take(); r !== null; r = out.take()) yield count(r);
-  // The original sends a batch without rows then. It shows in metrics and as a batch of a table that is made from the result.
-  if (rows === 0) yield RecordBatch.empty(schema);
+  if (b.visited !== null && --b.readers === 0) for (const part of kept(plan, b.batch, 'left', b.visited, ctx.batchSize)) { out.push(part); yield* out.ready(); await ctx.breathe(); }
+  yield* out.end();
 }

@@ -41,26 +41,31 @@ export interface FnCase {
   constants?: readonly number[];
 }
 const quote = (s: string | null): string => (s === null ? 'NULL' : `'${s.replaceAll("'", "''")}'`);
-const castSql = (x: string, t: DataType): string => (t.kind === 'Null' ? 'NULL' : t.kind === 'Utf8' ? `arrow_cast(${x}, 'Utf8')` : `arrow_cast(${x}, '${typeToString(t).replaceAll("'", "''")}')`);
+const castSql = (x: string, t: DataType): string => (t.kind === 'Null' ? 'NULL' : t.kind === 'Duration' ? `arrow_cast(arrow_cast(${x}, 'Int64'), '${typeToString(t)}')` : `arrow_cast(${x}, '${typeToString(t).replaceAll("'", "''")}')`);
+/** Text as a column of a type. Durations are numbers of ticks. */
+const fromText = (text: (string | null)[], t: DataType): Vector => { const v = Vector.from(D.Utf8, text); return t.kind === 'Null' ? Vector.nulls(t, v.length) : castVector(t.kind === 'Duration' ? castVector(v, D.Int64) : v, t); };
 
 export function toSql(c: FnCase): string {
-  const args = c.types.map((t, i) => (c.constants?.includes(i) ? castSql(quote(c.rows[0]![i]!), t) : castSql(`column${i + 2}`, t)));
+  const args = c.types.map((t, i) => (c.constants?.includes(i) ? (t.kind === 'Utf8' && c.rows[0]![i] !== null ? quote(c.rows[0]![i]!) : castSql(quote(c.rows[0]![i]!), t)) : castSql(`column${i + 2}`, t)));
   const rows = c.rows.map((r, i) => `(${[i, ...r.map(quote)].join(', ')})`).join(', ');
   return `SELECT arrow_typeof(y), arrow_cast(y, 'Utf8') FROM (SELECT column1 AS k, ${c.as ?? c.fn.name}(${args.join(', ')}) AS y FROM (VALUES ${rows})) ORDER BY k`;
 }
-/** Runs a case through our function. Gives the result type and each row as text, or the error message. */
-export function runOurs(c: FnCase): { type: string; rows: (string | null)[] } | { error: string } {
+/**
+ * Runs a case through our function. Gives the result type and each row as text, or the error message. With `sliced`, the
+ * columns are parts of longer ones.
+ */
+export function runOurs(c: FnCase, on: FunctionSession = session, sliced = false): { type: string; rows: (string | null)[] } | { error: string } {
   try {
-    const n = c.rows.length;
+    const n = c.rows.length, rows = sliced ? [c.rows[n - 1]!, ...c.rows, c.rows[0]!] : c.rows;
     let args: Datum[] = c.types.map((t, i) => {
-      const v = t.kind === 'Null' ? Vector.nulls(t, n) : castVector(Vector.from(D.Utf8, c.rows.map((r) => r[i]!)), t);
+      const all = fromText(rows.map((r) => r[i]!), t), v = sliced ? all.slice(1, n) : all;
       return c.constants?.includes(i) ? Scalar.fromVector(v, 0) : v;
     });
     const fields = verifyArguments(c.fn, c.types.map((t, i) => new Field(`a${i}`, t)));
     args = args.map((a, i) => (typeEquals(a.type, fields[i]!.type) ? a : a instanceof Scalar ? Scalar.fromVector(castVector(a.toVector(1), fields[i]!.type), 0) : castVector(a, fields[i]!.type)));
     const ra = { fields, types: fields.map((f) => f.type), scalars: args.map((a) => (a instanceof Scalar ? a : null)) };
     const returnField = c.fn.returnField ? c.fn.returnField(ra) : new Field(c.fn.name, c.fn.returnType(ra), true);
-    const out = toVector(c.fn.invoke(args, { n, returnField, returnType: returnField.type, argFields: fields, session }), n);
+    const out = toVector(c.fn.invoke(args, { n, returnField, returnType: returnField.type, argFields: fields, session: on }), n);
     if (!typeEquals(out.type, returnField.type)) return { error: `returned ${typeToString(out.type)} instead of ${typeToString(returnField.type)}` };
     return { type: typeToString(out.type), rows: [...castVector(out, D.Utf8)] as (string | null)[] };
   } catch (e) { return { error: (e as Error).message }; }

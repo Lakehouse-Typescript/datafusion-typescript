@@ -34,8 +34,8 @@ export function concatBatches(schema: Schema, batches: readonly RecordBatch[]): 
 }
 
 /** Prints batches as an ASCII table, the way DataFusion's `show()` does. */
-export function formatBatches(batches: readonly RecordBatch[], schema: Schema, opts: FormatOptions = DEFAULT_FORMAT): string {
+export function formatBatches(batches: readonly RecordBatch[], schema: Schema, opts: FormatOptions = DEFAULT_FORMAT, types = false): string {
   const b = concatBatches(schema, batches);
   if (schema.fields.length === 0) return b.numRows > 0 ? '++\n++\n++' : '++\n++';
-  return prettyTable(schema.names(), b.columns, opts);
+  return prettyTable(schema.names(), b.columns, opts, types);
 }

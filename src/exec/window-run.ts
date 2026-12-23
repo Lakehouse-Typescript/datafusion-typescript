@@ -1,6 +1,6 @@
 // Ported from Apache DataFusion's physical-plan/windows/{window_agg_exec,bounded_window_agg_exec}.rs (Apache-2.0).
 /* Runs window functions over a stream of rows, answering each row as soon as its frame is complete. */
-import { RecordBatch } from '../arrow/batch.ts';
+import { RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { KeyTable } from '../arrow/intern.ts';
 import { runMarks } from '../arrow/runs.ts';
 import { Vector, concat } from '../arrow/vector.ts';
@@ -148,35 +148,18 @@ class Lane {
 
 /** Puts results next to the input rows they belong to. */
 class Joiner {
-  private readonly plan: ExecutionPlan;
-  /** Gives out rows as soon as they are answered instead of whole input batches. */
-  private readonly eager: boolean;
+  private readonly plan: WindowPlan;
   private batches: RecordBatch[] = [];
-  private results: { n: number; columns: readonly Vector[] }[] = [];
-  private available = 0;
-  constructor(plan: ExecutionPlan, eager: boolean) { this.plan = plan; this.eager = eager; }
+  constructor(plan: WindowPlan) { this.plan = plan; }
   input(b: RecordBatch): void { this.batches.push(b); }
-  *output(r: { readonly n: number; readonly columns: readonly Vector[] } | null): Generator<RecordBatch, void, undefined> {
-    if (r === null) return;
-    this.results.push(r);
-    this.available += r.n;
-    while (this.available > 0) {
-      const b = this.batches[0]!, n = Math.min(b.numRows, this.available);
-      if (n < b.numRows && !this.eager) return;
-      if (n === b.numRows) this.batches.shift(); else this.batches[0] = b.slice(n);
-      yield new RecordBatch(this.plan.schema, [...(n === b.numRows ? b : b.slice(0, n)).columns, ...this.take(n)], n);
+  output({ n, columns }: { readonly n: number; readonly columns: readonly Vector[] }): RecordBatch {
+    const { batches, plan } = this, rows: RecordBatch[] = [];
+    for (let left = n; left > 0;) {
+      const b = batches[0]!, k = Math.min(b.numRows, left);
+      if (k === b.numRows) { rows.push(b); batches.shift(); } else { rows.push(b.slice(0, k)); batches[0] = b.slice(k); }
+      left -= k;
     }
-  }
-  private take(n: number): Vector[] {
-    const parts: (readonly Vector[])[] = [];
-    this.available -= n;
-    while (n > 0) {
-      const r = this.results[0]!, k = Math.min(n, r.n);
-      parts.push(k === r.n ? r.columns : r.columns.map((v) => v.slice(0, k)));
-      if (k === r.n) this.results.shift(); else this.results[0] = { n: r.n - k, columns: r.columns.map((v) => v.slice(k, r.n - k)) };
-      n -= k;
-    }
-    return parts[0]!.map((v, i) => (parts.length === 1 ? v : concat(parts.map((p) => p[i]!), v.type)));
+    return new RecordBatch(plan.schema, [...concatBatches(plan.input.schema, rows).columns, ...columns], n);
   }
 }
 
@@ -195,15 +178,20 @@ class PartitionMarks {
 
 /** Partitions follow one another. */
 async function* runSorted(plan: WindowPlan, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
-  const task = new Task(plan.calls, ctx.session), lane = new Lane(task), marks = new PartitionMarks(task.partition), joiner = new Joiner(plan, plan.input.isUnbounded);
+  const task = new Task(plan.calls, ctx.session), lane = new Lane(task), marks = new PartitionMarks(task.partition), joiner = new Joiner(plan);
+  const add = (b: RecordBatch): void => { joiner.input(b); lane.add(task.columns.of(b), marks.of(b)); };
+  let all: RecordBatch[] = [];
   for await (const b of executeInput(plan.input, plan.input.schema, partition, ctx)) {
     if (b.numRows === 0) continue;
-    joiner.input(b);
-    lane.add(task.columns.of(b), marks.of(b));
-    yield* joiner.output(lane.advance(false));
+    if (plan.atOnce) { all.push(b); continue; }
+    add(b);
+    const r = lane.advance(false);
+    if (r !== null) yield joiner.output(r);
     await ctx.breathe();
   }
-  yield* joiner.output(lane.advance(true));
+  if (all.length > 0) { const b = concatBatches(plan.input.schema, all); all = []; add(b); }
+  const r = lane.advance(true);
+  if (r !== null) yield joiner.output(r);
 }
 
 /** Results of one partition among others, in the order of its rows. */
@@ -281,7 +269,12 @@ async function* runMixed(plan: WindowPlan, sections: readonly number[], partitio
   if (mixer !== null) { mixer.finish(); yield* mixer.output(); }
 }
 
-export interface WindowPlan extends ExecutionPlan { readonly calls: readonly WindowCallExpr[]; readonly input: ExecutionPlan }
+export interface WindowPlan extends ExecutionPlan {
+  readonly calls: readonly WindowCallExpr[];
+  readonly input: ExecutionPlan;
+  /** Set if results come out in one batch, after all input is there. */
+  readonly atOnce: boolean;
+}
 export function runWindows(plan: WindowPlan, mode: InputOrderMode, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
   return mode === 'Sorted' ? runSorted(plan, partition, ctx) : runMixed(plan, mode === 'Linear' ? [] : mode, partition, ctx);
 }

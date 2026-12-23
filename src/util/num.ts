@@ -66,8 +66,10 @@ export function ryuFloat(v: number, f32 = false): string {
   if (v === Infinity) return 'inf';
   if (v === -Infinity) return '-inf';
   if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
-  const neg = v < 0;
-  const { d, k } = digits(Math.abs(v), f32, true);
+  const neg = v < 0, size = neg ? -v : v;
+  // In this range JavaScript writes the same digits, also without an exponent.
+  if (!f32 && size >= 1e-5 && size < 1e16) return Number.isInteger(v) ? `${v}.0` : String(v);
+  const { d, k } = digits(size, f32, true);
   const n = d.length;
   const maxK = f32 ? 13 : 16;
   let out: string;
@@ -185,10 +187,24 @@ export function decimalToFloat(v: number | bigint, scale: number): number {
   return Number(`${v}e${-scale}`);
 }
 
+/** Rust's `powi`: repeated squaring, so results differ from `**` in the last digits. */
+export function powi(base: number, n: number, f32 = false): number {
+  const r = f32 ? Math.fround : (v: number): number => v;
+  let e = Math.abs(n), b = base, out = 1;
+  for (;;) {
+    if (e % 2 === 1) out = r(out * b);
+    e = Math.floor(e / 2);
+    if (e === 0) break;
+    b = r(b * b);
+  }
+  return n < 0 ? r(1 / out) : out;
+}
+/** Powers of ten as Rust computes them, which are not the closest doubles above 10 ** 22. */
+const TENS = Array.from({ length: 77 }, (_, i) => powi(10, i));
 /** Double to a decimal's unscaled value, rounding half away from zero; null when out of range. */
 export function floatToDecimal(f: number, precision: number, scale: number): number | bigint | null {
   if (!Number.isFinite(f)) return null;
-  const m = scale >= 0 ? f * pow10n(scale) : f / pow10n(-scale);
+  const m = f * (scale >= 0 ? TENS[scale]! : 1 / TENS[-scale]!);
   const r = m < 0 ? -Math.round(-m) : Math.round(m);
   if (Math.abs(r) <= MAX_SAFE) return precision < 16 && Math.abs(r) >= pow10n(precision) ? null : r + 0;
   if (!Number.isFinite(r)) return null;

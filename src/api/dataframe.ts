@@ -1,8 +1,8 @@
 /* Queries, built step by step. */
-import { RecordBatch, formatBatches } from '../arrow/batch.ts';
+import { RecordBatch } from '../arrow/batch.ts';
 import { castVector } from '../arrow/cast.ts';
 import { DataType, Field, Schema, type Typed, isBinary, isNumeric } from '../arrow/datatype.ts';
-import { DEFAULT_FORMAT, formatValue } from '../arrow/display.ts';
+import { formatValue } from '../arrow/display.ts';
 import type { Raw } from '../arrow/vector.ts';
 import { Vector, concat } from '../arrow/vector.ts';
 import { MemTable } from '../catalog/memory.ts';
@@ -15,6 +15,7 @@ import { DFSchema, TableRef } from '../logical/schema.ts';
 import { castTo } from '../logical/types.ts';
 import type { ExecutionPlan } from '../physical/plan.ts';
 import type { Engine } from '../session/engine.ts';
+import { formatTable } from '../session/format.ts';
 import { aggregatesIn, projectUnnest, windowsIn } from '../sql/planner-query.ts';
 import { planErr, schemaErr } from '../util/errors.ts';
 import { avg, count, max, median, min, stddev } from './functions.ts';
@@ -349,7 +350,7 @@ export class DataFrame<T extends object = Row> {
     return Number(b!.columns[0]!.get(0));
   }
   /** Runs the query and gives the first rows as a table of text. */
-  async toText(limit = 20, options: RunOptions = {}): Promise<string> { const some = this.limit(limit); return formatBatches(await some.collect(options), some.schema, DEFAULT_FORMAT); }
+  async toText(limit = 20, options: RunOptions = {}): Promise<string> { const some = this.limit(limit); return formatTable(await some.collect(options), some.schema, this.host.engine.state.config); }
   /** Runs the query and prints the first rows. */
   async show(limit = 20, options: RunOptions = {}): Promise<void> { console.log(await this.toText(limit, options)); }
   /** Runs the query and keeps the rows in memory for queries that build on the result. */

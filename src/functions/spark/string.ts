@@ -6,23 +6,18 @@ import { like } from '../../arrow/like.ts';
 import { EMPTY_BYTES, Scalar, Vector, andValidity, type Datum, type Raw } from '../../arrow/vector.ts';
 import { LiteralExpr, ScalarFnExpr } from '../../logical/expr.ts';
 import { execErr, planErr } from '../../util/errors.ts';
-import { lists } from '../array-math.ts';
+import { checkCount, lists } from '../array-math.ts';
 import { decodeBase64, encodingFunctions } from '../encoding.ts';
-import { allScalar } from '../kernels.ts';
-import { exactly, implicitly, native, sig, signature, type TypeSignature } from '../signature.ts';
+import { allScalar, mapStrict } from '../kernels.ts';
+import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import { STR, cells, charCount, charIndex, mapBound, mapValues, nulls, plainText, stringFunctions as builtins, type Int } from '../string.ts';
 import type { ScalarFunction } from '../types.ts';
 import { formatString } from './format-string.ts';
-import { ansiMode, nullableLike } from './support.ts';
+import { always, ansiMode, nullableLike, strict } from './support.ts';
 
 type Text = string | Uint8Array;
 const TEXTS = [D.Utf8, D.LargeUtf8, D.Utf8View], BYTES = [D.Binary, D.BinaryView, D.LargeBinary];
 const builtin = (from: readonly ScalarFunction[], name: string): ScalarFunction => from.find((f) => f.name === name)!;
-/** A function that maps its first argument, prepared with the others. The result is null exactly when an argument is. */
-export const strict = (name: string, types: TypeSignature, returns: (types: readonly DataType[]) => DataType, bind: Parameters<typeof mapBound>[2], rest: Partial<ScalarFunction> = {}): ScalarFunction => ({
-  name, signature: signature(types), returnType: (a) => returns(a.types), returnField: (a) => nullableLike(name, returns(a.types), a), invoke: (args, ctx) => mapBound(args, ctx, bind), ...rest,
-});
-export const always = (t: DataType) => (): DataType => t;
 const isLarge = (t: DataType): boolean => t.kind === 'LargeBinary' || t.kind === 'LargeUtf8';
 
 // ---------------------------------------------------------------------------------------------------- joining and picking
@@ -127,7 +122,7 @@ const encode = strict('encode', sig.userDefined, always(D.Binary), (charset: str
   };
 }, {
   coerceTypes(types) {
-    if (types.length !== 2) throw planErr(`encode expects 2 arguments, got ${types.length}`);
+    checkCount('encode', types, 2);
     const [value, charset] = types as [DataType, DataType];
     if (value.kind !== 'Null' && ![...TEXTS, ...BYTES].some((t) => t.kind === value.kind)) throw planErr(`encode expects a string or binary first argument, got ${debugType(value)}`);
     if (charset.kind !== 'Null' && !isString(charset)) throw planErr(`encode expects a string charset second argument, got ${debugType(charset)}`);
@@ -157,25 +152,21 @@ function unbase64(s: string): Uint8Array | null {
 const BINARY_FORMATS: ReadonlyMap<string, readonly [string, (s: string) => Uint8Array | null]> = new Map([
   ['hex', ['hex', unhex]], ['utf-8', ['utf-8', utf8]], ['utf8', ['utf-8', utf8]], ['base64', ['base64', unbase64]],
 ]);
-const toBinary = (name: string, strict: boolean): ScalarFunction => ({
+const toBinary = (name: string, fails: boolean): ScalarFunction => ({
   name, signature: signature(sig.oneOf(sig.string(1), sig.string(2))), returnType: always(D.Binary),
   invoke([value, fmt = Scalar.utf8('hex')], ctx) {
     if (fmt instanceof Vector) throw planErr(`${name}: the fmt argument must be a constant, not a column`);
     const format = fmt.value === null ? undefined : BINARY_FORMATS.get((fmt.value as string).toLowerCase());
     if (format === undefined) {
-      if (strict && fmt.value !== null) throw planErr(`${name}: invalid fmt '${fmt.value}', expected one of 'hex', 'utf-8', 'utf8' or 'base64'`);
+      if (fails && fmt.value !== null) throw planErr(`${name}: invalid fmt '${fmt.value}', expected one of 'hex', 'utf-8', 'utf8' or 'base64'`);
       return nulls(D.Binary, [value!], ctx);
     }
-    const [label, run] = format, read = cells(value!);
-    const one = (i: number): Raw => {
-      const s = read(i) as string | null, b = s === null ? null : run(s);
-      if (strict && s !== null && b === null) throw execErr(`${name}: cannot convert '${s}' to binary using format '${label}'`);
+    const [label, run] = format;
+    return mapStrict([value!], ctx, (s: string) => {
+      const b = run(s);
+      if (fails && b === null) throw execErr(`${name}: cannot convert '${s}' to binary using format '${label}'`);
       return b;
-    };
-    if (value instanceof Scalar) return new Scalar(D.Binary, one(0));
-    const out = new Array<Raw>(ctx.n);
-    for (let i = 0; i < out.length; i++) out[i] = one(i);
-    return Vector.from(D.Binary, out);
+    });
   },
 });
 

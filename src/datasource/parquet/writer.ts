@@ -92,6 +92,8 @@ class ColumnWriter {
   private dictionary: DictionaryBuilder | null;
   private readonly encoder: Encoder;
   private bloom: BloomFilter | null = null;
+  /** The values so far, if the file shall say how many different ones there are. */
+  private readonly seen: Set<string | number> | null;
   private size = 0;
   // The current page.
   private def: Uint8Array;
@@ -119,6 +121,7 @@ class ColumnWriter {
     this.dictionary = this.o.dictionaryEnabled && p !== 'BOOLEAN' ? new DictionaryBuilder() : null;
     const byVersion: Encoding = !this.v2 ? 'PLAIN' : p === 'BOOLEAN' ? 'RLE' : p === 'INT32' || p === 'INT64' ? 'DELTA_BINARY_PACKED' : p === 'BYTE_ARRAY' || p === 'FIXED_LEN_BYTE_ARRAY' ? 'DELTA_BYTE_ARRAY' : 'PLAIN';
     this.encoder = makeEncoder(this.o.encoding ?? byVersion, leaf);
+    this.seen = file.distinctValues ? new Set() : null;
     if (this.o.bloomFilterEnabled) this.bloom = BloomFilter.sized(this.o.bloomFilterNdv, this.o.bloomFilterFpp);
     this.def = new Uint8Array(leaf.maxDef > 0 ? 32768 : 0);
     this.rep = new Uint8Array(leaf.maxRep > 0 ? 32768 : 0);
@@ -126,6 +129,7 @@ class ColumnWriter {
 
   write(s: Shredded): void {
     const { n, def, rep } = s, { maxDef } = this.leaf, d = s.values.kind === 'codes' && (s.values.dict.kind === 'words' || this.dictionary === null) ? expand(s.values, 0, s.values.n) : s.values;
+    if (this.seen !== null) note(this.seen, d);
     // Like parquet-rs, takes a whole page at a time when every level is the same.
     const batch = maxDef > 0 && rep === null && (def === null || (s.values.n === 0 && def.every((x) => x === def[0]))) ? this.file.dataPageRowCountLimit : this.file.writeBatchSize;
     for (let at = 0, v = 0; at < n; ) {
@@ -304,7 +308,7 @@ class ColumnWriter {
   async finish(out: Output): Promise<{ meta: ColumnChunkMeta; bloom: BloomFilter | null; columnIndex: ColumnIndex | null; offsetIndex: OffsetIndex }> {
     this.endPage();
     this.endDictionary();
-    const start = out.position, encodings = new Set<Encoding>(this.leaf.maxDef + this.leaf.maxRep > 0 ? ['RLE'] : []), encodingStats: { pageType: PageType; encoding: Encoding; count: number }[] = [], locations: PageLocation[] = [];
+    const start = out.position, encodings = new Set<Encoding>(['RLE']), encodingStats: { pageType: PageType; encoding: Encoding; count: number }[] = [], locations: PageLocation[] = [];
     let uncompressed = 0, dataPageOffset = -1, firstRow = 0, numValues = 0;
     for (const p of this.dictionaryPage !== null ? [this.dictionaryPage, ...this.pages] : this.pages) {
       let body = await p.body;
@@ -351,7 +355,7 @@ class ColumnWriter {
       if (min === null || (isNan(min) && !isNan(s.min))) { min = s.min; max = s.max; } else if (!isNan(s.min)) { if (compare!(s.min, min) < 0) min = s.min; if (compare!(s.max, max) > 0) max = s.max; }
     }
     const [lo, minExact] = this.bound(min, this.file.statisticsTruncateLength, cutMin), [hi, maxExact] = this.bound(max, this.file.statisticsTruncateLength, cutMax);
-    return { min: lo, max: hi, minExact, maxExact, nullCount: nulls, distinctCount: null, nanCount: isFloat(this.leaf) && min !== null ? nans : null, deprecated: false };
+    return { min: lo, max: hi, minExact, maxExact, nullCount: nulls, distinctCount: this.seen?.size || null, nanCount: isFloat(this.leaf) && min !== null ? nans : null, deprecated: false };
   }
   private bound(v: Raw, limit: number | null, cut: typeof cutMin): [Uint8Array | null, boolean] {
     const b = plainBytes(this.leaf, this.type, v);
@@ -378,6 +382,22 @@ function insertAll(f: BloomFilter, d: Dense, from: number, to: number): void {
   else if (d.kind === 'bin') for (let i = from; i < to; i++) f.insert(d.vals[i]!);
   else if (d.kind === 'str') { const t = new ByteBuf(); for (let i = from; i < to; i++) { t.len = 0; t.text(d.vals[i]!); f.insert(t.buf, 0, t.len); } }
   else if (d.kind === 'bool') for (let i = from; i < to; i++) f.insert(d.vals, i, i + 1);
+}
+
+/** Adds the values that occur to a set. */
+function note(seen: Set<string | number>, d: Dense): void {
+  if (d.kind === 'codes') { const { dict } = d; for (const c of new Set(d.codes)) if (c >= 0) seen.add(keyAt(dict, c)); }
+  else for (let i = 0; i < d.n; i++) seen.add(keyAt(d, i));
+}
+const latin1 = (b: Uint8Array): string => Buffer.from(b.buffer, b.byteOffset, b.length).toString('latin1');
+function keyAt(d: Dense, i: number): string | number {
+  switch (d.kind) {
+    case 'str': case 'bool': return d.vals[i]!;
+    case 'bin': return latin1(d.vals[i]!);
+    case 'fixed': return latin1(d.bytes.subarray(i * d.width, (i + 1) * d.width));
+    case 'words': return d.w === 1 ? d.words[i]! : `${d.words[2 * i]},${d.words[2 * i + 1]}`;
+    case 'codes': return keyAt(d.dict, d.codes[i]!);
+  }
 }
 
 /** Counts what goes to the sink. */
