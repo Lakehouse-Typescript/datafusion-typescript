@@ -708,7 +708,7 @@ export class Parser {
       } else throw sqlErr(`expected UPDATE, DELETE, INSERT or DO NOTHING in merge clause${t.line === 0 ? '' : ` at Line: ${t.line}, Column: ${t.col}`}`);
       clauses.push({ when, predicate, action });
     }
-    if (this.kw('RETURNING') || this.kw('OUTPUT')) { this.commaList(() => this.selectItem()); unsupported = 'MERGE with an OUTPUT clause is not supported'; }
+    if (this.kw('RETURNING') || this.kw('OUTPUT')) { this.commaList(() => this.selectItem()); unsupported = 'MERGE OUTPUT clause is not supported'; }
     return { k: 'merge', into, source, on, clauses, unsupported };
   }
 

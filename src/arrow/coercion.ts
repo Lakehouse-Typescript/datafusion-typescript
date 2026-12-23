@@ -19,45 +19,52 @@ export function isComparisonOp(op: Operator): boolean {
 }
 
 
-/** Whether arrow has a cast between two types. */
+/** Whether arrow has a cast between two types (`can_cast_types` of arrow-cast 60). */
 export function canCast(from: DataType, to: DataType): boolean {
   if (typeEquals(from, to) || from.kind === 'Null') return true;
-  if (from.kind === 'Dictionary') return canCast(from.value, to);
-  if (to.kind === 'Dictionary') return canCast(from, to.value);
+  if (from.kind === 'Dictionary') return canCast(from.value, to.kind === 'Dictionary' ? to.value : to);
+  if (from.kind === 'Union') return from.fields.some(([, f]) => canCast(f.type, to));
+  if (to.kind === 'Union') return false;
   if (from.kind === 'RunEndEncoded') return canCast(from.values.type, to);
   if (to.kind === 'RunEndEncoded') return canCast(from, to.values.type);
-  if (isList(from) && isList(to)) return canCast(from.item.type, to.item.type);
-  if (isList(from)) return isString(to) || (from.kind === 'FixedSizeList' && from.size === 1 && canCast(from.item.type, to));
-  if (isList(to)) return canCast(from, to.item.type);
-  if (from.kind === 'Struct') return to.kind === 'Struct' ? from.fields.length === to.fields.length && from.fields.every((f, i) => canCast(f.type, to.fields[i]!.type)) : isString(to);
-  if (to.kind === 'Struct') return false;
-  if (from.kind === 'Map') return isString(to) || (to.kind === 'Map' && canCast(from.entries.type, to.entries.type));
-  if (to.kind === 'Map') return false;
-  if (from.kind === 'Union') return from.fields.some(([, f]) => canCast(f.type, to)) || isString(to);
-  if (to.kind === 'Union') return false;
-  if (isBinary(from)) return isBinary(to) || isString(to) || (from.kind === 'FixedSizeBinary' ? false : false);
-  if (isBinary(to)) return isString(from) || (isInteger(from) && (to.kind === 'Binary' || to.kind === 'LargeBinary'));
-  if (isString(to) || isString(from)) return true;
-  if (from.kind === 'Boolean') return isInteger(to) || isFloat(to);
-  if (to.kind === 'Boolean') return isInteger(from) || isFloat(from);
-  if (isNumeric(from) && isNumeric(to)) return true;
+  if (to.kind === 'Dictionary') return canCast(from, to.value);
+  if (isList(from) && from.kind !== 'FixedSizeList' && (isList(to) || isString(to))) return canCast(from.item.type, isList(to) ? to.item.type : to);
+  if (from.kind === 'FixedSizeList' && isList(to) && (to.kind !== 'FixedSizeList' || to.size === from.size)) return canCast(from.item.type, to.item.type);
+  if (isList(to) && (to.kind !== 'FixedSizeList' || to.size === 1)) return canCast(from, to.item.type);
+  if (from.kind === 'FixedSizeList' && from.size === 1) return canCast(from.item.type, to);
+  if (from.kind === 'Map' && to.kind === 'Map') {
+    const a = from.entries.type, b = to.entries.type;
+    return from.sorted === to.sorted && a.kind === 'Struct' && b.kind === 'Struct' && a.fields.length > 1 && b.fields.length > 1 && canCast(a.fields[0]!.type, b.fields[0]!.type) && canCast(a.fields[1]!.type, b.fields[1]!.type);
+  }
+  if (from.kind === 'Struct' && to.kind === 'Struct') {
+    const a = from.fields, b = to.fields;
+    if (a.length !== b.length) return false;
+    return b.every((f) => { const g = a.find((x) => x.name === f.name); return g !== undefined && canCast(g.type, f.type); }) || (!a.every((f, i) => f.name === b[i]!.name) && a.every((f, i) => canCast(f.type, b[i]!.type)));
+  }
+  if (isNested(from) || isNested(to)) return false;
   const t = from.kind, u = to.kind;
-  if (isDecimal(from)) return false;
-  if (isDecimal(to)) return false;
-  if (isFloat(from) || isFloat(to)) return false;
-  if (t === 'Interval') return u === 'Interval' ? !(from.unit === 'MonthDayNano') : (u === 'Duration' && from.unit === 'MonthDayNano');
-  if (u === 'Interval') return t === 'Duration' && (to as { unit: string }).unit === 'MonthDayNano' || (t === 'Int32' && (to as { unit: string }).unit === 'YearMonth');
-  if (t === 'Duration') return u === 'Duration' || u === 'Int64';
-  if (u === 'Duration') return t === 'Int64';
-  if (t === 'Time32' || t === 'Time64') return u === 'Time32' || u === 'Time64' || (t === 'Time32' ? u === 'Int32' || u === 'Int64' : u === 'Int64');
-  if (u === 'Time32' || u === 'Time64') return t === 'Timestamp' || t === 'Int32' && u === 'Time32' || t === 'Int64';
-  if (t === 'Date32') return u === 'Date64' || u === 'Timestamp' || u === 'Int32' || u === 'Int64';
-  if (t === 'Date64') return u === 'Date32' || u === 'Timestamp' || u === 'Int64' || u === 'Int32';
-  if (t === 'Timestamp') return u === 'Date32' || u === 'Date64' || u === 'Timestamp' || isNumeric(to);
-  if (u === 'Timestamp') return isInteger(from);
-  if (u === 'Date32' || u === 'Date64') return t === 'Int32' || t === 'Int64';
-  return false;
+  if (u === 'Boolean') return isInteger(from) || isFloat(from) || isString(from);
+  if (t === 'Boolean') return isInteger(to) || isFloat(to) || isString(to);
+  if (t === 'FixedSizeBinary') return isBinary(to) && u !== 'FixedSizeBinary';
+  if (isBinary(from)) return isBinary(to) ? !(t === 'BinaryView' && u === 'FixedSizeBinary') : isString(to);
+  if (isString(from)) return u !== 'FixedSizeBinary';
+  if (isString(to)) return true;
+  if (isBinary(to)) return (u === 'Binary' || u === 'LargeBinary') && isInteger(from);
+  const zoned = (x: string): boolean => x === 'Timestamp' || x === 'Duration';
+  if (isNumeric(from)) {
+    if (isNumeric(to) || zoned(u)) return true;
+    if (t === 'Int32') return u === 'Date32' || u === 'Date64' || u === 'Time32' || (to.kind === 'Interval' && to.unit === 'YearMonth');
+    return t === 'Int64' && (u === 'Date32' || u === 'Date64' || u === 'Time64');
+  }
+  if (isNumeric(to)) return zoned(t) || (u === 'Int64' && t !== 'Interval') || (u === 'Int32' && (t === 'Date32' || t === 'Date64' || t === 'Time32'));
+  if (from.kind === 'Interval') return from.unit === 'MonthDayNano' ? u === 'Duration' : to.kind === 'Interval' && to.unit === 'MonthDayNano';
+  if (to.kind === 'Interval') return t === 'Duration' && to.unit === 'MonthDayNano';
+  if (t === 'Duration' || u === 'Duration') return t === u;
+  if (t === 'Time32' || t === 'Time64') return u === 'Time32' || u === 'Time64';
+  if (t === 'Date32' || t === 'Date64') return u === 'Date32' || u === 'Date64' || u === 'Timestamp';
+  return t === 'Timestamp';
 }
+const isNested = (t: DataType): boolean => isList(t) || t.kind === 'Struct' || t.kind === 'Map';
 
 function mkDecimal(kind: DecimalKind, p: number, s: number): DecimalType { return { kind, precision: Math.min(DECIMAL_MAX[kind], p), scale: Math.min(DECIMAL_MAX[kind], s) }; }
 function requiredPrecision(a: DecimalType, b: DecimalType): number {
