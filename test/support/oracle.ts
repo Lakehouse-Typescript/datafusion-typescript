@@ -53,7 +53,7 @@ export function runOurs(c: FnCase): { type: string; rows: (string | null)[] } | 
   try {
     const n = c.rows.length;
     let args: Datum[] = c.types.map((t, i) => {
-      const v = castVector(Vector.from(D.Utf8, c.rows.map((r) => r[i]!)), t);
+      const v = t.kind === 'Null' ? Vector.nulls(t, n) : castVector(Vector.from(D.Utf8, c.rows.map((r) => r[i]!)), t);
       return c.constants?.includes(i) ? Scalar.fromVector(v, 0) : v;
     });
     const fields = verifyArguments(c.fn, c.types.map((t, i) => new Field(`a${i}`, t)));
