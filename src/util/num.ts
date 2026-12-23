@@ -18,19 +18,18 @@ export const pow10n = (n: number): number => (n <= 22 ? pow10Num[n]! : Number('1
 
 /** Whether the digits `d` are all of `v`, not just the start of it. */
 function isTie(v: number, d: string): boolean { const all = v.toExponential(60); return all.startsWith(d) && /^0*e/.test(all.slice(d.length)); }
-/** Splits a finite float into shortest decimal digits and exponent: value = 0.d1d2d3... * 10^k. */
-function digits(v: number, f32: boolean): { d: string; k: number } {
+/** Splits a finite float into shortest decimal digits and exponent: value = 0.d1d2d3... * 10^k. Halfway between two candidates, ryu takes the even digit and Rust itself the greater. */
+function digits(v: number, f32: boolean, even = false): { d: string; k: number } {
   let s: string;
   if (f32) {
     s = '';
     for (let p = 1; p <= 9; p++) {
       s = v.toExponential(p - 1);
       if (Math.fround(Number(s)) !== v) continue;
-      // Halfway between two candidates: take the even digit, as ryu does.
       const more = v.toExponential(p), at = s.indexOf('e') - 1;
-      if (more[more.indexOf('e') - 1] === '5' && Number(s[at]) % 2 === 1 && isTie(v, more.slice(0, more.indexOf('e')))) {
-        const even = s.slice(0, at) + String(Number(s[at]) - 1) + s.slice(at + 1);
-        if (Math.fround(Number(even)) === v) s = even;
+      if (even && more[more.indexOf('e') - 1] === '5' && Number(s[at]) % 2 === 1 && isTie(v, more.slice(0, more.indexOf('e')))) {
+        const less = s.slice(0, at) + String(Number(s[at]) - 1) + s.slice(at + 1);
+        if (Math.fround(Number(less)) === v) s = less;
       }
       break;
     }
@@ -68,7 +67,7 @@ export function ryuFloat(v: number, f32 = false): string {
   if (v === -Infinity) return '-inf';
   if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
   const neg = v < 0;
-  const { d, k } = digits(Math.abs(v), f32);
+  const { d, k } = digits(Math.abs(v), f32, true);
   const n = d.length;
   const maxK = f32 ? 13 : 16;
   let out: string;
@@ -115,12 +114,24 @@ export function parseInteger(s: string): number | bigint | null {
 }
 
 const FLOAT_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+/* JavaScript does not say which sign the NaN of a computation has. A NaN written with a minus sign therefore carries bits of its own. */
+const NAN_BITS = new DataView(new ArrayBuffer(8)), NEGATIVE_NAN_HIGH = 0xfffde000;
+NAN_BITS.setUint32(0, NEGATIVE_NAN_HIGH);
+export const NEGATIVE_NAN = NAN_BITS.getFloat64(0);
+/** Orders two numbers of which one or both are NaN: `-NaN` is less than everything, `NaN` greater. */
+export function cmpNaN(a: number, b: number): number { return nanRank(a) - nanRank(b); }
+function nanRank(v: number): number {
+  if (!Number.isNaN(v)) return 0;
+  NAN_BITS.setFloat64(0, v);
+  return NAN_BITS.getUint32(0) === NEGATIVE_NAN_HIGH ? -1 : 1;
+}
 export function parseFloatStrict(str: string): number | null {
   const s = str.trim();
   if (FLOAT_RE.test(s)) return Number(s);
   const l = s.toLowerCase();
   switch (l) {
-    case 'nan': case '+nan': case '-nan': return NaN;
+    case 'nan': case '+nan': return NaN;
+    case '-nan': return NEGATIVE_NAN;
     case 'inf': case '+inf': case 'infinity': case '+infinity': return Infinity;
     case '-inf': case '-infinity': return -Infinity;
     default: return null;

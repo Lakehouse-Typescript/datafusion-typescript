@@ -199,7 +199,7 @@ const binaryCoercion: Coerce = (l, r) => {
   if (has('BinaryView', ['FixedSizeBinary'])) return D.BinaryView;
   return null;
 };
-const binaryToString: Coerce = (l, r) => {
+export const binaryToString: Coerce = (l, r) => {
   const [b, s] = isBinary(l) && isString(r) ? [l, r] : isString(l) && isBinary(r) ? [r, l] : [null, null];
   if (!b || !s || s.kind === 'Utf8View' || b.kind === 'FixedSizeBinary') return null;
   if (s.kind === 'LargeUtf8') return D.LargeUtf8;

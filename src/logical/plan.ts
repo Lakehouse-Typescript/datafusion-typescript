@@ -5,9 +5,10 @@ import { typeUnionCoercion } from '../arrow/coercion.ts';
 import type { Scalar } from '../arrow/vector.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { execErr, internalErr, planErr } from '../util/errors.ts';
+import type { MetricCategory } from './explain-options.ts';
 import { aggregateDeps, type Constraint, depsFromConstraints, extendTargets, joinDeps, projectDeps } from './deps.ts';
 import {
-  AliasExpr, ColumnExpr, type Expr, GroupingSetExpr, LiteralExpr, SortKey, SubqueryPlan, type VariableExpr, dedupe, exprEquals, exprKey, mapChildren, scalarText, some, typeAndMetadata, unaliasNested, walk,
+  AliasExpr, ColumnExpr, type Expr, GroupingSetExpr, LiteralExpr, SortKey, SubqueryPlan, type VariableExpr, dedupe, exprEquals, exprKey, mapUp, scalarText, some, typeAndMetadata, unaliasNested, walk,
 } from './expr.ts';
 import { DFSchema, type FunctionalDependency, type QualifiedField, TableRef, refEquals } from './schema.ts';
 import { castTo, fieldOf, qualifiedFieldOf, typeOf } from './types.ts';
@@ -21,6 +22,8 @@ const NO_EXPRS: readonly Expr[] = Object.freeze([]);
 const NO_INPUTS: readonly LogicalPlan[] = Object.freeze([]);
 const lit = (s: string): string => `${s.length}:${s}`;
 const list = (es: readonly unknown[]): string => es.join(', ');
+/** Row counts are plain numbers. The largest 64-bit one, which is not a safe integer, still prints exactly. */
+const MAX_ROWS = 9223372036854775807n, rowsText = (n: number): string => String(n >= 2 ** 63 ? MAX_ROWS : n);
 
 /** Behaviour every node of a logical plan shares. */
 export abstract class PlanBase {
@@ -187,25 +190,25 @@ const maxOrdinal = (group: readonly Expr[]): number => {
 };
 export function groupingIdType(n: number, ordinal: number): Field['type'] { const bits = n + (ordinal === 0 ? 0 : 32 - Math.clz32(ordinal)); return bits <= 8 ? D.UInt8 : bits <= 16 ? D.UInt16 : bits <= 32 ? D.UInt32 : D.UInt64; }
 
+/** Key columns of grouping sets: null in rows of a set without them, and followed by a number that tells the sets apart. */
+const setFields = (keys: readonly QualifiedField[], group: readonly Expr[]): QualifiedField[] => [
+  ...keys.map((f) => ({ qualifier: f.qualifier, field: f.field.withNullable(true) })), { qualifier: null, field: new Field(GROUPING_ID, groupingIdType(keys.length, maxOrdinal(group)), false) },
+];
+
 export class Aggregate extends PlanBase {
   readonly kind = 'aggregate';
   readonly group: readonly Expr[];
   readonly aggs: readonly Expr[];
   readonly input: LogicalPlan;
   readonly schema: DFSchema;
-  constructor(input: LogicalPlan, group: readonly Expr[], aggs: readonly Expr[]) {
+  /** With a schema given, its fields are taken over and only the dependencies among them are found out again. */
+  constructor(input: LogicalPlan, group: readonly Expr[], aggs: readonly Expr[], known?: DFSchema) {
     super();
     checkNesting([...group, ...aggs]);
     group = mergeGroupingSets(group);
     const s = input.schema, sets = group[0]?.kind === 'groupingSet', keys = groupColumns(group);
-    let fields = fieldsOf(keys, s);
-    if (sets) {
-      fields = fields.map((f) => ({ qualifier: f.qualifier, field: f.field.withNullable(true) }));
-      fields.push({ qualifier: null, field: new Field(GROUPING_ID, groupingIdType(fields.length, maxOrdinal(group)), false) });
-    }
     if (group.length === 0 && aggs.length === 0) throw planErr('Aggregate requires at least one grouping or aggregate expression. Aggregate without grouping expressions nor aggregate expressions is logically equivalent to, but less efficient than, VALUES producing single row. Please use VALUES instead.');
-    fields.push(...fieldsOf(aggs, s));
-    const schema = new DFSchema(fields, s.metadata).checkNames();
+    const schema = known ?? new DFSchema([...(sets ? setFields(fieldsOf(keys, s), group) : fieldsOf(keys, s)), ...fieldsOf(aggs, s)], s.metadata).checkNames();
     this.input = input;
     this.group = group;
     this.aggs = aggs;
@@ -233,7 +236,7 @@ export class Sort extends PlanBase {
   override expressions(): readonly Expr[] { return this.keys.map((k) => k.expr); }
   protected override identity(): string { return this.keys.map((k) => `${k.asc}${k.nullsFirst}`).join() + String(this.fetch); }
   rebuild(e: readonly Expr[], i: readonly LogicalPlan[]): Sort { return new Sort(this.keys.map((k, j) => k.withExpr(e[j]!)), i[0]!, this.fetch); }
-  label(): string { return `Sort: ${list(this.keys)}${this.fetch === null ? '' : `, fetch=${this.fetch}`}`; }
+  label(): string { return `Sort: ${list(this.keys)}${this.fetch === null ? '' : `, fetch=${rowsText(this.fetch)}`}`; }
 }
 
 // ---- joins ----
@@ -359,7 +362,7 @@ export class Repartition extends PlanBase {
   }
 }
 
-const mergeMeta = (ms: readonly Metadata[]): Metadata => ms.reduce((a, b) => (Object.keys(a).length === 0 ? b : { ...a, ...b }), {} as Metadata);
+export const mergeMeta = (ms: readonly Metadata[]): Metadata => ms.reduce((a, b) => (Object.keys(a).length === 0 ? b : { ...a, ...b }), {} as Metadata);
 function unionType(fields: readonly Field[]): Field['type'] {
   let t = fields[0]!.type;
   for (const f of fields.slice(1)) { const n = typeUnionCoercion(t, f.type); if (n === null) return fields[0]!.type; t = n; }
@@ -440,7 +443,7 @@ export class TableScan extends PlanBase {
         if (fs.length > 0) s += `, ${name}=[${list(fs)}]`;
       }
     }
-    return s + (this.fetch === null ? '' : `, fetch=${this.fetch}`) + (this.skip === null ? '' : `, skip=${this.skip}`);
+    return s + (this.fetch === null ? '' : `, fetch=${rowsText(this.fetch)}`) + (this.skip === null ? '' : `, skip=${rowsText(this.skip)}`);
   }
 }
 export class EmptyRelation extends PlanBase {
@@ -499,7 +502,7 @@ export class Limit extends PlanBase {
   readonly fetch: Expr | null;
   readonly input: LogicalPlan;
   constructor(input: LogicalPlan, skip: Expr | null, fetch: Expr | null) { super(); this.input = input; this.skip = skip; this.fetch = fetch; }
-  static of(input: LogicalPlan, skip: number, fetch: number | null): Limit { const n = (v: number): Expr => new LiteralExpr(int64(v)); return new Limit(input, skip === 0 ? null : n(skip), fetch === null ? null : n(fetch)); }
+  static of(input: LogicalPlan, skip: number, fetch: number | null): Limit { const n = (v: number): Expr => new LiteralExpr(int64(v >= 2 ** 63 ? MAX_ROWS : v)); return new Limit(input, skip === 0 ? null : n(skip), fetch === null ? null : n(fetch)); }
   get schema(): DFSchema { return this.input.schema; }
   /** Rows skipped; undefined when only known at run time. */
   skipCount(): number | undefined {
@@ -596,9 +599,9 @@ export class Analyze extends PlanBase {
   readonly verbose: boolean;
   readonly format: ExplainFormat;
   readonly level: 'summary' | 'dev' | null;
-  readonly categories: readonly string[] | null;
+  readonly categories: readonly MetricCategory[] | null;
   readonly schema: DFSchema = EXPLAIN_SCHEMA;
-  constructor(input: LogicalPlan, verbose: boolean, format: ExplainFormat = 'indent', level: 'summary' | 'dev' | null = null, categories: readonly string[] | null = null) { super(); this.input = input; this.verbose = verbose; this.format = format; this.level = level; this.categories = categories; }
+  constructor(input: LogicalPlan, verbose: boolean, format: ExplainFormat = 'indent', level: 'summary' | 'dev' | null = null, categories: readonly MetricCategory[] | null = null) { super(); this.input = input; this.verbose = verbose; this.format = format; this.level = level; this.categories = categories; }
   inputs(): readonly LogicalPlan[] { return [this.input]; }
   protected override identity(): string { return `${this.verbose}${this.format}`; }
   rebuild(_: readonly Expr[], i: readonly LogicalPlan[]): Analyze { return new Analyze(i[0]!, this.verbose, this.format, this.level, this.categories); }
@@ -639,7 +642,7 @@ export class DistinctOn extends PlanBase {
 
 export type MergeActionPlan = { readonly k: 'update'; readonly assignments: readonly (readonly [string, Expr])[] } | { readonly k: 'insert'; readonly columns: readonly string[]; readonly values: readonly Expr[] } | { readonly k: 'delete' };
 export interface MergeClausePlan { readonly when: 'MATCHED' | 'NOT MATCHED' | 'NOT MATCHED BY TARGET' | 'NOT MATCHED BY SOURCE'; readonly predicate: Expr | null; readonly action: MergeActionPlan }
-export type WriteOp = { readonly k: 'append' | 'overwrite' | 'replace' | 'delete' | 'update' | 'ctas' | 'truncate' } | { readonly k: 'merge'; readonly on: Expr; readonly clauses: readonly MergeClausePlan[] };
+export type WriteOp = { readonly k: 'append' | 'overwrite' | 'replace' | 'delete' | 'update' | 'ctas' | 'truncate' } | { readonly k: 'merge'; /** What expressions call the target table. */ readonly name: TableRef; readonly on: Expr; readonly clauses: readonly MergeClausePlan[] };
 const WRITE_NAME: Record<WriteOp['k'], string> = { append: 'Insert Into', overwrite: 'Insert Overwrite', replace: 'Replace Into', delete: 'Delete', update: 'Update', ctas: 'Ctas', truncate: 'Truncate', merge: 'MergeInto' };
 export const COUNT_SCHEMA = new DFSchema([{ qualifier: null, field: new Field('count', D.UInt64, false) }]);
 export class Dml extends PlanBase {
@@ -661,7 +664,7 @@ export class Dml extends PlanBase {
     let o = this.op;
     if (o.k === 'merge') {
       let j = 1;
-      o = { k: 'merge', on: e[0]!, clauses: o.clauses.map((c) => ({ when: c.when, predicate: c.predicate ? e[j++]! : null, action: c.action.k === 'update' ? { k: 'update', assignments: c.action.assignments.map(([n]) => [n, e[j++]!] as const) } : c.action.k === 'insert' ? { ...c.action, values: c.action.values.map(() => e[j++]!) } : c.action })) };
+      o = { ...o, on: e[0]!, clauses: o.clauses.map((c) => ({ when: c.when, predicate: c.predicate ? e[j++]! : null, action: c.action.k === 'update' ? { k: 'update', assignments: c.action.assignments.map(([n]) => [n, e[j++]!] as const) } : c.action.k === 'insert' ? { ...c.action, values: c.action.values.map(() => e[j++]!) } : c.action })) };
     }
     return new Dml(this.table, this.target, o, i[0]!);
   }
@@ -871,28 +874,55 @@ export class MaterializedCteScan extends PlanBase {
 }
 
 // ---- walking and rewriting ----
+/**
+ * Rewrites the inputs of a node. The node keeps the schema it has, even if what is known of the inputs' columns (nullability, keys)
+ * is different now. Rules see this, so a rule calls `recompute` where DataFusion does.
+ */
 export function mapInputs(p: LogicalPlan, f: (p: LogicalPlan) => LogicalPlan): LogicalPlan {
   const i = p.inputs();
   if (i.length === 0) return p;
   let changed = false;
   const n = i.map((x) => { const y = f(x); if (y !== x) changed = true; return y; });
-  return changed ? p.rebuild(p.expressions(), n) : p;
+  return changed ? withSchema(p.rebuild(p.expressions(), n), p.schema) : p;
 }
+/** Rewrites the expressions of a node. It keeps the schema it has, unless it is a projection. */
 export function mapPlanExprs(p: LogicalPlan, f: (e: Expr) => Expr): LogicalPlan {
   const es = p.expressions();
   if (es.length === 0) return p;
   let changed = false;
   const n = es.map((x) => { const y = f(x); if (y !== x) changed = true; return y; });
-  return changed ? p.rebuild(n, p.inputs()) : p;
+  if (!changed) return p;
+  const q = p.rebuild(n, p.inputs());
+  return p.kind === 'projection' ? q : withSchema(q, p.schema);
 }
 export function planUp(p: LogicalPlan, f: (p: LogicalPlan) => LogicalPlan): LogicalPlan { return f(mapInputs(p, (x) => planUp(x, f))); }
 export function planDown(p: LogicalPlan, f: (p: LogicalPlan) => LogicalPlan): LogicalPlan { return mapInputs(f(p), (x) => planDown(x, f)); }
+/** Works out the schema of a node from its inputs and expressions. */
+export const recompute = (p: LogicalPlan): LogicalPlan => p.rebuild(p.expressions(), p.inputs());
+/** The same, but returns the same object when the schema was up to date. */
+export function refresh(p: LogicalPlan): LogicalPlan {
+  if (!Object.hasOwn(p, 'schema')) return p;
+  const q = recompute(p);
+  return q.schema.equals(p.schema) ? p : q;
+}
+/** Finds out again only the dependencies among the columns of an aggregate. */
+export function refreshDeps(p: Aggregate): Aggregate {
+  const q = new Aggregate(p.input, p.group, p.aggs, p.schema);
+  return q.schema.equals(p.schema) ? p : q;
+}
+/** Whether two versions of a plan do the same, though more may be known of the columns of one. */
+export const samePlan = (a: LogicalPlan, b: LogicalPlan): boolean => a === b || a.fingerprint() === b.fingerprint();
+/** The node with another schema. A node that takes its schema from its input stays as it is. */
+export function withSchema(p: LogicalPlan, schema: DFSchema): LogicalPlan {
+  return p.schema === schema || !Object.hasOwn(p, 'schema') ? p : Object.assign(Object.create(Object.getPrototypeOf(p) as object) as LogicalPlan, p, { schema });
+}
 /** Rewrites the plan of each subquery inside an expression. */
 export function mapSubqueries(e: Expr, f: (q: SubqueryPlan) => SubqueryPlan): Expr {
-  const x = mapChildren(e, (c) => mapSubqueries(c, f));
-  if (!('subquery' in x)) return x;
-  const q = f(x.subquery);
-  return q === x.subquery ? x : withSubquery(x, q);
+  return mapUp(e, (x) => {
+    if (!('subquery' in x)) return x;
+    const q = f(x.subquery);
+    return q === x.subquery ? x : withSubquery(x, q);
+  });
 }
 export function withSubquery(e: Extract<Expr, { subquery: SubqueryPlan }>, q: SubqueryPlan): Expr {
   switch (e.kind) {
@@ -1022,6 +1052,6 @@ const canConvert = (e: Expr, t: Field['type'], s: DFSchema): boolean => { try { 
 export const hasExpr = (p: LogicalPlan, f: (e: Expr) => boolean): boolean => p.expressions().some((e) => some(e, f));
 export type { VariableExpr };
 import { Scalar as ScalarClass } from '../arrow/vector.ts';
-const int64 = (v: number): Scalar => ScalarClass.int64(v);
+const int64 = (v: number | bigint): Scalar => ScalarClass.int64(v);
 const nullOf = (t: Field['type']): Scalar => new ScalarClass(t, null);
 const NULL = new LiteralExpr(ScalarClass.null());

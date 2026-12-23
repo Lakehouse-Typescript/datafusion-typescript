@@ -27,6 +27,13 @@ export function keyText(v: Raw): string {
   }
 }
 
+/** The rows where the ids from `from` up to `to` appear first. Ids are given out in the order of rows. */
+function firstRows(ids: Int32Array, from: number, to: number): Int32Array {
+  const out = new Int32Array(to - from);
+  for (let i = 0, id = from; id < to; i++) if (ids[i] === id) out[id++ - from] = i;
+  return out;
+}
+
 const DENSE = 1 << 21;
 /** Gives each distinct value of a column a small integer: the first new value gets 0, the next 1, and so on. Null is a value too. */
 class ColumnTable {
@@ -44,9 +51,12 @@ class ColumnTable {
   private readonly parts: Vector[] = [];
   private lastDict: Vector | null = null;
   private lastIds = new Int32Array(0);
+  /** Whether to hold on to one row of each value, for `values()`. */
+  private readonly keeps: boolean;
 
-  constructor(type: DataType) {
+  constructor(type: DataType, keeps: boolean) {
     this.type = type;
+    this.keeps = keeps;
     const s = storageOf(valueType(type));
     this.mode = s === 'str' ? 'str' : s === 'list' || s === 'struct' || s === 'union' || s === 'bin' || s === 'interval' ? 'key' : 'num';
   }
@@ -69,9 +79,9 @@ class ColumnTable {
       }
       v = v.plain();
     }
-    const out = new Int32Array(n), fresh: number[] = [];
-    this.fill(v, n, insert, out, fresh);
-    if (fresh.length > 0) this.parts.push(v.take(Int32Array.from(fresh)));
+    const out = new Int32Array(n), before = this.size;
+    this.fill(v, n, insert, out);
+    if (this.keeps && this.size > before) this.parts.push(v.take(firstRows(out, before, this.size)));
     return out;
   }
 
@@ -90,19 +100,19 @@ class ColumnTable {
       for (let k = 0; k < need.length; k++) cache[need[k]!] = ids[k]!;
     }
     let nid = this.nullId;
-    if (nulls && nid < 0 && insert) { nid = this.nullId = this.size++; this.parts.push(Vector.nulls(valueType(this.type), 1)); }
+    if (nulls && nid < 0 && insert) { nid = this.nullId = this.size++; if (this.keeps) this.parts.push(Vector.nulls(valueType(this.type), 1)); }
     for (let i = 0; i < n; i++) out[i] = valid !== null && valid[i] === 0 ? nid : cache[codes[i]!]!;
     return out;
   }
 
-  private fill(v: Vector, n: number, insert: boolean, out: Int32Array, fresh: number[]): void {
+  private fill(v: Vector, n: number, insert: boolean, out: Int32Array): void {
     const valid = v.validBytes();
     if (this.mode === 'num' && storageOf(v.type) !== 'null') {
-      if (storageOf(v.type) === 'wide' && isBig(v.data)) return this.fillBig(v, n, insert, valid, out, fresh);
+      if (storageOf(v.type) === 'wide' && isBig(v.data)) return this.fillBig(v, n, insert, valid, out);
       const d = v.data as Float64Array;
       let dense = this.dense;
       for (let i = 0; i < n; i++) {
-        if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert, i, fresh); continue; }
+        if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
         const x = d[i]!;
         const k = x | 0;
         if (k === x && k >= 0 && k < DENSE) {
@@ -111,11 +121,10 @@ class ColumnTable {
           if (k >= dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, dense.length * 2, k + 1))); g.set(dense); dense = this.dense = g; }
           out[i] = this.size;
           dense[k] = ++this.size;
-          fresh.push(i);
           continue;
         }
         const id = this.number(x, insert);
-        if (id === this.size) { this.size++; fresh.push(i); }
+        if (id === this.size) this.size++;
         out[i] = id;
       }
       return;
@@ -124,31 +133,31 @@ class ColumnTable {
     if (this.mode === 'str' && storageOf(v.type) === 'str') {
       const d = v.data as string[];
       for (let i = 0; i < n; i++) {
-        if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert, i, fresh); continue; }
+        if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
         const x = d[i]!;
         let id = map.get(x);
-        if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); fresh.push(i); } else id = -1; }
+        if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); } else id = -1; }
         out[i] = id;
       }
       return;
     }
     for (let i = 0; i < n; i++) {
       const raw = v.get(i);
-      if (raw === null) { out[i] = this.nullSlot(insert, i, fresh); continue; }
+      if (raw === null) { out[i] = this.nullSlot(insert); continue; }
       const x = keyText(raw);
       let id = map.get(x);
-      if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); fresh.push(i); } else id = -1; }
+      if (id === undefined) { if (insert) { id = this.size++; map.set(x, id); } else id = -1; }
       out[i] = id;
     }
   }
-  private nullSlot(insert: boolean, i: number, fresh: number[]): number {
-    if (this.nullId < 0 && insert) { this.nullId = this.size++; fresh.push(i); }
+  private nullSlot(insert: boolean): number {
+    if (this.nullId < 0 && insert) this.nullId = this.size++;
     return this.nullId;
   }
-  private fillBig(v: Vector, n: number, insert: boolean, valid: Uint8Array | null, out: Int32Array, fresh: number[]): void {
+  private fillBig(v: Vector, n: number, insert: boolean, valid: Uint8Array | null, out: Int32Array): void {
     const d = v.data as WideData, map = this.map;
     for (let i = 0; i < n; i++) {
-      if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert, i, fresh); continue; }
+      if (valid !== null && valid[i] === 0) { out[i] = this.nullSlot(insert); continue; }
       const b = d[i] as bigint;
       if (b <= 9007199254740991n && b >= -9007199254740991n) {
         const x = Number(b);
@@ -157,13 +166,13 @@ class ColumnTable {
           if (x < this.dense.length && this.dense[x] !== 0) { out[i] = this.dense[x]! - 1; continue; }
           if (!insert) { out[i] = -1; continue; }
           if (x >= this.dense.length) { const g = new Int32Array(Math.min(DENSE, Math.max(256, this.dense.length * 2, x + 1))); g.set(this.dense); this.dense = g; }
-          id = this.size; this.dense[x] = ++this.size; fresh.push(i);
-        } else { id = this.number(x, insert); if (id === this.size) { this.size++; fresh.push(i); } }
+          id = this.size; this.dense[x] = ++this.size;
+        } else { id = this.number(x, insert); if (id === this.size) this.size++; }
         out[i] = id;
         continue;
       }
       let id = map.get(b);
-      if (id === undefined) { if (insert) { id = this.size++; map.set(b, id); fresh.push(i); } else id = -1; }
+      if (id === undefined) { if (insert) { id = this.size++; map.set(b, id); } else id = -1; }
       out[i] = id;
     }
   }
@@ -246,9 +255,10 @@ export class KeyTable {
   private readonly pairs: PairTable[];
   private readonly types: readonly DataType[];
   private rows = 0;
-  constructor(types: readonly DataType[]) {
+  /** Without `keeps` the table takes less time and memory, but `keys()` is not available. */
+  constructor(types: readonly DataType[], keeps = true) {
     this.types = types;
-    this.cols = types.map((t) => new ColumnTable(t));
+    this.cols = types.map((t) => new ColumnTable(t, keeps));
     this.pairs = types.slice(1).map(() => new PairTable());
   }
   get size(): number { return this.cols.length === 0 ? Math.min(1, this.rows) : this.cols.length === 1 ? this.cols[0]!.size : this.pairs[this.pairs.length - 1]!.size; }
@@ -293,3 +303,25 @@ function encodedKey(t: DataType, col: Vector): Vector {
   return Vector.encoded(t, codes, p.withValidity(null), p.validity);
 }
 
+const hashText = (s: string): number => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193); return h ^ (h >>> 15); };
+const hashRaw = (v: Raw): number => (v === null ? 0x9e37 : typeof v === 'string' ? hashText(v) : typeof v === 'number' ? hashNumber(v === 0 ? 0 : v) : hashText(keyText(v)));
+/** A hash per row over all columns. Rows with equal values get the same one, however the columns are stored. */
+export function hashRows(vs: readonly Vector[], n: number): Uint32Array {
+  const out = new Uint32Array(n);
+  for (const v of vs) {
+    const add = (i: number, h: number): void => { const x = Math.imul(out[i]! ^ h, 0x85ebca6b); out[i] = x ^ (x >>> 13); };
+    if (v.codes !== null) {
+      const d = hashRows([v.dict!], v.dict!.length), { codes, validity } = v, none = hashRows([new Vector(v.type, 1, new Float64Array(1), new Uint8Array(1))], 1)[0]!;
+      for (let i = 0; i < n; i++) add(i, validity !== null && validity[i] === 0 ? none : d[codes[i]!]!);
+      continue;
+    }
+    const s = storageOf(v.type);
+    // One more round, so that plain and encoded columns agree.
+    const mix = (h: number): number => { const x = Math.imul(h, 0x85ebca6b); return (x ^ (x >>> 13)) >>> 0; };
+    if (v.data instanceof Float64Array && s !== 'str') {
+      const { data, validity } = v;
+      for (let i = 0; i < n; i++) { const x = data[i]!; add(i, mix(validity !== null && validity[i] === 0 ? 0x9e37 : hashNumber(x === 0 ? 0 : x))); }
+    } else for (let i = 0; i < n; i++) add(i, mix(hashRaw(v.get(i))));
+  }
+  return out;
+}

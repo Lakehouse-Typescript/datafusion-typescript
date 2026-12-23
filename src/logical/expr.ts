@@ -1,4 +1,4 @@
-import { DataType as D, type DataType, Field, type Metadata, type StructType, debugStr, isList, isNested, typeToString } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, Field, type MapType, type Metadata, type StructType, debugField, debugStr, isList, isNested, typeToString } from '../arrow/datatype.ts';
 import { Scalar, type Raw, Vector, UnionValue } from '../arrow/vector.ts';
 import type { Operator } from '../arrow/coercion.ts';
 import { DEFAULT_FORMAT, formatValue } from '../arrow/display.ts';
@@ -487,10 +487,15 @@ export function scalarText(s: Scalar): string {
       return t.unit === 'DayTime' ? `IntervalDayTime { days: ${iv.days}, milliseconds: ${iv.nanos / 1_000_000n} }` : `IntervalMonthDayNano { months: ${iv.months}, days: ${iv.days}, nanoseconds: ${iv.nanos} }`;
     }
     case 'Struct': return `{${t.fields.map((f, i) => `${f.name}:${f.type.kind === 'Struct' ? scalarText(new Scalar(f.type, (v as readonly Raw[])[i]!)) : formatValue(f.type, (v as readonly Raw[])[i]!)}`).join(',')}}`;
-    case 'Map': { const e = v as Vector, p = e.plain(), [k, x] = (t.entries.type as StructType).fields; const ps: string[] = []; for (let i = 0; i < p.length; i++) ps.push(`${formatValue(k!.type, p.children[0]!.get(i))}:${formatValue(x!.type, p.children[1]!.get(i))}`); return `[{${ps.join(',')}}]`; }
+    case 'Map': return mapText(t, v as Vector, (x) => x);
     case 'Union': { const u = v as UnionValue; return `${u.typeId}:${scalarText(new Scalar(t.fields.find((f) => f[0] === u.typeId)![1].type, u.value))}`; }
     default: return isNested(t) ? formatValue(t, v, DEFAULT_FORMAT) : String(v);
   }
+}
+function mapText(t: MapType, entries: Vector, quote: (s: string) => string): string {
+  const e = entries.plain(), [k, x] = (t.entries.type as StructType).fields, ps: string[] = [];
+  for (let i = 0; i < e.length; i++) ps.push(`${quote(formatValue(k!.type, e.children[0]!.get(i)))}:${quote(formatValue(x!.type, e.children[1]!.get(i)))}`);
+  return `[{${ps.join(',')}}]`;
 }
 /** `ScalarValue`'s Debug text: `Int64(1)`, `Utf8("a")`. */
 export function scalarDebug(s: Scalar): string {
@@ -506,10 +511,10 @@ export function scalarDebug(s: Scalar): string {
     case 'Time32': case 'Time64': case 'Duration': return `${t.kind}${t.unit}("${txt}")`;
     case 'Interval': return `Interval${t.unit}("${txt}")`;
     case 'Struct': return v === null ? `Struct({${t.fields.map((f) => `${f.name}:`).join(',')}})` : `Struct({${t.fields.map((f, i) => `${f.name}:${formatValue(f.type, (v as readonly Raw[])[i]!)}`).join(',')}})`;
-    case 'Map': return `Map(${v === null ? '[NULL]' : txt})`;
+    case 'Map': return `Map(${v === null ? '[NULL]' : mapText(t, v as Vector, debugStr)})`;
     case 'Union': return v === null ? 'Union(NULL)' : `Union(${txt})`;
     case 'Dictionary': return `Dictionary(${typeToString(t.key)}, ${scalarDebug(new Scalar(t.value, v))})`;
-    case 'RunEndEncoded': return `RunEndEncoded(${typeToString(t.runEnds.type)}, ${scalarDebug(new Scalar(t.values.type, v))})`;
+    case 'RunEndEncoded': return `RunEndEncoded(${debugField(t.runEnds)}, ${debugField(t.values)}, ${scalarDebug(new Scalar(t.values.type, v))})`;
     default: return `${t.kind}(${txt})`;
   }
 }
@@ -548,60 +553,77 @@ const keys = new WeakMap<object, string>();
 /** Text that is equal exactly when two expressions are structurally equal. */
 export function exprKey(e: Expr): string {
   let k = keys.get(e);
-  if (k === undefined) { k = buildKey(e); keys.set(e, k); }
+  if (k === undefined) { k = nodeKey(e, exprKey); keys.set(e, k); }
   return k;
 }
 const lit = (s: string): string => `${s.length}:${s}`;
 const refKey = (r: TableRef | null): string => (r === null ? '~' : lit(JSON.stringify([r.catalog, r.schema, r.table])));
-const sortsKey = (s: readonly SortKey[]): string => s.map((x) => `${exprKey(x.expr)}${x.asc ? 'a' : 'd'}${x.nullsFirst ? 'f' : 'l'}`).join(',');
+const sortsKey = (s: readonly SortKey[], key: (e: Expr) => string): string => s.map((x) => `${key(x.expr)}${x.asc ? 'a' : 'd'}${x.nullsFirst ? 'f' : 'l'}`).join(',');
 const metaKey = (m: Metadata | null): string => (m === null ? '' : JSON.stringify(Object.entries(m).sort()));
-function buildKey(e: Expr): string {
-  const list = (es: readonly Expr[]): string => `[${es.map(exprKey).join(',')}]`;
+/** The key of an expression made from keys of its children, which may be any text that tells them apart. */
+export function nodeKey(e: Expr, key: (e: Expr) => string): string {
+  const list = (es: readonly Expr[]): string => `[${es.map(key).join(',')}]`;
   switch (e.kind) {
     case 'column': return `c${refKey(e.relation)}${lit(e.name)}`;
     case 'literal': return `l${lit(typeToString(e.value.type) + scalarDebug(e.value))}${metaKey(e.metadata)}`;
-    case 'alias': return `a${refKey(e.relation)}${lit(e.name)}${metaKey(e.metadata)}(${exprKey(e.expr)})`;
-    case 'binary': return `(${exprKey(e.left)} ${e.op} ${exprKey(e.right)})`;
-    case 'unary': return `${e.op}(${exprKey(e.expr)})`;
-    case 'like': return `like${e.similar ? 's' : ''}${e.negated ? 'n' : ''}${e.caseInsensitive ? 'i' : ''}${e.escape ?? ''}(${exprKey(e.expr)},${exprKey(e.pattern)})`;
+    case 'alias': return `a${refKey(e.relation)}${lit(e.name)}${metaKey(e.metadata)}(${key(e.expr)})`;
+    case 'binary': return `(${key(e.left)} ${e.op} ${key(e.right)})`;
+    case 'unary': return `${e.op}(${key(e.expr)})`;
+    case 'like': return `like${e.similar ? 's' : ''}${e.negated ? 'n' : ''}${e.caseInsensitive ? 'i' : ''}${e.escape ?? ''}(${key(e.expr)},${key(e.pattern)})`;
     case 'between': return `btw${e.negated ? 'n' : ''}${list(e.children())}`;
     case 'case': return `case${e.operand ? 'o' : ''}${e.otherwise ? 'e' : ''}${list(e.children())}`;
-    case 'cast': return `cast${e.safe ? 't' : ''}${lit(e.field.name)}${typeToString(e.field.type)}${e.field.nullable ? '' : '!'}${metaKey(e.field.metadata)}(${exprKey(e.expr)})`;
+    case 'cast': return `cast${e.safe ? 't' : ''}${lit(e.field.name)}${typeToString(e.field.type)}${e.field.nullable ? '' : '!'}${metaKey(e.field.metadata)}(${key(e.expr)})`;
     case 'inList': return `in${e.negated ? 'n' : ''}${list(e.children())}`;
-    case 'inSubquery': return `insq${e.negated ? 'n' : ''}#${planKey(e.subquery)}(${exprKey(e.expr)})`;
+    case 'inSubquery': return `insq${e.negated ? 'n' : ''}#${planKey(e.subquery)}(${key(e.expr)})`;
     case 'exists': return `ex${e.negated ? 'n' : ''}#${planKey(e.subquery)}`;
     case 'scalarSubquery': return `sq#${planKey(e.subquery)}`;
-    case 'setComparison': return `sc${e.op}${e.quantifier}#${planKey(e.subquery)}(${exprKey(e.expr)})`;
+    case 'setComparison': return `sc${e.op}${e.quantifier}#${planKey(e.subquery)}(${key(e.expr)})`;
     case 'scalarFn': return `f${objectId(e.func)}${list(e.args)}`;
-    case 'aggregate': return `g${objectId(e.func)}${e.distinct ? 'd' : ''}${e.nullTreatment ?? ''}${list(e.args)}${e.filter ? exprKey(e.filter) : ''}|${sortsKey(e.orderBy)}`;
-    case 'window': return `w${objectId('aggregate' in e.func ? e.func.aggregate : e.func.window)}${e.distinct ? 'd' : ''}${e.nullTreatment ?? ''}${list(e.args)}${list(e.partitionBy)}|${sortsKey(e.orderBy)}|${e.frame}${e.filter ? exprKey(e.filter) : ''}`;
+    case 'aggregate': return `g${objectId(e.func)}${e.distinct ? 'd' : ''}${e.nullTreatment ?? ''}${list(e.args)}${e.filter ? key(e.filter) : ''}|${sortsKey(e.orderBy, key)}`;
+    case 'window': return `w${objectId('aggregate' in e.func ? e.func.aggregate : e.func.window)}${e.distinct ? 'd' : ''}${e.nullTreatment ?? ''}${list(e.args)}${list(e.partitionBy)}|${sortsKey(e.orderBy, key)}|${e.frame}${e.filter ? key(e.filter) : ''}`;
     case 'higherOrder': return `h${objectId(e.func)}${list(e.args)}`;
-    case 'lambda': return `lam${e.params.map(lit).join('')}(${exprKey(e.body)})`;
+    case 'lambda': return `lam${e.params.map(lit).join('')}(${key(e.body)})`;
     case 'lambdaVar': return `lv${lit(e.name)}`;
     case 'groupingSet': return `gs${e.type}${e.sets.map(list).join('')}`;
     case 'wildcard': return `*${refKey(e.qualifier)}`;
     case 'placeholder': return `$${lit(e.id)}`;
     case 'outerRef': return `o${exprKey(e.column)}`;
-    case 'unnest': return `un${e.outer ? 'o' : ''}(${exprKey(e.expr)})`;
+    case 'unnest': return `un${e.outer ? 'o' : ''}(${key(e.expr)})`;
     case 'variable': return `v${e.names.map(lit).join('')}`;
   }
 }
 const planKey = (s: SubqueryPlan): string => lit(s.plan.fingerprint());
 export const exprEquals = (a: Expr, b: Expr): boolean => a === b || (a.kind === b.kind && exprKey(a) === exprKey(b));
 
+// Long chains such as `a OR b OR c ...` nest on the left, so these functions follow the first child in a loop and recurse for the others only.
 /** Rebuilds a tree bottom-up. `f` sees each node after its children were rewritten. */
 export function mapUp(e: Expr, f: (e: Expr) => Expr): Expr {
-  const c = e.children();
-  if (c.length === 0) return f(e);
-  let changed = false;
-  const n = c.map((x) => { const y = mapUp(x, f); if (y !== x) changed = true; return y; });
-  return f(changed ? e.withChildren(n) : e);
+  const above: Expr[] = [];
+  for (let c = e.children(); c.length > 0; c = e.children()) { above.push(e); e = c[0]!; }
+  e = f(e);
+  while (above.length > 0) e = f(withFirst(above.pop()!, e, (x) => mapUp(x, f)));
+  return e;
 }
 /** Rebuilds a tree top-down. Returning another node (or `stop`) skips the original's children when `stop` is set. */
 export function mapDown(e: Expr, f: (e: Expr) => Expr | { stop: Expr }): Expr {
-  const r = f(e);
-  if ('stop' in r) return r.stop;
-  return mapChildren(r, (x) => mapDown(x, f));
+  const above: Expr[] = [];
+  for (;;) {
+    const r = f(e);
+    if ('stop' in r) { e = r.stop; break; }
+    const c = r.children();
+    if (c.length === 0) { e = r; break; }
+    above.push(r);
+    e = c[0]!;
+  }
+  while (above.length > 0) e = withFirst(above.pop()!, e, (x) => mapDown(x, f));
+  return e;
+}
+/** A node with another first child and the rest of its children rewritten. */
+function withFirst(e: Expr, first: Expr, f: (e: Expr) => Expr): Expr {
+  const old = e.children(), now = [first];
+  let changed = first !== old[0];
+  for (let i = 1; i < old.length; i++) { const y = f(old[i]!); if (y !== old[i]) changed = true; now.push(y); }
+  return changed ? e.withChildren(now) : e;
 }
 export function mapChildren(e: Expr, f: (e: Expr) => Expr): Expr {
   const c = e.children();
@@ -612,12 +634,14 @@ export function mapChildren(e: Expr, f: (e: Expr) => Expr): Expr {
 }
 /** Visits a tree top-down; returning false skips a node's children. */
 export function walk(e: Expr, f: (e: Expr) => boolean | void): void {
-  if (f(e) === false) return;
-  for (const c of e.children()) walk(c, f);
+  const above: (readonly Expr[])[] = [];
+  while (f(e) !== false) { const c = e.children(); if (c.length === 0) break; above.push(c); e = c[0]!; }
+  while (above.length > 0) { const c = above.pop()!; for (let i = 1; i < c.length; i++) walk(c[i]!, f); }
 }
 export function some(e: Expr, f: (e: Expr) => boolean): boolean {
-  if (f(e)) return true;
-  for (const c of e.children()) if (some(c, f)) return true;
+  const above: (readonly Expr[])[] = [];
+  for (;;) { if (f(e)) return true; const c = e.children(); if (c.length === 0) break; above.push(c); e = c[0]!; }
+  while (above.length > 0) { const c = above.pop()!; for (let i = 1; i < c.length; i++) if (some(c[i]!, f)) return true; }
   return false;
 }
 /** Every column mentioned, without duplicates, in order of appearance. */
@@ -650,6 +674,24 @@ export function disjuncts(e: Expr): Expr[] {
 export const andAll = (es: readonly Expr[]): Expr | null => (es.length === 0 ? null : es.reduce((a, b) => new BinaryExpr(a, 'AND', b)));
 export const orAll = (es: readonly Expr[]): Expr | null => (es.length === 0 ? null : es.reduce((a, b) => new BinaryExpr(a, 'OR', b)));
 
+/** The opposite of a condition: `x IN (..)` becomes `x NOT IN (..)`, anything without such a form gets a NOT in front. `same` is a NOT to give back when it already says that. */
+export function notExpr(e: Expr, same?: UnaryExpr): Expr {
+  switch (e.kind) {
+    case 'like': return new LikeExpr(e.expr, e.pattern, !e.negated, e.escape, e.caseInsensitive, e.similar);
+    case 'inList': return new InListExpr(e.expr, e.list, !e.negated);
+    case 'exists': return new ExistsExpr(e.subquery, !e.negated);
+    case 'inSubquery': return new InSubqueryExpr(e.expr, e.subquery, !e.negated);
+    default: return same !== undefined && same.expr === e ? same : new UnaryExpr('not', e);
+  }
+}
 export const sameColumn = (a: ColumnExpr, b: ColumnExpr): boolean => a.name === b.name && refEquals(a.relation, b.relation);
-export function isVolatile(e: Expr): boolean { return some(e, (x) => (x.kind === 'scalarFn' && x.func.signature.volatility === 'volatile') || (x.kind === 'higherOrder' && x.func.volatility === 'volatile')); }
+const volatilityOf = (e: Expr): string | undefined => {
+  switch (e.kind) {
+    case 'scalarFn': case 'aggregate': return e.func.signature.volatility;
+    case 'window': return ('aggregate' in e.func ? e.func.aggregate : e.func.window).signature.volatility;
+    case 'higherOrder': return e.func.volatility;
+    default: return undefined;
+  }
+};
+export const isVolatile = (e: Expr): boolean => some(e, (x) => volatilityOf(x) === 'volatile');
 export const isConstant = (e: Expr): boolean => e.kind === 'literal';

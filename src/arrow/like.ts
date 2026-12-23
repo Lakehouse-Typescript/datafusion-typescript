@@ -91,8 +91,8 @@ export function regexMatch(l: Datum, r: Datum, n: number, negated: boolean, igno
 
 /** `||` on texts or bytes. */
 export function concatElements(l: Datum, r: Datum, n: number): Datum {
-  if (l instanceof Scalar && r instanceof Scalar) return new Scalar(l.type, l.value === null || r.value === null ? null : join(l.value, r.value));
-  const t = l.type.kind === 'Null' ? r.type : l.type;
+  const t = l.type.kind === 'FixedSizeBinary' && r.type.kind === 'FixedSizeBinary' ? D.FixedSizeBinary(l.type.size + r.type.size) : l.type.kind === 'Null' ? r.type : l.type;
+  if (l instanceof Scalar && r instanceof Scalar) return new Scalar(t, l.value === null || r.value === null ? null : join(l.value, r.value));
   if ((l instanceof Scalar && l.value === null) || (r instanceof Scalar && r.value === null) || t.kind === 'Null') return Vector.nulls(t, n);
   if (isString(t)) {
     const out = new Array<string>(n);

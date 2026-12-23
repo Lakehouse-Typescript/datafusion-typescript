@@ -15,12 +15,28 @@ const cache = new WeakMap<Expr, { s: DFSchema; f: Field }>();
 export function fieldOf(e: Expr, s: DFSchema): Field {
   const c = cache.get(e);
   if (c !== undefined && c.s === s) return c.f;
+  if (e.kind === 'binary' && e.left.kind === 'binary') {
+    // Long chains of operators go from the inside out, so that they need no deep recursion.
+    const chain: Expr[] = [];
+    for (let x: Expr = e.left; x.kind === 'binary' && cache.get(x)?.s !== s; x = x.left) chain.push(x);
+    while (chain.length > 0) fieldOf(chain.pop()!, s);
+  }
   let f = compute(e, s);
   if (f.name !== e.outName) f = f.withName(e.outName);
   cache.set(e, { s, f });
   return f;
 }
-export const typeOf = (e: Expr, s: DFSchema): DataType => (e.kind === 'literal' ? e.value.type : e.kind === 'cast' ? e.field.type : fieldOf(e, s).type);
+export function typeOf(e: Expr, s: DFSchema): DataType {
+  switch (e.kind) {
+    case 'literal': return e.value.type;
+    case 'cast': return e.field.type;
+    case 'unary': return e.op === 'negative' ? typeOf(e.expr, s) : D.Boolean;
+    // These are Boolean whatever their operands are, even when an operand has no valid type.
+    case 'exists': case 'inSubquery': case 'setComparison': case 'between': case 'inList': case 'like': return D.Boolean;
+    case 'binary': try { return fieldOf(e, s).type; } catch { return binarySignature(typeOf(e.left, s), e.op, typeOf(e.right, s)).ret; }
+    default: return fieldOf(e, s).type;
+  }
+}
 export const nullableOf = (e: Expr, s: DFSchema): boolean => fieldOf(e, s).nullable;
 /** The table and name of the column an expression becomes. */
 export function outputColumn(e: Expr): ColumnExpr { return e.kind === 'column' ? e : e.kind === 'alias' ? new ColumnExpr(e.relation, e.name) : new ColumnExpr(null, e.outName); }
@@ -62,9 +78,7 @@ function compute(e: Expr, s: DFSchema): Field {
     case 'literal': return new Field(e.outName, e.value.type, e.value.isNull, e.metadata ?? NO_META);
     case 'unary':
       if (e.op === 'negative') return fieldOf(e.expr, s);
-      if (e.op === 'not') return bool(nullableOf(e.expr, s));
-      fieldOf(e.expr, s);
-      return bool(false);
+      return bool(e.op === 'not' && nullableOf(e.expr, s));
     case 'binary': {
       const l = fieldOf(e.left, s), r = fieldOf(e.right, s);
       return new Field(e.outName, binarySignature(l.type, e.op, r.type).ret, e.op === 'IS DISTINCT FROM' || e.op === 'IS NOT DISTINCT FROM' ? false : l.nullable || r.nullable);
@@ -213,6 +227,7 @@ function nullity(e: Expr, nul: Expr, s: DFSchema): number {
   switch (e.kind) {
     case 'binary': return ['AND', 'OR', 'IS DISTINCT FROM', 'IS NOT DISTINCT FROM'].includes(e.op) ? T | F : strict();
     case 'alias': case 'like': return strict();
+    case 'scalarFn': return e.func.strict === true ? strict() : T | F;
     case 'cast': return e.safe ? T | F : strict();
     case 'unary': return e.op === 'not' || e.op === 'negative' ? strict() : T | F;
     case 'between': return nullity(e.expr, nul, s) === T || (nullity(e.low, nul, s) === T && nullity(e.high, nul, s) === T) ? T : T | F;

@@ -3,6 +3,7 @@ import { Vector, Scalar, type Datum, type Raw, UnionValue, andValidity, storageO
 import { compile, cls } from '../util/specialize.ts';
 import { IntervalValue } from '../util/time.ts';
 import { notImpl } from '../util/errors.ts';
+import { cmpNaN } from '../util/num.ts';
 
 const HIGH = /[\ud800-\uffff]/;
 export type CmpOp = '=' | '!=' | '<' | '<=' | '>' | '>=';
@@ -29,13 +30,13 @@ export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
 }
 /** Like `cmpNum`, with -0.0 below 0.0, which is how sorting sees floats. */
 export function cmpTotal(a: number, b: number): number { return a === b && a === 0 ? (Object.is(a, b) ? 0 : Object.is(a, -0) ? -1 : 1) : cmpNum(a, b); }
-export function cmpNum(a: number, b: number): number { return a < b ? -1 : a > b ? 1 : a === b ? 0 : a !== a ? (b !== b ? 0 : 1) : -1; }
+export function cmpNum(a: number, b: number): number { return a < b ? -1 : a > b ? 1 : a === b ? 0 : cmpNaN(a, b); }
 /** Arrow compares intervals field by field: months, then days, then nanoseconds. */
 export function cmpInterval(a: IntervalValue, b: IntervalValue): number { return a.months - b.months || a.days - b.days || (a.nanos < b.nanos ? -1 : a.nanos > b.nanos ? 1 : 0); }
 
-/** Total order over two non-null values of one type; nulls inside nested values sort last. */
-export function cmpRaw(t: DataType, a: Raw, b: Raw): number {
-  if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
+/** Total order over two non-null values of one type. `nulls` says where nulls inside nested values go: 1 is last, as in sorting, and -1 first, as for the operators. */
+export function cmpRaw(t: DataType, a: Raw, b: Raw, nulls: 1 | -1 = 1): number {
+  if (a === null || b === null) return a === b ? 0 : a === null ? nulls : -nulls;
   if (typeof a === 'string') return cmpStr(a, b as string);
   if (typeof a === 'number' && typeof b === 'number') return cmpNum(a, b);
   if (typeof a === 'bigint' || typeof b === 'bigint' || typeof a === 'boolean') return (a as bigint) < (b as bigint) ? -1 : (a as bigint) > (b as bigint) ? 1 : 0;
@@ -43,31 +44,29 @@ export function cmpRaw(t: DataType, a: Raw, b: Raw): number {
   if (a instanceof IntervalValue) return cmpInterval(a, b as IntervalValue);
   if (a instanceof Vector) {
     const v = b as Vector, n = Math.min(a.length, v.length);
-    for (let i = 0; i < n; i++) { const c = cmpRaw(a.type, a.get(i), v.get(i)); if (c !== 0) return c; }
+    for (let i = 0; i < n; i++) { const c = cmpRaw(a.type, a.get(i), v.get(i), nulls); if (c !== 0) return c; }
     return a.length - v.length;
   }
-  if (a instanceof UnionValue) { const o = b as UnionValue; return a.typeId - o.typeId || cmpRaw((t as UnionType).fields.find((f) => f[0] === a.typeId)?.[1].type ?? D.Null, a.value, o.value); }
+  if (a instanceof UnionValue) { const o = b as UnionValue; return a.typeId - o.typeId || cmpRaw((t as UnionType).fields.find((f) => f[0] === a.typeId)?.[1].type ?? D.Null, a.value, o.value, nulls); }
   const x = a as readonly Raw[], y = b as readonly Raw[];
-  for (let i = 0; i < x.length; i++) { const c = cmpRaw(D.Null, x[i]!, y[i]!); if (c !== 0) return c; }
+  for (let i = 0; i < x.length; i++) { const c = cmpRaw(D.Null, x[i]!, y[i]!, nulls); if (c !== 0) return c; }
   return 0;
 }
 export const eqRaw = (a: Raw, b: Raw): boolean => (a === b ? true : a === null || b === null ? false : cmpRaw(D.Null, a, b) === 0);
 
-type CmpKernel = (A: ArrayLike<unknown> | unknown, B: ArrayLike<unknown> | unknown, out: Uint8Array, n: number) => void;
+type CmpKernel = (A: ArrayLike<unknown> | unknown, B: ArrayLike<unknown> | unknown, out: Uint8Array, n: number, cmpNaN: (a: number, b: number) => number) => void;
 const cache = new Map<string, CmpKernel>();
 const EXPR: Record<CmpOp, string> = { '=': 'a==b', '!=': 'a!=b', '<': 'a<b', '<=': 'a<=b', '>': 'a>b', '>=': 'a>=b' };
 /* NaN equals itself and is greater than everything else. */
-const FEXPR: Record<CmpOp, string> = {
-  '=': 'a===b||(a!==a&&b!==b)', '!=': '!(a===b||(a!==a&&b!==b))', '<': 'a<b||(b!==b&&a===a)', '<=': 'a<=b||b!==b', '>': 'a>b||(a!==a&&b===b)', '>=': 'a>=b||a!==a',
-};
+const forFloats = (op: CmpOp): string => `if(a===a&&b===b)out[i]=(${EXPR[op]})|0;else out[i]=(cmpNaN(a,b)${op === '=' ? '==' : op}0)|0;`;
 const FFN: Record<CmpOp, (c: number) => boolean> = { '=': (c) => c === 0, '!=': (c) => c !== 0, '<': (c) => c < 0, '<=': (c) => c <= 0, '>': (c) => c > 0, '>=': (c) => c >= 0 };
 
 function cmpKernel(op: CmpOp, float: boolean, sa: boolean, sb: boolean, key: string): CmpKernel {
   const k = `${op}${float ? 'f' : ''}|${key}`;
   let f = cache.get(k);
   if (!f) {
-    const e = (float ? FEXPR : EXPR)[op];
-    f = compile<CmpKernel>(['A', 'B', 'out', 'n'], `${sa ? 'const a=A;' : ''}${sb ? 'const b=B;' : ''}for(let i=0;i<n;i++){${sa ? '' : 'const a=A[i];'}${sb ? '' : 'const b=B[i];'}out[i]=(${e})?1:0;}`,
+    const step = float ? forFloats(op) : `out[i]=(${EXPR[op]})|0;`; // without a branch, which would be hard to predict
+    f = compile<CmpKernel>(['A', 'B', 'out', 'n', 'cmpNaN'], `${sa ? 'const a=A;' : ''}${sb ? 'const b=B;' : ''}for(let i=0;i<n;i++){${sa ? '' : 'const a=A[i];'}${sb ? '' : 'const b=B[i];'}${step}}`,
       () => (A, B, out, n) => {
         const test = FFN[op];
         for (let i = 0; i < n; i++) { const a = (sa ? A : (A as unknown[])[i]) as number, b = (sb ? B : (B as unknown[])[i]) as number; out[i] = test(a < b ? -1 : a > b ? 1 : a == b ? 0 : cmpNum(a, b)) ? 1 : 0; }
@@ -81,7 +80,7 @@ function cmpKernel(op: CmpOp, float: boolean, sa: boolean, sb: boolean, key: str
 export function compare(op: CmpOp, l: Datum, r: Datum, n: number): Datum {
   if (l instanceof Scalar && r instanceof Scalar) {
     if (l.isNull || r.isNull) return Scalar.bool(null);
-    return Scalar.bool(FFN[op](cmpRaw(l.type, l.value, r.value)));
+    return Scalar.bool(FFN[op](cmpRaw(l.type, l.value, r.value, -1)));
   }
   if ((l instanceof Scalar && l.isNull) || (r instanceof Scalar && r.isNull)) return Scalar.bool(null);
   // Compare each dictionary entry once.
@@ -98,23 +97,33 @@ export function compare(op: CmpOp, l: Datum, r: Datum, n: number): Datum {
     case 'null': return Scalar.bool(null);
     case 'bin': case 'interval': case 'list': case 'struct': case 'union': case 'code': {
       const test = FFN[op], t = l.type;
-      for (let i = 0; i < n; i++) if (valid === null || valid[i] === 1) out[i] = test(cmpRaw(t, l instanceof Scalar ? l.value : l.get(i), r instanceof Scalar ? r.value : r.get(i))) ? 1 : 0;
+      for (let i = 0; i < n; i++) if (valid === null || valid[i] === 1) out[i] = test(cmpRaw(t, l instanceof Scalar ? l.value : l.get(i), r instanceof Scalar ? r.value : r.get(i), -1)) ? 1 : 0;
       break;
     }
     case 'str': {
       if (op !== '=' && op !== '!=' && !(l instanceof Scalar && !HIGH.test(l.value as string)) && !(r instanceof Scalar && !HIGH.test(r.value as string))) {
         const test = FFN[op];
         for (let i = 0; i < n; i++) out[i] = test(cmpStr(l instanceof Scalar ? (l.value as string) : (da as string[])[i]!, r instanceof Scalar ? (r.value as string) : (db as string[])[i]!)) ? 1 : 0;
-      } else cmpKernel(op === '=' ? '=' : op, false, ka === 's', kb === 's', `str|${ka}|${kb}`)(da, db, out, n);
+      } else cmpKernel(op === '=' ? '=' : op, false, ka === 's', kb === 's', `str|${ka}|${kb}`)(da, db, out, n, cmpNaN);
       break;
     }
-    case 'bool': cmpKernel(op, false, ka === 's', kb === 's', `b|${ka}|${kb}`)(ka === 's' ? Number(da) : da, kb === 's' ? Number(db) : db, out, n); break;
+    case 'bool': cmpKernel(op, false, ka === 's', kb === 's', `b|${ka}|${kb}`)(ka === 's' ? Number(da) : da, kb === 's' ? Number(db) : db, out, n, cmpNaN); break;
     default: {
       if (rs === 'bin' || rs === 'str') throw notImpl(`comparison of ${typeToString(l.type)} and ${typeToString(r.type)}`);
-      cmpKernel(op, isFloat(l.type), ka === 's', kb === 's', `${ka}|${kb}|${typeof da === 'bigint' || typeof db === 'bigint' ? 'B' : ''}`)(da as WideData | NumData, db, out, n);
+      cmpKernel(op, isFloat(l.type), ka === 's', kb === 's', `${ka}|${kb}|${typeof da === 'bigint' || typeof db === 'bigint' ? 'B' : ''}`)(da as WideData | NumData, db, out, n, cmpNaN);
     }
   }
   return new Vector(D.Boolean, n, out, valid);
+}
+/** Like `=`, but -0.0 is not 0.0. */
+export function identical(l: Datum, r: Datum, n: number): Datum {
+  if (!isFloat(l.type)) return compare('=', l, r, n);
+  const nums = (d: Datum): ((i: number) => unknown) => { if (d instanceof Scalar) return () => d.value; const { data } = d.plain(); return (i) => (data as NumData)[i]; };
+  const m = compare('=', l, r, l instanceof Scalar && r instanceof Scalar ? 1 : n), a = nums(l), b = nums(r);
+  if (m instanceof Scalar) return Object.is(a(0), b(0)) || a(0) !== 0 ? m : Scalar.bool(false);
+  const out = m.data as Uint8Array;
+  for (let i = 0; i < n; i++) if (out[i] === 1 && a(i) === 0 && !Object.is(a(i), b(i))) out[i] = 0;
+  return m;
 }
 /** Expands a per-dictionary-entry boolean result to one per row. */
 export function spread(v: Vector, per: Vector): Vector {

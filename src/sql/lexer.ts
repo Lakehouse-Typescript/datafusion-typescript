@@ -28,7 +28,13 @@ const OPS2 = ['->', '||', '|>', '=>', '==', '!=', '!~', '<=', '<>', '<<', '<@', 
 export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
   const out: Token[] = [], n = sql.length, { flags, start: isStart, part: isPart, quotes } = dialect;
   let i = 0, line = 1, lineStart = 0;
-  const colOf = (p: number): number => { let c = 1; for (let k = lineStart; k < p; k++) if ((sql.charCodeAt(k) & 0xfc00) !== 0xdc00) c++; return c; };
+  let counted = 0, column = 1;
+  /** Column of a position on the current line, counted on from the last one asked for. */
+  const colOf = (p: number): number => {
+    if (counted < lineStart || p < counted) { counted = lineStart; column = 1; }
+    for (; counted < p; counted++) if ((sql.charCodeAt(counted) & 0xfc00) !== 0xdc00) column++;
+    return column;
+  };
   const newlines = (from: number, to: number): void => { for (let k = from; k < to; k++) if (sql.charCodeAt(k) === 10) { line++; lineStart = k + 1; } };
   const charAt = (p: number): string => { const c = sql.codePointAt(p); return c === undefined ? '' : c > 0xffff ? String.fromCodePoint(c) : sql[p]!; };
   const words = (p: number): number => { while (p < n) { const c = charAt(p); if (!isPart.test(c)) break; p += c.length; } return p; };

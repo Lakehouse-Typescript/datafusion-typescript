@@ -1,4 +1,4 @@
-import { Field, Schema, type Metadata, NO_META, debugStr, typeEquivalent, typeToString } from '../arrow/datatype.ts';
+import { Field, Schema, type Metadata, NO_META, debugStr, metaEquals, typeAlike, typeToString } from '../arrow/datatype.ts';
 import { schemaErr } from '../util/errors.ts';
 
 const BARE = /^[a-z_][a-z0-9_]*$/;
@@ -64,6 +64,10 @@ export interface FunctionalDependency {
   /** Nulls count as equal to each other in the source columns, so the rule also covers rows holding nulls. */
   readonly nullsEqual?: boolean;
 }
+
+const sameList = (a: readonly number[], b: readonly number[]): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+const sameDependency = (a: FunctionalDependency, b: FunctionalDependency): boolean =>
+  sameList(a.source, b.source) && sameList(a.target, b.target) && a.nullable === b.nullable && a.single === b.single && (a.nullsEqual === true) === (b.nullsEqual === true);
 
 const columnText = (q: TableRef | null, n: string): string => (q === null ? quoteIdent(n) : `${q.quoted()}.${quoteIdent(n)}`);
 
@@ -146,9 +150,14 @@ export class DFSchema {
     }
     return this;
   }
+  /** Same fields, qualifiers, metadata and dependencies. */
+  equals(o: DFSchema): boolean {
+    return this === o || (this.length === o.length && this.fields.every((f, i) => { const g = o.fields[i]!; return refEquals(f.qualifier, g.qualifier) && f.field.equals(g.field); })
+      && metaEquals(this.metadata, o.metadata) && this.deps.length === o.deps.length && this.deps.every((d, i) => sameDependency(d, o.deps[i]!)));
+  }
   /** Same names, qualifiers and equivalent types. */
   equivalent(o: DFSchema): boolean {
-    return this.length === o.length && this.fields.every((f, i) => { const g = o.fields[i]!; return refEquals(f.qualifier, g.qualifier) && f.field.name === g.field.name && typeEquivalent(f.field.type, g.field.type); });
+    return this.length === o.length && this.fields.every((f, i) => { const g = o.fields[i]!; return refEquals(f.qualifier, g.qualifier) && f.field.name === g.field.name && typeAlike(f.field.type, g.field.type); });
   }
   /** Column names with their table, as plans print them. */
   qualifiedNames(): string[] { return this.fields.map((f) => (f.qualifier === null ? f.field.name : `${f.qualifier}.${f.field.name}`)); }

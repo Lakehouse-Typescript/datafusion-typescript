@@ -14,15 +14,18 @@ const PREFIX: Record<ErrorCode, string> = {
 export class DataFusionError extends Error {
   readonly code: ErrorCode;
   readonly detail: string;
-  constructor(code: ErrorCode, detail: string, options?: { cause?: unknown }) {
+  /** The outermost line of context, and the error without it. */
+  readonly wrapped: { readonly by: string; readonly error: DataFusionError } | null;
+  constructor(code: ErrorCode, detail: string, options?: { cause?: unknown }, wrapped: DataFusionError['wrapped'] = null) {
     super(PREFIX[code] + detail, options);
     this.name = 'DataFusionError';
     this.code = code;
     this.detail = detail;
+    this.wrapped = wrapped;
   }
   /** Wraps the error with a line of context, keeping its code. */
   context(description: string): DataFusionError {
-    const e = new DataFusionError(this.code, this.detail, { cause: this });
+    const e = new DataFusionError(this.code, this.detail, { cause: this }, { by: description, error: this });
     e.message = `${description}\ncaused by\n${this.message}`;
     return e;
   }

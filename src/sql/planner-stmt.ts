@@ -5,9 +5,9 @@ import type { TableProvider } from '../catalog/provider.ts';
 import { columnAt, project, scan } from '../logical/builder.ts';
 import type { Constraint } from '../logical/deps.ts';
 import { CastExpr, ColumnExpr, type Expr, PlaceholderExpr, type SortKey, columnsOf, literal, typeAndMetadata, walk } from '../logical/expr.ts';
-import { Analyze, CopyTo, Ddl, type DdlOp, Dml, EmptyRelation, Explain, type ExplainFormat, type LogicalPlan, type MergeActionPlan, type MergeClausePlan, Show, type ShowKind, StatementNode, type StatementOp, subqueriesOf, visitPlan } from '../logical/plan.ts';
+import { Analyze, CopyTo, Ddl, type DdlOp, Dml, EmptyRelation, Explain, type ExplainFormat, type LogicalPlan, type MergeActionPlan, type MergeClausePlan, Show, type ShowKind, StatementNode, type StatementOp, visitPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
-import { METRIC_CATEGORIES, explainFormat, metricCategories, metricLevel } from '../logical/explain-options.ts';
+import { METRIC_CATEGORIES, type MetricCategory, explainFormat, metricCategories, metricLevel } from '../logical/explain-options.ts';
 import { castTo, fieldOf } from '../logical/types.ts';
 import { DataFusionError, configErr, execErr, notImpl, planErr, schemaErr, sqlErr } from '../util/errors.ts';
 import type { ColumnDef, Ident, MergeClause, ObjectName, OptionList, OrderKey, Query, SqlExpr, SqlValue, Statement, TableConstraint, TableFactor } from './ast.ts';
@@ -40,7 +40,7 @@ export function valueText(v: SqlValue): string | null {
     default: return null;
   }
 }
-interface ExplainOptions { analyze: boolean; verbose: boolean; format: ExplainFormat | null; level: 'summary' | 'dev' | null; categories: readonly string[] | null | undefined; statistics: boolean | null }
+interface ExplainOptions { analyze: boolean; verbose: boolean; format: ExplainFormat | null; level: 'summary' | 'dev' | null; categories: readonly MetricCategory[] | null | undefined; statistics: boolean | null }
 function explainOptions(s: Of<'explain'>): ExplainOptions {
   const o: ExplainOptions = { analyze: s.analyze, verbose: s.verbose, format: s.format === null ? null : explainFormat(s.format), level: null, categories: undefined, statistics: null };
   let explicit = false;
@@ -68,8 +68,8 @@ function explainOptions(s: Of<'explain'>): ExplainOptions {
       case 'costs': o.statistics = flag(); break;
       case 'timing': {
         const on = flag(), now = explicit ? o.categories ?? null : null;
-        if (now === null) o.categories = on ? null : METRIC_CATEGORIES.filter((c) => c !== 'timing');
-        else o.categories = on ? [...new Set([...now, 'timing'])] : now.filter((c) => c !== 'timing');
+        if (now === null) o.categories = on ? null : METRIC_CATEGORIES.filter((c): c is MetricCategory => c !== 'timing');
+        else o.categories = on ? [...new Set<MetricCategory>([...now, 'timing'])] : now.filter((c) => c !== 'timing');
         break;
       }
       case 'buffers': case 'wal': case 'settings': case 'generic_plan': case 'memory': throw notImpl(`EXPLAIN option ${name.toUpperCase()} is not supported by DataFusion; see METRICS for category filtering`);
@@ -81,7 +81,7 @@ function explainOptions(s: Of<'explain'>): ExplainOptions {
 /** Types of `$1`, `$2`, ... in a plan; null where nothing tells the type. */
 export function parameterFields(p: LogicalPlan): Map<string, Field | null> {
   const out = new Map<string, Field | null>(), counts = new Set<string>();
-  const go = (q: LogicalPlan): void => visitPlan(q, (x) => {
+  visitPlan(p, (x) => {
     for (const e of x.expressions()) {
       if (x.kind === 'limit' && e instanceof PlaceholderExpr && e.field === null) counts.add(e.id);
       walk(e, (y) => {
@@ -92,9 +92,7 @@ export function parameterFields(p: LogicalPlan): Map<string, Field | null> {
         out.set(y.id, y.field);
       });
     }
-    for (const s of subqueriesOf(x)) go(s.plan);
   });
-  go(p);
   for (const id of counts) if ((out.get(id) ?? null) === null) out.set(id, new Field('', D.Int64, true));
   return out;
 }
@@ -410,7 +408,7 @@ export class StatementPlanner extends QueryPlanner {
     const own = DFSchema.fromSchema(target.schema, name), scope = new Scope(), source = this.fromTables([{ relation: s.source, joins: [] }], scope);
     if (source.schema.fields.some((f) => f.qualifier !== null && sameTable(f.qualifier, name))) throw planErr(`MERGE target qualifier '${name}' conflicts with a source qualifier`);
     const all = own.join(source.schema), on = this.checked(s.on, all, scope);
-    return new Dml(table, target, { k: 'merge', on, clauses: s.clauses.map((c) => this.mergeClause(c, all, own, name, scope)) }, source);
+    return new Dml(table, target, { k: 'merge', name, on, clauses: s.clauses.map((c) => this.mergeClause(c, all, own, name, scope)) }, source);
   }
   private mergeClause(c: MergeClause, all: DFSchema, own: DFSchema, target: TableRef, scope: Scope): MergeClausePlan {
     const predicate = c.predicate === null ? null : this.checked(c.predicate, all, scope), a = c.action;

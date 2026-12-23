@@ -65,6 +65,49 @@ function translate(text: string): RegExp {
 }
 const SIZE_LIMIT = 10485760;
 const tooBig = (): RegexError => new RegexError(`Compiled regex exceeds size limit of ${SIZE_LIMIT} bytes.`);
+const PLANNING_LIMIT = 256 * 1024;
+/** Whether a pattern takes Rust too much memory to be compiled while planning. A pattern with an error does not. */
+export function isCostlyRegex(pattern: string, flags = ''): boolean {
+  try { return new Parser(flags === '' ? pattern : `(?${flags})${pattern}`).parse().cost > PLANNING_LIMIT; } catch (e) { if (e instanceof RegexError) return false; throw e; }
+}
+
+/** The structure of a pattern made of text, ends, groups and alternatives only. */
+export type RegexShape = 'start' | 'end' | 'empty' | { readonly text: string } | { readonly group: RegexShape | null } | { readonly all: readonly RegexShape[] } | { readonly any: readonly RegexShape[] };
+/** The structure of a pattern as Rust's `regex-syntax` simplifies it, or null when it has any other parts. Throws a `RegexError` for a wrong pattern. */
+export const regexShape = (pattern: string): RegexShape | null => shapeOf(new Parser(pattern).parse().node);
+/** Whether the shape may match some text; an unknown one may. */
+const hasText = (s: RegexShape | null): boolean =>
+  s === null || (typeof s === 'object' && ('text' in s || ('group' in s ? hasText(s.group) : ('all' in s ? s.all : s.any).some(hasText))));
+function shapeOf(n: Node): RegexShape | null {
+  if ('set' in n) return n.char === undefined ? null : { text: n.char };
+  if ('look' in n) return n.look === '^' ? 'start' : n.look === '$' ? 'end' : null;
+  if ('group' in n) return { group: shapeOf(n.body) };
+  if ('repeat' in n) {
+    const s = shapeOf(n.repeat), once = !hasText(s), min = once ? Math.min(n.min, 1) : n.min, max = once ? Math.min(n.max, 1) : n.max;
+    return max === 0 ? 'empty' : min === 1 && max === 1 ? s : null;
+  }
+  if ('any' in n) {
+    const alts = n.any.map(shapeOf).flatMap((s): readonly (RegexShape | null)[] => (s !== null && typeof s === 'object' && 'any' in s ? s.any : [s]));
+    if (alts.includes(null)) return null;
+    const known = alts as RegexShape[], texts = known.map((s) => (typeof s === 'object' && 'text' in s ? s.text : ''));
+    if (texts.every((t) => t !== '' && t.length === String.fromCodePoint(t.codePointAt(0)!).length)) return texts.every((t) => t === texts[0]) ? known[0]! : null;
+    // A common first part is moved in front, which leaves something else than plain alternatives.
+    const heads = known.map((s) => (typeof s === 'object' && 'all' in s ? JSON.stringify(s.all[0]) : null));
+    return heads[0] !== null && heads.every((h) => h === heads[0]) ? null : { any: known };
+  }
+  const parts: RegexShape[] = [];
+  for (const x of n.all) {
+    const s = shapeOf(x);
+    if (s === null) return null;
+    for (const y of typeof s === 'object' && 'all' in s ? s.all : [s]) {
+      const last = parts.at(-1);
+      if (y === 'empty') continue;
+      if (typeof y === 'object' && 'text' in y && typeof last === 'object' && 'text' in last) parts[parts.length - 1] = { text: last.text + y.text };
+      else parts.push(y);
+    }
+  }
+  return parts.length === 0 ? 'empty' : parts.length === 1 ? parts[0]! : { all: parts };
+}
 
 // ---- Searching and replacing ----
 
@@ -123,7 +166,7 @@ export function regexReplacer(re: RegExp, replacement: string, all: boolean): (s
 }
 
 /** What a pattern means, for `Machine`. Sets and assertions are JavaScript sources. */
-type Node = { readonly set: string } | { readonly look: string } | { readonly all: readonly Node[] } | { readonly any: readonly Node[] }
+type Node = { readonly set: string; /** The only character in the set. */ readonly char?: string } | { readonly look: string } | { readonly all: readonly Node[] } | { readonly any: readonly Node[] }
   | { readonly group: number; readonly body: Node } | { readonly repeat: Node; readonly consumes: boolean; readonly min: number; readonly max: number; readonly lazy: boolean };
 type Step = { test: (c: number) => boolean } | { look: RegExp } | { save: number } | { go: number[] } | null;
 type Thread = readonly [pc: number, slots: readonly number[]];
@@ -310,10 +353,11 @@ interface Piece {
 }
 interface Flags { readonly i: boolean; readonly m: boolean; readonly s: boolean; readonly U: boolean; readonly u: boolean; readonly x: boolean; readonly R: boolean }
 type Escape = { lit: number; byte?: boolean } | { set: string; cost: number; cased: boolean } | { look: string };
-interface SetPart { readonly src: string; readonly cased: boolean; readonly cost: number }
+interface SetPart { readonly src: string; readonly cased: boolean; readonly cost: number; readonly char?: string }
 
 const SET_FLAGS: Piece = { src: '', atom: false, consumes: false, cost: 0, node: { all: [] } };
 const isSpace = (c: string | undefined): boolean => c !== undefined && /\p{White_Space}/u.test(c);
+const hasCases = (c: string): boolean => new RegExp(CASED, 'v').test(c);
 const isCased = (cp: number): boolean => { const c = String.fromCodePoint(cp); return cp > 127 || c.toLowerCase() !== c.toUpperCase(); };
 const total = (items: readonly Piece[], each: number): number => items.reduce((n, x) => n + x.cost + each, 0);
 const seq = (items: readonly Piece[]): Piece => (items.length === 1 ? items[0]! : {
@@ -321,7 +365,7 @@ const seq = (items: readonly Piece[]): Piece => (items.length === 1 ? items[0]! 
   groups: items.some((x) => x.groups), skips: items.some((x) => x.skips), open: items.some((x) => x.open) && items.every((x) => x.open || !x.consumes),
 });
 const look = (src: string): Piece => ({ src, atom: false, consumes: false, cost: 0, node: { look: src } });
-const one = (src: string, cost: number): Piece => ({ src, atom: true, consumes: true, cost, node: { set: src } });
+const one = (src: string, cost: number, char?: string): Piece => ({ src, atom: true, consumes: true, cost, node: char === undefined ? { set: src } : { set: src, char } });
 const NEST_LIMIT = 250;
 
 class Parser {
@@ -524,7 +568,7 @@ class Parser {
       this.fold(ascii && cp < 128);
       if (this.f.i && this.spellOut && !(ascii && cp > 127)) src = spellCases(`[${inSet(cp)}]`, ascii);
     }
-    return one(src, this.f.i && cased ? 80 * bytes : 32 * bytes);
+    return one(src, this.f.i && cased ? 80 * bytes : 32 * bytes, this.f.i && hasCases(c) ? undefined : c);
   }
   /** Notes how a part with cased letters treats case. */
   private fold(ascii: boolean): void {
@@ -536,7 +580,7 @@ class Parser {
   private setPiece(s: SetPart): Piece {
     let src = s.src;
     if (s.cased) { this.fold(!this.f.u); if (this.f.i && this.spellOut) src = spellCases(src, !this.f.u); }
-    return one(src, s.cost);
+    return one(src, s.cost, s.char === undefined || (this.f.i && hasCases(s.char)) ? undefined : s.char);
   }
 
   private escape(): Escape {
@@ -629,12 +673,12 @@ class Parser {
   private bracket(): SetPart {
     const open = this.at, unclosed = (end: number): RegexError => this.error('unclosed character class', [open, end]);
     this.depth++;
-    let items = '', left: string | null = null, op = '', cased = false, cost = 56;
+    let items = '', left: string | null = null, op = '', cased = false, cost = 56, parts = 0, char: string | undefined;
     const negated = this.next() === '^';
     if (negated) this.next();
     if (this.at >= this.c.length) throw unclosed(this.at);
-    while (this.c[this.at] === '-') { items += '\\-'; if (this.next() === undefined) throw unclosed(open + 1); }
-    if (items === '' && this.c[this.at] === ']') { items = '\\]'; if (this.next() === undefined) throw unclosed(this.at); }
+    while (this.c[this.at] === '-') { items += '\\-'; parts++; char = '-'; if (this.next() === undefined) throw unclosed(open + 1); }
+    if (items === '' && this.c[this.at] === ']') { items = '\\]'; parts++; char = ']'; if (this.next() === undefined) throw unclosed(this.at); }
     const head = this.at;
     const combine = (): string => {
       let right = `[${items}]`;
@@ -647,14 +691,14 @@ class Parser {
       if (left === null) return right;
       return op === '~' ? `[[${left}--${right}][${right}--${left}]]` : `[${left}${op}${op}${right}]`;
     };
-    const add = (src: string, isCasedPart: boolean, more = 16): void => { items += src; cased ||= isCasedPart; cost += more; };
+    const add = (src: string, isCasedPart: boolean, more = 16, only?: string): void => { items += src; cased ||= isCasedPart; cost += more; char = parts++ === 0 || char === only ? only : undefined; };
     for (;;) {
       const c = this.skip();
       if (c === undefined) throw unclosed(head);
       if (c === '[') {
         const posix = /^\[:(\^?)([a-z]+):\]/.exec(this.c.slice(this.at, this.at + 12).join('')), set = posix && POSIX[posix[2]!];
         if (set) { this.at += posix[0].length; add(posix[1] ? `[^${set}]` : set, true); }
-        else { const s = this.bracket(); add(s.src, s.cased, s.cost); }
+        else { const s = this.bracket(); add(s.src, s.cased, s.cost, s.char); }
       } else if (c === ']') break;
       else if ((c === '&' || c === '-' || c === '~') && this.c[this.at + 1] === c) { this.at += 2; left = combine(); op = c; items = ''; }
       else this.range(add, () => unclosed(head));
@@ -663,10 +707,10 @@ class Parser {
     this.leave(open);
     if (!this.f.u && negated) this.later('pattern can match invalid UTF-8', open);
     const src = left === null ? `[${items}]` : combine();
-    return { src: negated ? (left === null ? `[^${items}]` : `[^${src}]`) : src, cased: cased && left === null, cost: negated ? Math.max(cost, 1000) : cost };
+    return { src: negated ? (left === null ? `[^${items}]` : `[^${src}]`) : src, cased: cased && left === null, cost: negated ? Math.max(cost, 1000) : cost, char: negated || left !== null ? undefined : char };
   }
   /** One character, range or escape inside brackets. */
-  private range(add: (src: string, cased: boolean, cost?: number) => void, unclosed: () => RegexError): void {
+  private range(add: (src: string, cased: boolean, cost?: number, only?: string) => void, unclosed: () => RegexError): void {
     const item = (): { e: Escape; span: Span } => {
       const start = this.at, c = this.c[start]!;
       if (c === '\\') { const e = this.escape(); return { e, span: [start, this.at] }; }
@@ -685,12 +729,12 @@ class Parser {
       if ('look' in a.e) throw this.error('invalid escape sequence found in character class', a.span);
       if ('set' in a.e) return add(a.e.set, a.e.cased, a.e.cost);
       const cp = literal(a);
-      return add(inSet(cp), isCased(cp));
+      return add(inSet(cp), isCased(cp), 16, String.fromCodePoint(cp));
     }
     if (this.next() === undefined) throw unclosed();
     const b = item(), lo = literal(a), hi = literal(b);
     if (lo > hi) throw this.error('invalid character class range, the start must be <= the end', [a.span[0], b.span[1]]);
-    add(`${inSet(lo)}-${inSet(hi)}`, hi > 127 || (hi >= 65 && lo <= 90) || (hi >= 97 && lo <= 122), hi > 127 ? 500 : 16);
+    add(`${inSet(lo)}-${inSet(hi)}`, hi > 127 || (hi >= 65 && lo <= 90) || (hi >= 97 && lo <= 122), hi > 127 ? 500 : 16, lo === hi ? String.fromCodePoint(lo) : undefined);
   }
 }
 

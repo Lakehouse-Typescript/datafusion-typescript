@@ -159,6 +159,23 @@ export function typeEquivalent(a: DataType, b: DataType): boolean {
   }
 }
 
+/** Whether two types hold the same kind of values, however these are encoded: precision, time units and zones do not matter. */
+export function typeAlike(a: DataType, b: DataType): boolean {
+  if (a === b) return true;
+  if (a.kind === 'Dictionary') return typeAlike(a.value, b.kind === 'Dictionary' ? b.value : b);
+  if (b.kind === 'Dictionary') return typeAlike(a, b.value);
+  if (a.kind === 'RunEndEncoded') return typeAlike(a.values.type, b.kind === 'RunEndEncoded' ? b.values.type : b);
+  if (b.kind === 'RunEndEncoded') return typeAlike(a, b.values.type);
+  if (a.kind !== b.kind) return (a.kind === 'Utf8' && b.kind === 'Utf8View') || (a.kind === 'Utf8View' && b.kind === 'Utf8');
+  switch (a.kind) {
+    case 'List': case 'LargeList': case 'ListView': case 'LargeListView': case 'FixedSizeList': return typeAlike(a.item.type, (b as ListType).item.type);
+    case 'Struct': { const o = b as StructType; return a.fields.length === o.fields.length && a.fields.every((f, i) => f.name === o.fields[i]!.name && typeAlike(f.type, o.fields[i]!.type)); }
+    case 'Map': return typeAlike(mapKeyType(a), mapKeyType(b as MapType)) && typeAlike(mapValueType(a), mapValueType(b as MapType));
+    case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': case 'Timestamp': return true;
+    default: return typeEquals(a, b);
+  }
+}
+
 export const mapKeyField = (t: MapType): Field => (t.entries.type as StructType).fields[0]!;
 export const mapValueField = (t: MapType): Field => (t.entries.type as StructType).fields[1]!;
 export const mapKeyType = (t: MapType): DataType => mapKeyField(t).type;
@@ -190,7 +207,7 @@ export function debugStr(s: string): string {
   return out + '"';
 }
 
-function formatMeta(m: Metadata): string {
+export function formatMeta(m: Metadata): string {
   const keys = Object.keys(m);
   if (keys.length === 0) return '';
   return `, metadata: {${keys.sort().map((k) => `${debugStr(k)}: ${debugStr(m[k]!)}`).join(', ')}}`;
@@ -245,6 +262,29 @@ export const isNested = (t: DataType): boolean => isList(t) || t.kind === 'Struc
 export const isNull = (t: DataType): boolean => t.kind === 'Null';
 /** The type values have once any dictionary or run-end encoding is removed. */
 export const valueType = (t: DataType): DataType => (t.kind === 'Dictionary' ? valueType(t.value) : t.kind === 'RunEndEncoded' ? valueType(t.values.type) : t);
+
+/** A field as Rust's `{:?}` prints it. */
+export function debugField(f: Field): string {
+  const meta = Object.entries(f.metadata);
+  return `Field { ${f.name === 'item' ? '' : `name: ${debugStr(f.name)}, `}data_type: ${debugType(f.type)}${f.nullable ? ', nullable: true' : ''}${meta.length === 0 ? '' : `, metadata: {${meta.map(([k, v]) => `${debugStr(k)}: ${debugStr(v)}`).join(', ')}}`} }`;
+}
+/** A type as Rust's `{:?}` prints it, which some of arrow's messages use. */
+export function debugType(t: DataType): string {
+  switch (t.kind) {
+    case 'Timestamp': return `Timestamp(${t.unit}, ${t.tz === null ? 'None' : `Some(${debugStr(t.tz)})`})`;
+    case 'Time32': case 'Time64': case 'Duration': case 'Interval': return `${t.kind}(${t.unit})`;
+    case 'FixedSizeBinary': return `FixedSizeBinary(${t.size})`;
+    case 'Decimal32': case 'Decimal64': case 'Decimal128': case 'Decimal256': return `${t.kind}(${t.precision}, ${t.scale})`;
+    case 'List': case 'LargeList': case 'ListView': case 'LargeListView': return `${t.kind}(${debugField(t.item)})`;
+    case 'FixedSizeList': return `FixedSizeList(${debugField(t.item)}, ${t.size})`;
+    case 'Struct': return `Struct([${t.fields.map(debugField).join(', ')}])`;
+    case 'Map': return `Map(${debugField(t.entries)}, ${t.sorted})`;
+    case 'Union': return `Union([${t.fields.map(([id, f]) => `(${id}, ${debugField(f)})`).join(', ')}], ${t.mode})`;
+    case 'Dictionary': return `Dictionary(${debugType(t.key)}, ${debugType(t.value)})`;
+    case 'RunEndEncoded': return `RunEndEncoded(${debugField(t.runEnds)}, ${debugField(t.values)})`;
+    default: return t.kind;
+  }
+}
 
 export const intWidth = (t: DataType): number => Number(/\d+$/.exec(t.kind)?.[0] ?? 0);
 export const DECIMAL_MAX: Record<DecimalKind, number> = { Decimal32: 9, Decimal64: 18, Decimal128: 38, Decimal256: 76 };

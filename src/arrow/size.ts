@@ -1,0 +1,51 @@
+/* The memory that Arrow's Rust implementation would use for our columns. Plans depend on it: joins keep the smaller input in memory. */
+import type { DataType } from './datatype.ts';
+import type { Vector } from './vector.ts';
+
+const WIDTH: Partial<Record<DataType['kind'], number>> = {
+  Int8: 1, UInt8: 1, Int16: 2, UInt16: 2, Float16: 2, Int32: 4, UInt32: 4, Float32: 4, Date32: 4, Time32: 4, Decimal32: 4,
+  Int64: 8, UInt64: 8, Float64: 8, Date64: 8, Time64: 8, Timestamp: 8, Duration: 8, Decimal64: 8, Decimal128: 16, Decimal256: 32,
+};
+const widthOf = (t: DataType): number | null => (t.kind === 'Interval' ? { YearMonth: 4, DayTime: 8, MonthDayNano: 16 }[t.unit] : WIDTH[t.kind] ?? null);
+/** Room for `n` values in a list that starts with four and doubles. */
+const room = (n: number): number => { if (n === 0) return 0; let c = 4; while (c < n) c *= 2; return c; };
+const block = (n: number): number => Math.ceil(n / 64) * 64;
+const doubled = (n: number, from: number): number => { let c = from; while (c < n) c *= 2; return c; };
+
+/** Bytes of all texts longer than `over`. Long columns are sampled. */
+function textBytes(v: Vector, over = 0): number {
+  const step = v.length > 8192 ? Math.floor(v.length / 1024) : 1;
+  let sum = 0, seen = 0;
+  for (let i = 0; i < v.length; i += step, seen++) {
+    if (v.isNull(i)) continue;
+    const x = v.get(i), n = typeof x === 'string' ? Buffer.byteLength(x) : x instanceof Uint8Array ? x.length : 0;
+    if (n > over) sum += n;
+  }
+  return seen === 0 ? 0 : Math.round((sum / seen) * v.length);
+}
+const known = new WeakMap<Vector, number>();
+export function arrowSize(v: Vector): number {
+  const have = known.get(v);
+  if (have !== undefined) return have;
+  const size = measure(v);
+  known.set(v, size);
+  return size;
+}
+/** A slice shares the memory of the whole. */
+export function sizeAs(slice: Vector, whole: Vector): void { known.set(slice, arrowSize(whole)); }
+function measure(v: Vector): number {
+  const { type: t, length: n } = v, nulls = v.nullCount > 0 ? block(n / 8) : 0, width = widthOf(t);
+  if (width !== null) return 96 + room(n) * width + nulls;
+  const inner = (): number => v.children.reduce((s, c) => s + arrowSize(c), 0);
+  switch (t.kind) {
+    case 'Null': return 32;
+    case 'Boolean': return 88 + block(n / 8) + nulls;
+    case 'Utf8': case 'Binary': return 120 + room(n + 1) * 4 + doubled(textBytes(v), 1024) + nulls;
+    case 'LargeUtf8': case 'LargeBinary': return 120 + room(n + 1) * 8 + doubled(textBytes(v), 1024) + nulls;
+    case 'Utf8View': case 'BinaryView': { const long = textBytes(v, 12); return 112 + room(n) * 16 + (long === 0 ? 0 : doubled(long, 16384)) + nulls; }
+    case 'FixedSizeBinary': return 96 + n * t.size + nulls;
+    case 'Dictionary': return v.dict === null ? 96 : 96 + room(n) * (widthOf(t.key) ?? 4) + 64 + arrowSize(v.dict) + nulls;
+    case 'List': case 'Map': return 112 + room(n + 1) * 4 + inner() + nulls;
+    default: return 112 + inner() + nulls;
+  }
+}

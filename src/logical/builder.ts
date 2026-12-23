@@ -74,7 +74,8 @@ export const normalizeSorts = (ks: readonly SortKey[], p: LogicalPlan): SortKey[
 // ---- wildcards ----
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const rank = (r: TableRef | null): number => (r === null ? 0 : r.catalog !== null ? 3 : r.schema !== null ? 2 : 1);
-const compareColumns = (a: ColumnExpr, b: ColumnExpr): number => rank(a.relation) - rank(b.relation) || cmp(String(a.relation), String(b.relation)) || cmp(a.name, b.name);
+/** Order of columns: by table (names with fewer parts first), then by name. */
+export const compareColumns = (a: ColumnExpr, b: ColumnExpr): number => rank(a.relation) - rank(b.relation) || cmp(String(a.relation), String(b.relation)) || cmp(a.name, b.name);
 function duplicatedByUsing(p: LogicalPlan): Set<string> {
   const out = new Set<string>(), cols = columnsIn(p.schema);
   for (const u of usingColumns(p)) {

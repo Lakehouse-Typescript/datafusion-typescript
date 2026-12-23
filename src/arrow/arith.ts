@@ -32,6 +32,7 @@ function kernel(expr: string, checked: boolean, a: ArrayLike<number> | number, b
 }
 const FN: Record<string, (a: number, b: number, p: number, q: number) => number> = {
   'a+b': (a, b) => a + b, 'a-b': (a, b) => a - b, 'a*b': (a, b) => a * b, 'a/b': (a, b) => a / b, 'a%b': (a, b) => a % b,
+  'a*b+0': (a, b) => a * b + 0, 'a%b+0': (a, b) => a % b + 0, 'Math.trunc(a/b)+0': (a, b) => Math.trunc(a / b) + 0,
   'Math.imul(a,b)': (a, b) => Math.imul(a, b), 'Math.trunc(a/b)': (a, b) => Math.trunc(a / b),
   'a*p+b*q': (a, b, p, q) => a * p + b * q, 'a*p-b*q': (a, b, p, q) => a * p - b * q, 'Math.trunc(a*p/(b*q))': (a, b, p, q) => Math.trunc((a * p) / (b * q)),
 };
@@ -61,8 +62,8 @@ function hasZeroDivisor(r: Datum, valid: Uint8Array | null, n: number): boolean 
 /** Evaluates `l op r`. Both operands must already have types that `arithmeticType` accepts. */
 export function arith(op: ArithOp, l: Datum, r: Datum, n: number, checked = false): Datum {
   if (l instanceof Scalar && r instanceof Scalar) {
-    const v = arith(op, l.toVector(1), r, 1, checked) as Vector;
-    return Scalar.fromVector(v, 0);
+    const v = arith(op, l.toVector(1), r, 1, checked);
+    return v instanceof Scalar ? v : Scalar.fromVector(v, 0);
   }
   if (l instanceof Vector && l.codes !== null) {
     if (r instanceof Scalar && l.dict!.length < l.length && !r.isNull && op !== '/' && op !== '%') return overDict(l, (d) => arith(op, d, r, d.length, checked));
@@ -131,7 +132,7 @@ function intArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, valid
   const lb = l instanceof Scalar ? typeof l.value === 'bigint' : isBig(l.data), rb = r instanceof Scalar ? typeof r.value === 'bigint' : isBig(r.data);
   if (!lb && !rb) {
     const out = new Float64Array(n);
-    const bad = run(op === '+' ? 'a+b' : op === '-' ? 'a-b' : op === '*' ? 'a*b' : op === '/' ? 'Math.trunc(a/b)' : 'a%b', op !== '/' && op !== '%', num(l), num(r), out, n);
+    const bad = run(op === '+' ? 'a+b' : op === '-' ? 'a-b' : op === '*' ? 'a*b+0' : op === '/' ? 'Math.trunc(a/b)+0' : 'a%b+0', op !== '/' && op !== '%', num(l), num(r), out, n);
     let neg = false;
     if (unsigned && op === '-') for (let i = 0; i < n; i++) if (out[i]! < 0) { neg = true; break; }
     if (!bad && !neg) return new Vector(t, n, out, valid);
@@ -174,8 +175,8 @@ function decimalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DecimalType
     const out = new Float64Array(n);
     const same = p === 0 && q === 0;
     let bad: number;
-    if (op === '*') bad = run('a*b', true, num(l), num(r), out, n);
-    else if (op === '%') bad = same ? run('a%b', false, num(l), num(r), out, n) : 1;
+    if (op === '*') bad = run('a*b+0', true, num(l), num(r), out, n);
+    else if (op === '%') bad = same ? run('a%b+0', false, num(l), num(r), out, n) : 1;
     else bad = same ? run(op === '+' ? 'a+b' : 'a-b', true, num(l), num(r), out, n) : run(op === '+' ? 'a*p+b*q' : 'a*p-b*q', true, num(l), num(r), out, n, pow10n(p), pow10n(q));
     if (!bad && !same && op !== '*') {
       // The scaled operands themselves must have stayed exact.
@@ -357,9 +358,13 @@ function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, 
   throw internalErr(`no arithmetic for ${typeToString(lt)} ${op} ${typeToString(rt)}`);
 }
 
-/** Arithmetic negation. */
+/** Arithmetic negation. The least integer has no opposite: it stays the same in a column, and is an error as a single value. */
 export function negate(v: Datum): Datum {
-  if (v instanceof Scalar) return v.isNull ? v : Scalar.fromVector(negate(v.toVector(1)) as Vector, 0);
+  if (v instanceof Scalar) {
+    if (v.isNull) return v;
+    if (isInteger(v.type) && (v.value === I64_MIN || v.value === -(2 ** (intWidth(v.type) - 1)))) throw arrowErr(`Arithmetic overflow: Overflow happened on: - ${String(v.value)}`);
+    return Scalar.fromVector(negate(v.toVector(1)) as Vector, 0);
+  }
   if (v.codes !== null) return overDict(v, negate);
   const t = v.type, n = v.length;
   if (t.kind === 'Null') return v;
@@ -368,7 +373,7 @@ export function negate(v: Datum): Datum {
   if (s === 'wide') {
     if (isBig(v.data)) {
       const d = v.data, out = allocBig(t, n);
-      for (let i = 0; i < n; i++) { const x = d[i]!; if (x === I64_MIN && !isDecimal(t)) throw overflow('- ' + x.toString(), '', ''); out[i] = -x; }
+      for (let i = 0; i < n; i++) { const x = d[i]!; out[i] = x === I64_MIN && !isDecimal(t) ? x : -x; }
       return new Vector(t, n, out, v.validity);
     }
     const d = v.data as Float64Array, out = new Float64Array(n);
@@ -376,18 +381,14 @@ export function negate(v: Datum): Datum {
     return new Vector(t, n, out, v.validity);
   }
   const d = v.data as NumData, out = allocNum(s, n);
-  if (isFloat(t)) for (let i = 0; i < n; i++) out[i] = -d[i]!;
-  else {
-    const lo = -(2 ** (intWidth(t) - 1));
-    for (let i = 0; i < n; i++) { if (d[i] === lo && v.isValid(i)) throw arrowErr(`Arithmetic overflow: Overflow happened on: - ${lo}`); out[i] = -d[i]!; }
-  }
+  for (let i = 0; i < n; i++) out[i] = -d[i]!;
   return new Vector(t, n, out, v.validity);
 }
 
 /** Bitwise operators on integers of one type. */
 export function bitwise(op: '&' | '|' | '^' | '>>' | '<<', l: Datum, r: Datum, n: number): Datum {
-  if (l instanceof Scalar && r instanceof Scalar) return Scalar.fromVector(bitwise(op, l.toVector(1), r, 1) as Vector, 0);
   if ((l instanceof Scalar && l.isNull) || (r instanceof Scalar && r.isNull)) return Scalar.null(l.type.kind === 'Null' ? r.type : l.type);
+  if (l instanceof Scalar && r instanceof Scalar) return Scalar.fromVector(bitwise(op, l.toVector(1), r, 1) as Vector, 0);
   if (l instanceof Vector) l = l.plain();
   if (r instanceof Vector) r = r.plain();
   const t = l.type, valid = validityOf(l, r), bits = intWidth(t), unsigned = t.kind.startsWith('U');

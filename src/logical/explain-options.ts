@@ -13,14 +13,15 @@ export function metricLevel(s: string): 'summary' | 'dev' {
   return l;
 }
 export const METRIC_CATEGORIES = ['rows', 'bytes', 'timing', 'uncategorized'] as const;
+export type MetricCategory = (typeof METRIC_CATEGORIES)[number];
 /** Metric categories to show; null means all of them. */
-export function metricCategories(s: string): readonly string[] | null {
+export function metricCategories(s: string): readonly MetricCategory[] | null {
   const l = s.trim().toLowerCase();
   if (l === 'all') return null;
   if (l === 'none') return [];
   return [...new Set(l.split(',').map((p) => {
     const c = p.trim();
     if (!(METRIC_CATEGORIES as readonly string[]).includes(c)) throw configErr(`Invalid metric category '${c}'. Expected 'rows', 'bytes', 'timing', or 'uncategorized'.`);
-    return c;
+    return c as MetricCategory;
   }))];
 }
