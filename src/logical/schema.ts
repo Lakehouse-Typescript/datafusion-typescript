@@ -82,6 +82,12 @@ export class DFSchema {
   field(i: number): Field { return this.fields[i]!.field; }
   withDeps(deps: readonly FunctionalDependency[]): DFSchema { return new DFSchema(this.fields, this.metadata, deps); }
   requalify(q: TableRef | null): DFSchema { return new DFSchema(this.fields.map((f) => ({ qualifier: q, field: f.field })), this.metadata, this.deps); }
+  /** Adds the fields of another schema that are not here yet. */
+  merge(o: DFSchema): DFSchema {
+    if (o.length === 0) return this;
+    const more = o.fields.filter(({ qualifier: q, field: f }) => !(q === null ? this.lookup(f.name).length > 0 : this.lookup(f.name).some((i) => { const x = this.fields[i]!; return q.equals(x.qualifier) && x.field.equals(f); })));
+    return more.length === 0 ? this : new DFSchema([...this.fields, ...more], { ...this.metadata, ...o.metadata }, this.deps);
+  }
   join(o: DFSchema): DFSchema { return new DFSchema([...this.fields, ...o.fields], { ...this.metadata, ...o.metadata }); }
 
   private lookup(name: string): number[] {

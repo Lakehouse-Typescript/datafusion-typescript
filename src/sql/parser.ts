@@ -34,7 +34,7 @@ const KW_PREC: Record<string, number> = {
   SIMILAR: PREC.like, MEMBER: PREC.like, OPERATOR: PREC.between, DIV: PREC.mul,
 };
 const NO_ADDITIONS: WildcardAdditions = { ilike: null, exclude: null, except: null, replace: null, rename: null };
-const EMPTY_SELECT: Select = { k: 'select', distinct: 'none', top: false, items: [], into: null, from: [], where: null, groupBy: [], groupByModifiers: [], having: null, windows: [], qualify: null, unsupported: [], fromOnly: false };
+const EMPTY_SELECT: Select = { k: 'select', distinct: 'none', top: false, items: [], into: null, from: [], where: null, groupBy: [], groupByModifiers: [], having: null, windows: [], qualify: null, distributeBy: [], unsupported: [], fromOnly: false };
 const bodyOnly = (body: SetExpr): Query => ({ k: 'fullQuery', recursive: false, ctes: [], body, orderBy: null, limit: null, offset: null, limitBy: [], fetch: null, pipes: [], unsupported: [] });
 const isQuery = (s: TableFactor): boolean => s.k === 'nested';
 
@@ -825,14 +825,14 @@ export class Parser {
       if (this.isKw('GROUPING') && this.isKw('SETS', 1)) { this.pos += 2; this.balanced(); groupByModifiers.push('GROUPING SETS'); }
     }
     if (this.kws('CLUSTER', 'BY')) { this.commaList(() => this.expr()); unsupported.push('CLUSTER BY'); }
-    if (this.kws('DISTRIBUTE', 'BY')) { this.commaList(() => this.expr()); unsupported.push('DISTRIBUTE BY'); }
+    const distributeBy = this.kws('DISTRIBUTE', 'BY') ? this.commaList(() => this.expr()) : [];
     if (this.kws('SORT', 'BY')) { this.commaList(() => this.orderKey()); unsupported.push('SORT BY'); }
     const having = this.kw('HAVING') ? this.expr() : null;
     let windows: Select['windows'] = [], qualify: SqlExpr | null = null;
     const named = (): Select['windows'] => this.commaList(() => { const name = this.ident(); this.expectKw('AS'); return { name, spec: this.op('(') ? this.windowSpec() : this.ident() }; });
     if (this.kw('WINDOW')) { windows = named(); if (this.kw('QUALIFY')) qualify = this.expr(); }
     else if (this.kw('QUALIFY')) { qualify = this.expr(); if (this.kw('WINDOW')) windows = named(); }
-    return { k: 'select', distinct, top, items, into, from, where, groupBy, groupByModifiers, having, windows, qualify, unsupported, fromOnly: false };
+    return { k: 'select', distinct, top, items, into, from, where, groupBy, groupByModifiers, having, windows, qualify, distributeBy, unsupported, fromOnly: false };
   }
   private top(): void { if (this.isOp('(')) this.parens(() => this.expr()); else this.uint(); this.kw('PERCENT'); this.kws('WITH', 'TIES'); }
   private tupleOrOne(): SqlExpr[] {

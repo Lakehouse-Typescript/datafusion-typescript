@@ -774,7 +774,9 @@ export class Show extends PlanBase {
 // ---- unnest ----
 /** Unnest `input` to `depth` levels under the name `output`. */
 export interface Recursion { readonly input: ColumnExpr; readonly output: ColumnExpr; readonly depth: number }
-export interface UnnestOptions { readonly preserveNulls: boolean; readonly recursions: readonly Recursion[] }
+/** What becomes of a row whose list is null (or empty): no output, one null row for nulls only, or one null row for both. */
+export type UnnestNulls = 'drop' | 'preserve' | 'expandEmpty';
+export interface UnnestOptions { readonly nulls: UnnestNulls; readonly recursions: readonly Recursion[] }
 export interface ListColumn { readonly index: number; readonly name: string; readonly depth: number }
 export class Unnest extends PlanBase {
   readonly kind = 'unnest';
@@ -786,7 +788,7 @@ export class Unnest extends PlanBase {
   readonly origin: readonly number[];
   readonly options: UnnestOptions;
   readonly schema: DFSchema;
-  constructor(input: LogicalPlan, columns: readonly ColumnExpr[], options: UnnestOptions = { preserveNulls: true, recursions: [] }) {
+  constructor(input: LogicalPlan, columns: readonly ColumnExpr[], options: UnnestOptions = { nulls: 'preserve', recursions: [] }) {
     super();
     if (columns.length === 0) throw planErr('unnest plan requires at least 1 column to unnest');
     const s = input.schema, lists: ListColumn[] = [], structs: number[] = [], origin: number[] = [], fields: QualifiedField[] = [], at = new Map(columns.map((c) => [s.indexOf(c.relation, c.name), c]));
@@ -814,7 +816,7 @@ export class Unnest extends PlanBase {
   }
   inputs(): readonly LogicalPlan[] { return [this.input]; }
   override expressions(): readonly Expr[] { return this.columns; }
-  protected override identity(): string { return `${this.options.preserveNulls}${this.lists.map((l) => `${lit(l.name)}${l.depth}`).join()}`; }
+  protected override identity(): string { return `${this.options.nulls}${this.lists.map((l) => `${lit(l.name)}${l.depth}`).join()}`; }
   rebuild(e: readonly Expr[], i: readonly LogicalPlan[]): Unnest { return new Unnest(i[0]!, e as readonly ColumnExpr[], this.options); }
   label(): string {
     const names = this.input.schema.qualifiedNames();

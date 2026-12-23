@@ -137,6 +137,7 @@ export interface Select {
   readonly having: SqlExpr | null;
   readonly windows: readonly { readonly name: Ident; readonly spec: WindowSpec | Ident }[];
   readonly qualify: SqlExpr | null;
+  readonly distributeBy: readonly SqlExpr[];
   /** Clauses that parse but cannot be planned. */
   readonly unsupported: readonly string[];
   /** `FROM t` with no SELECT. */
