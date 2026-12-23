@@ -59,9 +59,10 @@ export class ProjectionExec extends ExecutionPlan {
     const r = this.input.sortedBy(keys.map((k) => k.withExpr(mapUp(k.expr, (x) => (x.kind === 'column' ? this.exprs[x.index]!.expr : x)))));
     return r === null ? null : { plan: this.rebuild([r.plan]), exact: r.exact };
   }
-  protected async *run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
+  protected run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> { return this.over(this.input.execute(partition, ctx), partition, ctx); }
+  private async *over(input: AsyncIterable<RecordBatch>, partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const { exprs, out } = this, metrics = ctx.analyze ? ctx.metrics(this) : null, times = metrics === null ? null : exprs.map((_, i) => metrics.time(`expr_${i}_eval_time`, partition));
-    for await (const b of this.input.execute(partition, ctx)) yield projectBatch(exprs, out, b, times);
+    for await (const b of input) yield projectBatch(exprs, out, b, times);
   }
 }
 /** The same projection over another input. */

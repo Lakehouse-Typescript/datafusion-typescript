@@ -8,7 +8,7 @@ import { I64_MAX, I64_MIN, MAX_SAFE, pow10 } from '../../util/num.ts';
 import { arrayAgg } from '../aggregate/collect.ts';
 import { avg as standardAvg } from '../aggregate/numeric.ts';
 import { counts, doc, doubles, fit, whereNonZero } from '../aggregate/state.ts';
-import { byGroup, explode } from '../aggregate/wrap.ts';
+import { byGroup, explode } from '../aggregate/lists.ts';
 import { implicitly, native, sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 

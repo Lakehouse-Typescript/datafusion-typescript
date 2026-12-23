@@ -12,6 +12,7 @@ import { arrowErr, execErr, internalErr, notImpl, planErr } from '../util/errors
 import { I64_MIN, rustFloat } from '../util/num.ts';
 import { IntervalValue, NS_PER_DAY, addMonthsToDays, formatDate } from '../util/time.ts';
 import { cls, perKey } from '../util/specialize.ts';
+import { order as extremeOrder } from './aggregate/minmax.ts';
 import { arrayMathFunctions, bothValid, countAll, kernel, lists, section, type Lists } from './array-math.ts';
 import { reader } from './kernels.ts';
 import { exactly, implicitly, native, sig, signature, type Signature, type TypeSignature } from './signature.ts';
@@ -561,12 +562,13 @@ const popped = (first: number, last: number) => (l: Lists, t: DataType): Vector 
 const noPop = (name: string) => (t: DataType): Error => execErr(`${name} does not support type: ${typeToString(t)}`);
 
 const arrayAnyValue = fn('array_any_value', ['list_any_value'], array('array'), 'Returns the first non-null element in the array. Returns NULL if the array is empty or NULL.', 'array_any_value(array)', {
+  // Run-end encoded elements have no nulls of their own, so the first one is taken like in the original.
   returnType({ types: [t] }) {
     if (!isPlainList(t!) && t!.kind !== 'FixedSizeList') throw planErr('array_any_value can only accept List, LargeList or FixedSizeList as the argument');
     return t!.item.type;
   },
   invoke: kernel(([a], n) => {
-    const l = lists(a!, n), ok = l.child.validBytes(), idx = new Int32Array(n);
+    const l = lists(a!, n), ok = l.child.type.kind === 'RunEndEncoded' ? null : l.child.validBytes(), idx = new Int32Array(n);
     for (let i = 0; i < n; i++) { let p = l.start[i]!; const e = l.end[i]!; if (ok !== null) while (p < e && ok[p] === 0) p++; idx[i] = p < e ? p : -1; }
     return l.child.take(idx, true);
   }),
@@ -588,10 +590,10 @@ function extreme(name: string, aliases: readonly string[], description: string, 
       const l = lists(a!, n), c = l.child.plain(), idx = new Int32Array(n), ok = c.validBytes(), t = c.type, s = storageOf(t);
       if (!isFloat(t) && s !== 'str' && !isNested(t) && s !== 'bin' && s !== 'interval') bestLoop(cls(c.data))(c.data as NumData, ok, l.start, l.end, max, idx);
       else {
-        const order = nestedOrder(c, max, max);
+        const sign = max ? -1 : 1, before = isNested(t) ? (a: number, b: number): number => sign * extremeOrder(t, c.get(a), c.get(b)) : nestedOrder(c, max, max);
         for (let i = 0; i < n; i++) {
           let best = -1;
-          for (let p = l.start[i]!, e = l.end[i]!; p < e; p++) if ((ok === null || ok[p] === 1) && (best < 0 || order(p, best) < 0)) best = p;
+          for (let p = l.start[i]!, e = l.end[i]!; p < e; p++) if ((ok === null || ok[p] === 1) && (best < 0 || before(p, best) < 0)) best = p;
           idx[i] = best;
         }
       }

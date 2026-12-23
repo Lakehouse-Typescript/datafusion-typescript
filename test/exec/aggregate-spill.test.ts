@@ -95,6 +95,15 @@ test('input that is sorted by the first key goes to disk if one of its values ha
   ctx.end();
   assert.deepEqual([left(), readdirSync(folder)], [{ memory: 0, files: 0, bytes: 0 }, []]);
 });
+test('all partitions have their empty tables before one of them can take all memory', async () => {
+  const { ctx, left } = context({ 'runtime.memory_limit': '20K', 'runtime.temp_directory': folder }), p = await grouping(feed(S, [0, 1, 2].map(() => () => scattered(1))).plan), sizes: number[] = [];
+  for (let i = 0; i < 3; i++) { p.execute(i, ctx); sizes.push(left().memory); }
+  assert.ok(sizes[0]! > 0);
+  assert.deepEqual(sizes, [1, 2, 3].map((n) => n * sizes[0]!));
+  await assert.rejects(collect(p.execute(2, context({ 'runtime.memory_limit': '1K' }).ctx)), /Failed to allocate additional 5\.4 KB for SingleHashAggregateStream\[2\]/);
+  ctx.end();
+  assert.equal(left().memory, 0);
+});
 test('a limit that suffices writes nothing', async () => {
   for (const order of [null, keysOf(S, '0')]) {
     const batches = function* (): Iterable<RecordBatch> { for (let i = 0; i < 40; i++) yield batchOf(S, [Array.from({ length: 100 }, (_, k) => BigInt(i * 10 + Math.floor(k / 10))), Array.from({ length: 100 }, () => 1n)]); };

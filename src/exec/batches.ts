@@ -108,11 +108,12 @@ export async function* mergePartitions(p: ExecutionPlan, ctx: TaskContext): Asyn
   const n = p.partitioning.count;
   if (n === 1) { yield* p.execute(0, ctx); return; }
   mixPartitions(p, ctx);
-  const ch = new Channel<RecordBatch>(n);
+  // All partitions get what they reserve before the first one runs.
+  const ch = new Channel<RecordBatch>(n), all = Array.from({ length: n }, (_, i) => p.execute(i, ctx));
   let open = n;
-  for (let i = 0; i < n; i++) {
+  for (const rows of all) {
     void (async () => {
-      try { for await (const b of p.execute(i, ctx)) if (!(await ch.send(b))) return; } catch (e) { ch.fail(e); return; }
+      try { for await (const b of rows) if (!(await ch.send(b))) return; } catch (e) { ch.fail(e); return; }
       if (--open === 0) ch.close();
     })();
   }

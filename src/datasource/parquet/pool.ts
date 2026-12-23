@@ -92,21 +92,18 @@ class TextPool {
   private arrange(page: number, store: number, places: number): boolean {
     const { kernels: k, size: old } = this, was = HEAD + old.page, table = was + old.store;
     page = align(page); store = align(store);
-    const to = HEAD + page, next = to + store;
-    if (store > MOST_BYTES || !k!.room(next + places * PLACE)) return false;
+    const to = HEAD + page, next = to + store, end = next + places * PLACE, held = old.page === 0 ? 0 : old.places * PLACE;
+    // The old table waits behind the new one.
+    if (store > MOST_BYTES || !k!.room(end + held)) return false;
     const { u8, i32 } = k!.heap;
-    if (old.page === 0) i32[1] = to;
+    if (held === 0) i32[1] = to;
     else {
-      const slots = i32.slice(table >> 2, (table + old.places * PLACE) >> 2), used = i32[1]! - was, by = to - was;
+      const used = i32[1]! - was;
+      u8.copyWithin(end, table, table + held);
       u8.copyWithin(to, was, was + used);
       i32[1] = to + used;
-      i32.fill(0, next >> 2, (next + places * PLACE) >> 2);
-      for (let i = 0; i < slots.length; i += 4) {
-        if (slots[i] === 0) continue;
-        let at = slots[i + 1]! & (places - 1);
-        while (i32[(next >> 2) + at * 4] !== 0) at = (at + 1) & (places - 1);
-        i32.set([slots[i]!, slots[i + 1]!, slots[i + 2]! + by, slots[i + 3]!], (next >> 2) + at * 4);
-      }
+      u8.fill(0, next, end);
+      k!.run.rehash(end, old.places, next, places, to - was);
     }
     this.size = { page, store, places };
     return true;

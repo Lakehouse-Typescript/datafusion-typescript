@@ -58,30 +58,27 @@ function hashLong(lo: number, hi: number): number {
 /** Ids of 64-bit integers that doubles cannot hold. */
 class LongTable {
   private size = 0;
-  /** Low half, high half and id of each number. */
-  private items = new Int32Array(48);
-  private slots = new Int32Array(32);
+  /** Four numbers for each place: id + 1, low half, high half, and nothing. */
+  private slots = new Int32Array(64);
   /** The id of a number. New ones get `fresh`, unless that is -1. */
   id(lo: number, hi: number, fresh: number): number {
-    const { items, slots } = this, mask = slots.length - 1;
-    let h = hashLong(lo, hi) & mask, s: number;
-    while ((s = slots[h]!) !== 0) {
-      if (items[3 * s - 3] === lo && items[3 * s - 2] === hi) return items[3 * s - 1]!;
-      h = (h + 1) & mask;
-    }
+    const { slots } = this, mask = slots.length - 4;
+    let h = (hashLong(lo, hi) << 2) & mask, s: number;
+    for (; (s = slots[h]!) !== 0; h = (h + 4) & mask) if (slots[h + 1] === lo && slots[h + 2] === hi) return s - 1;
     if (fresh < 0) return -1;
-    slots[h] = this.size + 1;
-    this.push(lo, hi, fresh);
+    slots[h] = fresh + 1; slots[h + 1] = lo; slots[h + 2] = hi;
+    if (++this.size * 8 > slots.length) this.grow();
     return fresh;
   }
-  private push(lo: number, hi: number, id: number): void {
-    const at = 3 * this.size++;
-    if (at === this.items.length) { const more = new Int32Array(at * 2); more.set(this.items); this.items = more; }
-    const { items } = this;
-    items[at] = lo; items[at + 1] = hi; items[at + 2] = id;
-    if (this.size * 2 <= this.slots.length) return;
-    const slots = (this.slots = new Int32Array(this.slots.length * 4)), mask = slots.length - 1;
-    for (let j = 0; j < this.size; j++) { let h = hashLong(items[3 * j]!, items[3 * j + 1]!) & mask; while (slots[h] !== 0) h = (h + 1) & mask; slots[h] = j + 1; }
+  private grow(): void {
+    const old = this.slots, slots = (this.slots = new Int32Array(old.length * (old.length < 1 << 22 ? 4 : 2))), mask = slots.length - 4;
+    for (let i = 0; i < old.length; i += 4) {
+      if (old[i] === 0) continue;
+      const lo = old[i + 1]!, hi = old[i + 2]!;
+      let h = (hashLong(lo, hi) << 2) & mask;
+      while (slots[h] !== 0) h = (h + 4) & mask;
+      slots[h] = old[i]!; slots[h + 1] = lo; slots[h + 2] = hi;
+    }
   }
 }
 
@@ -406,6 +403,8 @@ class TupleTable {
   private rows = new Int32Array(0);
   private hashes = new Int32Array(0);
   constructor(width: number) { this.width = width; this.items = new Int32Array(64 * width); }
+  /** The same rows with the same ids. */
+  static of({ a, b, size }: PairTable): TupleTable { const t = new TupleTable(2); for (let i = 0; i < size; i += 8192) { const n = Math.min(8192, size - i); t.ids([a.subarray(i, i + n), b.subarray(i, i + n)], n, true); } return t; }
   ids(cols: readonly Int32Array[], n: number, insert: boolean): Int32Array {
     const { width } = this, out = new Int32Array(n);
     if (this.hashes.length < n) { this.hashes = new Int32Array(n); this.rows = new Int32Array(n * width); }
@@ -457,12 +456,13 @@ class TupleTable {
   }
 }
 
+const MANY = 1 << 18;
 /** Numbers distinct rows of one or more key columns. Rows are equal when every column is, with null equal to null. */
 export class KeyTable {
   private readonly cols: ColumnTable[];
   /** Tells the rows apart when there are two columns, or more. */
-  private readonly pairs: PairTable | null;
-  private readonly tuples: TupleTable | null;
+  private pairs: PairTable | null;
+  private tuples: TupleTable | null;
   private readonly types: readonly DataType[];
   private rows = 0;
   /**
@@ -479,6 +479,8 @@ export class KeyTable {
   private run(vs: readonly Vector[], n: number, insert: boolean): Int32Array {
     if (vs.length === 0) { if (insert) this.rows += n; return new Int32Array(n); }
     const ids = vs.map((v, k) => this.cols[k]!.ids(v, insert));
+    // Places of half the size pay off when there are many.
+    if (this.pairs !== null && this.pairs.size > MANY) { this.tuples = TupleTable.of(this.pairs); this.pairs = null; }
     return this.pairs !== null ? this.pairs.ids(ids[0]!, ids[1]!, insert) : this.tuples !== null ? this.tuples.ids(ids, n, insert) : ids[0]!;
   }
   /** The id of each row's key, adding keys not seen before. */

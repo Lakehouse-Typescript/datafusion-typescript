@@ -49,6 +49,8 @@ export const isLeap = (y: number): boolean => (y % 4 === 0 && y % 100 !== 0) || 
 const MDAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 export const daysInMonth = (y: number, m: number): number => (m === 2 && isLeap(y) ? 29 : MDAYS[m - 1]!);
 export function validYmd(y: number, m: number, d: number): boolean { return m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m); }
+/** The first and the last day that the original's calendar knows. */
+export const MIN_DAY = -96_465_292, MAX_DAY = 95_026_236;
 /** Adds months, clamping the day to the target month's length. */
 export function addMonthsToDays(days: number, months: number): number {
   const c = civilFromDays(days);

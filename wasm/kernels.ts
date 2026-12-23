@@ -174,3 +174,16 @@ export function texts(starts: usize, ends: usize, i: i32, n: i32, out: usize, ta
   store<u32>(state, <u32>used, 4);
   return n;
 }
+
+/** Moves the places in use of a table for `texts` to another one, which is empty, for a store that has moved by `by`. */
+export function rehash(from: usize, places: u32, to: usize, room: u32, by: u32): void {
+  const mask = room - 1;
+  for (const end = from + (<usize>places << 4); from < end; from += 16) {
+    const id = load<u32>(from);
+    if (id == 0) continue;
+    const h = load<u32>(from, 4);
+    let place = h & mask, slot = to + (<usize>place << 4);
+    while (load<u32>(slot) != 0) { place = (place + 1) & mask; slot = to + (<usize>place << 4); }
+    store<u32>(slot, id); store<u32>(slot, h, 4); store<u32>(slot, load<u32>(from, 8) + by, 8); store<u32>(slot, load<u32>(from, 12), 12);
+  }
+}

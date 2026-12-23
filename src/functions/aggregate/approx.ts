@@ -163,6 +163,11 @@ const isSmall = (t: DataType): boolean => t.kind === 'Boolean' || t.kind === 'In
 
 /** A column of nulls has no distinct values. */
 const none: Accumulator = { update() {}, evaluate: (n) => counts(new Float64Array(n), n), state: (n) => [Vector.nulls(D.Null, n)], merge() {} };
+/** For types that cannot be counted. Like the original, it says so when the first group turns up. */
+function refused(t: DataType): Accumulator {
+  const fail = (n = 1): void => { if (n > 0) throw notImpl(`Support for 'approx_distinct' for data type ${typeToString(t)} is not implemented`); };
+  return { update: () => fail(), merge: () => fail(), evaluate: (n) => { fail(n); return counts(new Float64Array(0), 0); }, state: (n) => { fail(n); return [Vector.empty(D.Binary)]; } };
+}
 
 export const approxDistinct: AggregateFunction = {
   name: 'approx_distinct',
@@ -173,7 +178,7 @@ export const approxDistinct: AggregateFunction = {
     const t = a.argTypes[0]!, kind = storageOf(valueType(t));
     if (t.kind === 'Null') return none;
     if (isSmall(t)) return new SmallDistinct(t);
-    if (kind === 'f16' || kind === 'f32' || kind === 'f64') throw notImpl(`Support for 'approx_distinct' for data type ${typeToString(t)} is not implemented`);
+    if (kind === 'f16' || kind === 'f32' || kind === 'f64') return refused(t);
     return new Sketches();
   },
   stateTypes: (a) => [a.argTypes[0]!.kind === 'Null' ? D.Null : isSmall(a.argTypes[0]!) ? D.List(a.argTypes[0]!) : D.Binary],

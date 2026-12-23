@@ -2,7 +2,7 @@
 import { concat, Vector } from '../arrow/vector.ts';
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { DataType, Schema } from '../arrow/datatype.ts';
-import { KeyTable } from '../arrow/intern.ts';
+import { KeyTable, withoutNegZero } from '../arrow/intern.ts';
 import { GrowingBytes, room, tableBytes, widthOf } from '../arrow/size.ts';
 import { runMarks } from '../arrow/runs.ts';
 import type { PhysicalExpr } from '../physical/expr.ts';
@@ -127,7 +127,7 @@ export class RunTracker {
     return marks;
   }
   /** Row at which the last run of a batch begins, or -1 if it is part of a run that began earlier. */
-  lastStart(b: RecordBatch): number { return this.marks(this.exprs.map((e) => e.column(b)), b.numRows).lastIndexOf(1); }
+  lastStart(b: RecordBatch): number { return this.marks(this.exprs.map((e) => withoutNegZero(e.column(b))), b.numRows).lastIndexOf(1); }
 }
 /** For rows that arrive with those of each group next to each other. */
 export class RunKeys implements GroupKeys {
@@ -141,7 +141,7 @@ export class RunKeys implements GroupKeys {
   private rows = 0;
   constructor(exprs: readonly PhysicalExpr[], input: Schema) { this.exprs = exprs; this.types = exprs.map((e) => e.typeOf(input)); this.parts = exprs.map(() => []); this.bytes = exprs.map(() => new GrowingBytes()); }
   add(b: RecordBatch): readonly Int32Array[] {
-    const n = b.numRows, cols = this.exprs.map((e) => e.column(b)), marks = this.tracker.marks(cols, n), groups = new Int32Array(n), starts = new Int32Array(n);
+    const n = b.numRows, cols = this.exprs.map((e) => withoutNegZero(e.column(b))), marks = this.tracker.marks(cols, n), groups = new Int32Array(n), starts = new Int32Array(n);
     if (n > this.rows) this.rows = n;
     let k = 0, { size } = this;
     for (let i = 0; i < n; i++) { if (marks[i] === 1) { starts[k++] = i; size++; } groups[i] = size - 1; }

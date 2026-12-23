@@ -10,7 +10,7 @@ import { room, widthOf } from '../../arrow/size.ts';
 import { ObjectBytes, doc, fit, fitWith, fromDoubles, whereNonZero } from './state.ts';
 
 /** Orders values the way MIN and MAX do: -0.0 before 0.0, NaN last, nulls last inside lists and ignored inside structs. */
-function order(t: DataType, a: Raw, b: Raw): number {
+export function order(t: DataType, a: Raw, b: Raw): number {
   if (a === 0 && b === 0) return Object.is(a, b) ? 0 : Object.is(a, -0) ? -1 : 1;
   if (a instanceof Vector) {
     const v = b as Vector, n = Math.min(a.length, v.length);

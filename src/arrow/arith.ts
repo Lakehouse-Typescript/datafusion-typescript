@@ -3,7 +3,7 @@ import { Vector, Scalar, type Datum, type BigData, type WideData, type NumData, 
 import { compile, cls } from '../util/specialize.ts';
 import { MAX_SAFE, I64_MAX, I64_MIN, f16round, norm, pow10, pow10n } from '../util/num.ts';
 import { arrowErr, internalErr } from '../util/errors.ts';
-import { IntervalValue, addMonthsToDays, getZone, localToOffset, floorDivBig, NS_PER_SEC, NS_PER_DAY } from '../util/time.ts';
+import { IntervalValue, MAX_DAY, MIN_DAY, addMonthsToDays, getZone, localToOffset, floorDivBig, NS_PER_SEC, NS_PER_DAY } from '../util/time.ts';
 import { arithmeticType, type Operator } from './coercion.ts';
 
 export type ArithOp = '+' | '-' | '*' | '/' | '%';
@@ -224,7 +224,7 @@ export function addInterval(tick: bigint, unit: TimeUnit, tz: string | null, iv:
   const move = (f: (day: number) => number): void => {
     const local = zone === null ? v : v + BigInt(zone.offsetAtUtc(Number(floorDivBig(v, perSec)))) * perSec;
     const day = floorDivBig(local, perDay), to = f(Number(day));
-    if (to > 95_026_236 || to < -96_465_292) throw outOfRange();
+    if (to > MAX_DAY || to < MIN_DAY) throw outOfRange();
     v = local + (BigInt(to) - day) * perDay;
     if (zone === null) return;
     const o = localToOffset(zone, Number(floorDivBig(v, perSec)), 'none');
@@ -233,7 +233,7 @@ export function addInterval(tick: bigint, unit: TimeUnit, tz: string | null, iv:
   };
   if (iv.months !== 0) move((d) => addMonthsToDays(d, iv.months));
   if (iv.days !== 0) move((d) => d + iv.days);
-  if (iv.nanos !== 0n) v += ns === 1n ? iv.nanos : iv.nanos / ns;
+  if (iv.nanos !== 0n) v += ns === 1n ? iv.nanos : floorDivBig(iv.nanos, ns);
   if (v > I64_MAX || v < I64_MIN) throw outOfRange();
   return v;
 }
@@ -304,28 +304,28 @@ function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, 
   if (lt.kind === 'Date32' && rt.kind === 'Date32') return mapWide(t, n, valid, (i) => (at(l, i) as number) - (at(r, i) as number));
   if (lt.kind === 'Date64' && rt.kind === 'Date64') return mapWide(t, n, valid, (i) => (BigInt(at(l, i) as number) - BigInt(at(r, i) as number)) / 86_400_000n);
   if (rt.kind === 'Interval') {
-    if (lt.kind === 'Date32') {
-      const out = new Int32Array(n);
+    if (lt.kind === 'Date32' || lt.kind === 'Date64') {
+      // Dates move by whole days: the time of day that a Date64 or an interval may have is dropped.
+      const ms = lt.kind === 'Date64' ? 86_400_000 : 1, out = ms === 1 ? new Int32Array(n) : new Float64Array(n);
       const one = r instanceof Scalar ? sgn(r.value as IntervalValue) : null;
-      const over = (d: number, x: IntervalValue): Error => arrowErr(`Compute error: Date arithmetic overflow: ${d} ${op} ${rt.kind === 'Interval' && rt.unit === 'YearMonth' ? `${x.months} months` : debugInterval(x)}`);
       for (let i = 0; i < n; i++) {
         if (valid !== null && valid[i] === 0) continue;
-        const d = at(l, i) as number, x = one ?? sgn(iv(i));
-        let v = x.months === 0 ? d : addMonthsToDays(d, x.months);
-        v += x.days;
-        if (x.nanos !== 0n) v += Number(sign === -1 && op === '-' ? x.nanos / NS_PER_DAY : x.nanos / NS_PER_DAY);
-        if (v > 95_026_236 || v < -96_465_292) throw over(d, op === '-' ? x.neg() : x);
-        out[i] = v;
+        const d = Math.trunc(Number(at(l, i)) / ms) + 0, x = one ?? sgn(iv(i));
+        const v = (x.months === 0 ? d : addMonthsToDays(d, x.months)) + x.days + (x.nanos === 0n ? 0 : Number(x.nanos / NS_PER_DAY));
+        if (d > MAX_DAY || d < MIN_DAY || v > MAX_DAY || v < MIN_DAY) {
+          const y = op === '-' ? x.neg() : x;
+          throw arrowErr(`Compute error: Date arithmetic overflow: ${String(at(l, i))} ${op} ${rt.unit === 'YearMonth' ? `${y.months} months` : debugInterval(y)}`);
+        }
+        out[i] = v * ms;
       }
       return new Vector(t, n, out, valid);
     }
-    if (lt.kind === 'Date64') return mapWide(t, n, valid, (i) => { const x = sgn(iv(i)); try { return addInterval(BigInt(at(l, i) as number), 'Millisecond', null, x); } catch { throw arrowErr(`Compute error: Date arithmetic overflow: ${String(at(l, i))} ${op} ${debugInterval(iv(i))}`); } });
     if (lt.kind === 'Timestamp') {
       const { unit, tz } = lt as TimestampType;
       if (r instanceof Scalar) {
         const x = sgn(r.value as IntervalValue);
         if (x.months === 0 && (x.days === 0 || tz === null)) {
-          const add = BigInt(x.days) * (NS_PER_DAY / TICK_NS[unit]) + x.nanos / TICK_NS[unit];
+          const add = BigInt(x.days) * (NS_PER_DAY / TICK_NS[unit]) + floorDivBig(x.nanos, TICK_NS[unit]);
           return mapWide(t, n, valid, (i) => { const v = at(l, i)!; const s = typeof v === 'number' && add < 4503599627370496n && add > -4503599627370496n && Math.abs(v) < 4503599627370496 ? v + Number(add) : BigInt(v as number) + add; if (typeof s === 'bigint' && (s > I64_MAX || s < I64_MIN)) throw outOfRange(); return s; });
         }
       }

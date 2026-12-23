@@ -9,6 +9,7 @@ interface Exports {
   longs(p: number, out: number, n: number): number;
   hybrid(p: number, end: number, width: number, out: number, n: number): number;
   slices(p: number, end: number, starts: number, ends: number, n: number): number;
+  rehash(from: number, places: number, to: number, room: number, by: number): void;
   texts(starts: number, ends: number, i: number, n: number, out: number, table: number, places: number, state: number, limit: number): number;
 }
 interface Memory { readonly buffer: ArrayBuffer; grow(pages: number): number }

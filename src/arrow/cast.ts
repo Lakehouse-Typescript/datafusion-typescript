@@ -14,15 +14,19 @@ const unsupported = (f: DataType, t: DataType): Error => arrowErr(`Invalid argum
 
 /** Converts every row through `f`; `undefined` marks a value that does not convert. */
 function each(v: Vector, t: DataType, opts: CastOptions, f: (x: Raw, i: number) => Raw | undefined, err: (x: Raw) => Error): Vector {
-  const n = v.length, out = new Array<Raw>(n);
-  for (let i = 0; i < n; i++) {
-    const x = v.get(i);
-    if (x === null) { out[i] = null; continue; }
-    let y: Raw | undefined;
-    if (opts.safe) { try { y = f(x, i); } catch (e) { if (!(e instanceof DataFusionError)) throw e; y = undefined; } } else y = f(x, i);
-    if (y === undefined) { if (!opts.safe) throw err(x); y = null; }
-    out[i] = y;
-  }
+  const n = v.length, out = new Array<Raw>(n), { safe } = opts, { stackTraceLimit } = Error;
+  // Nobody sees the errors of a safe cast, and collecting their stack traces would take most of its time.
+  if (safe) Error.stackTraceLimit = 0;
+  try {
+    for (let i = 0; i < n; i++) {
+      const x = v.get(i);
+      if (x === null) { out[i] = null; continue; }
+      let y: Raw | undefined;
+      if (safe) { try { y = f(x, i); } catch (e) { if (!(e instanceof DataFusionError)) throw e; y = undefined; } } else y = f(x, i);
+      if (y === undefined) { if (!safe) throw err(x); y = null; }
+      out[i] = y;
+    }
+  } finally { if (safe) Error.stackTraceLimit = stackTraceLimit; }
   return Vector.from(t, out);
 }
 
@@ -48,12 +52,21 @@ export function cast(d: Datum, t: DataType, opts: CastOptions = STRICT): Datum {
 
 /** Types whose values Arrow does not put into a new dictionary. */
 const UNPACKED: ReadonlySet<DataType['kind']> = new Set(['Null', 'Boolean', 'Duration', 'Interval', 'List', 'LargeList', 'ListView', 'LargeListView', 'FixedSizeList', 'Map', 'Union', 'Dictionary', 'RunEndEncoded']);
+const dictCasts = new WeakMap<Vector, { readonly to: DataType; readonly opts: CastOptions; readonly cast: Vector }>();
+/** Casts a dictionary, which many batches may share, only once. */
+function castDict(dict: Vector, to: DataType, opts: CastOptions): Vector {
+  const last = dictCasts.get(dict);
+  if (last !== undefined && last.opts.safe === opts.safe && last.opts.format === opts.format && typeEquals(last.to, to)) return last.cast;
+  const c = castVector(dict, to, opts);
+  dictCasts.set(dict, { to, opts, cast: c });
+  return c;
+}
 export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): Vector {
   const f = v.type;
   if (typeEquals(f, t)) return f === t ? v : v.withType(t);
   if (f.kind === 'Null') return Vector.nulls(t, v.length);
   if (t.kind === 'Dictionary') {
-    if (f.kind === 'Dictionary') { const d = castVector(v.dict!, t.value, opts); return Vector.encoded(t, v.codes!, d, v.validity); }
+    if (f.kind === 'Dictionary') { const d = castDict(v.dict!, t.value, opts); return Vector.encoded(t, v.codes!, d, v.validity); }
     if (UNPACKED.has(t.value.kind)) throw arrowErr(`Invalid argument error: Unsupported output type for dictionary packing: ${typeToString(t.value)}`);
     const p = castVector(v, t.value, opts);
     if (p.codes !== null) return new Vector(t, p.length, NO_DATA, p.validity, null, [], p.codes, p.dict);
@@ -61,7 +74,8 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
   }
   if (t.kind === 'RunEndEncoded') return encodeAs(t, castVector(v.plain(), t.values.type, opts));
   if (f.kind === 'Dictionary' || f.kind === 'RunEndEncoded') {
-    const d = castVector(v.dict!, t, opts);
+    if (v.length === 0) return Vector.empty(t); // values that no row uses do not matter then
+    const d = castDict(v.dict!, t, opts);
     if (d.codes !== null) return castVector(v.plain(), t, opts);
     return Vector.encoded(t, v.codes!, d, v.validity);
   }
@@ -107,9 +121,13 @@ export function castVector(v: Vector, t: DataType, opts: CastOptions = STRICT): 
 function numeric(v: Vector, t: DataType, opts: CastOptions): Vector {
   const f = v.type, n = v.length, src = v.data as NumData;
   if (isFloat(t)) {
-    if (isBig(v.data) && storageOf(f) === 'wide') { const o = allocNum(storageOf(t), n); const b = v.data as bigint[]; for (let i = 0; i < n; i++) o[i] = t.kind === 'Float16' ? f16round(Number(b[i]!)) : Number(b[i]!); return new Vector(t, n, o, v.validity); }
+    if (isBig(v.data) && storageOf(f) === 'wide' && (t.kind !== 'Float64' || Array.isArray(v.data))) { const o = allocNum(storageOf(t), n); const b = v.data as bigint[]; for (let i = 0; i < n; i++) o[i] = t.kind === 'Float16' ? f16round(Number(b[i]!)) : Number(b[i]!); return new Vector(t, n, o, v.validity); }
     const o = allocNum(storageOf(t), n);
-    if (t.kind === 'Float16') for (let i = 0; i < n; i++) o[i] = f16round(src[i]!);
+    if (isBig(v.data) && storageOf(f) === 'wide') {
+      // Both halves are exact, so the sum is rounded once. Reading them saves making a bigint per row.
+      const b = v.data as BigInt64Array | BigUint64Array, lo = new Uint32Array(b.buffer, b.byteOffset, n * 2), hi = b instanceof BigUint64Array ? lo : new Int32Array(b.buffer, b.byteOffset, n * 2);
+      for (let i = 0; i < n; i++) o[i] = hi[2 * i + 1]! * 4294967296 + lo[2 * i]!;
+    } else if (t.kind === 'Float16') for (let i = 0; i < n; i++) o[i] = f16round(src[i]!);
     else if (isFloat(f)) o.set(src);
     else for (let i = 0; i < n; i++) o[i] = src[i]! + 0;
     return new Vector(t, n, o, v.validity);
@@ -183,6 +201,7 @@ function toDecimal(v: Vector, t: DecimalType, opts: CastOptions): Vector {
   }, () => unsupported(f, t));
 }
 function fromDecimal(v: Vector, f: DecimalType, t: DataType, opts: CastOptions): Vector {
+  if (t.kind === 'Null') return Vector.nulls(t, v.length); // of all types with values, only decimals can become null
   const n = v.length;
   if (isFloat(t)) {
     const out = allocNum(storageOf(t), n), s = v.data as Float64Array, sc = f.scale;

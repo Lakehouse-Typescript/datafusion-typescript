@@ -7,31 +7,11 @@ import { Vector, concat } from '../../arrow/vector.ts';
 import { execErr, notImpl } from '../../util/errors.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { median, percentileCont } from './collect.ts';
+import { CountDistinct, countsWhole } from './count-distinct.ts';
+import { byGroup, explode } from './lists.ts';
 import { avg, count, sum } from './numeric.ts';
 import { ObjectBytes } from './state.ts';
 
-/** Row positions arranged by group, keeping the order of `from` within each. Group `g` has those from `offsets[g]` to `offsets[g + 1]`. */
-export function byGroup(groups: Int32Array, numGroups: number, from: Int32Array | null = null): { rows: Int32Array; offsets: Int32Array } {
-  const n = from === null ? groups.length : from.length, offsets = new Int32Array(numGroups + 1), rows = new Int32Array(n);
-  for (let i = 0; i < n; i++) offsets[groups[i]! + 1]!++;
-  for (let g = 0; g < numGroups; g++) offsets[g + 1]! += offsets[g]!;
-  const next = offsets.slice(0, numGroups);
-  for (let i = 0; i < n; i++) { const r = from === null ? i : from[i]!; rows[next[groups[r]!]!++] = r; }
-  return { rows, offsets };
-}
-/** The elements of all lists, with the group of the list each belongs to. */
-export function explode(lists: Vector, groups: Int32Array, backwards = false): { items: Vector; groups: Int32Array } {
-  const v = lists.plain(), o = v.offsets!;
-  let n = 0;
-  for (let i = 0; i < v.length; i++) if (v.isValid(i)) n += o[i + 1]! - o[i]!;
-  const at = new Int32Array(n), g = new Int32Array(n);
-  for (let i = 0, k = 0; i < v.length; i++) {
-    if (!v.isValid(i)) continue;
-    const lo = o[i]!, hi = o[i + 1]!, mine = groups[i]!;
-    for (let j = lo; j < hi; j++) { at[k] = backwards ? hi - 1 - (j - lo) : j; g[k++] = mine; }
-  }
-  return { items: v.children[0]!.take(at), groups: g };
-}
 const listOf = (type: DataType, items: Vector, offsets: Int32Array): Vector => Vector.list(D.List(type), offsets, items);
 const packed = (types: readonly DataType[]): DataType => (types.length === 1 ? types[0]! : D.Struct(types.map((t, i) => new Field(`c${i}`, t, true))));
 const pack = (type: DataType, cols: readonly Vector[], n: number): Vector => (cols.length === 1 ? cols[0]! : new Vector(type, n, new Float64Array(0), null, null, cols));
@@ -268,7 +248,8 @@ export function accumulatorFor(fn: AggregateFunction, args: AggregateArgs, s: Ca
   if (s.distinct) {
     if (args.orderBy.length > 0 && !(args.orderBy.length === 1 && s.ordersByArgument) && fn.orderSensitive === true) throw execErr('In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list');
     const orderBy = fn.orderSensitive !== true ? [] : s.reversed ? args.orderBy.map((o) => ({ descending: !o.descending, nullsFirst: !o.nullsFirst })) : args.orderBy;
-    return new Distinct(fn, { ...args, orderBy });
+    const [only] = args.argTypes;
+    return fn === count && args.argTypes.length === 1 && args.scalars[0] == null && countsWhole(valueType(only!)) ? new CountDistinct(valueType(only!)) : new Distinct(fn, { ...args, orderBy });
   }
   if (fn.orderSensitive === true && args.orderBy.length > 0) return new Ordered(fn, args, s.reversed, s.keyNames);
   const a = fn.stateTypes === undefined ? null : fn.create(args);

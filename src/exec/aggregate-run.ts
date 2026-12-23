@@ -27,7 +27,10 @@ export function runAggregate(plan: AggregateExec, partition: number, ctx: TaskCo
   if (readsState(mode) && groupBy.hasGroupingSet) throw internalErr(`Grouping sets must be expanded before ${mode} aggregation, which consumes partial state`);
   const partial = partialBelow(plan, ctx);
   if (partial !== null) return bothSteps(plan, partial, partition, ctx);
-  return clustering === 'none' ? hashed(plan, partition, ctx) : clustered(plan, partition, ctx);
+  // All of this happens before any partition runs: then there is room for the empty tables of all. Without it, the first to run says so.
+  const step = stepOf(plan), input = plan.input.execute(partition, ctx), memory = memoryFor(plan, partition, ctx);
+  if (memory.limited) memory.tryGrow(new Groups(step, callsOf(plan), tableFor(step), ctx, true, null).byteSize(false));
+  return clustering === 'none' ? hashed(plan, input, partition, ctx, memory) : clustered(plan, input, partition, ctx, memory);
 }
 
 /** One aggregate of a plan, with the columns it reads. */
@@ -159,6 +162,7 @@ class Groups {
   current(i: number): Scalar { return Scalar.fromVector(this.accumulators[i]!.evaluate(1), 0); }
 }
 const keysFor = ({ groupBy, from }: Step): GroupKeys => (groupBy.isGlobal ? new WholeInput() : groupBy.hasGroupingSet ? new SetKeys(groupBy, from) : new TableKeys(groupBy.inputs, from));
+const tableFor = (step: Step): GroupKeys => (step.clustering === 'full' ? new RunKeys(step.groupBy.inputs, step.from) : keysFor(step));
 
 /** Schema of the state of a plan's groups. */
 const stateSchema = ({ mode, groupBy, input, aggregates, inputSchema }: AggregateExec): Schema => (readsState(mode) ? input.schema : new Schema([...groupBy.fields(input.schema), ...aggregates.flatMap((a) => a.stateFields)], inputSchema.metadata));
@@ -189,14 +193,14 @@ function* handOver(b: RecordBatch, held: number, memory: MemoryReservation, ctx:
 }
 
 /** Keeps all groups until the input ends. If memory runs out, state is returned early or goes to disk. */
-async function* hashed(plan: AggregateExec, partition: number, ctx: TaskContext): Batches {
+async function* hashed(plan: AggregateExec, input: Batches, partition: number, ctx: TaskContext, memory: MemoryReservation): Batches {
   const { mode, groupBy, limit } = plan, step = stepOf(plan), asState = returnsState(mode), timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null, calls = callsOf(plan);
-  const probe = mode === 'Partial' && !groupBy.isGlobal && !groupBy.hasGroupingSet ? new Probe(ctx) : null, bounds = boundsFor(plan, ctx), input = plan.input.execute(partition, ctx);
-  const memory = memoryFor(plan, partition, ctx), { limited } = memory, spills = limited && !asState && !groupBy.isGlobal ? spillsFor(plan, partition, ctx, timers) : null;
+  const probe = mode === 'Partial' && !groupBy.isGlobal && !groupBy.hasGroupingSet ? new Probe(ctx) : null, bounds = boundsFor(plan, ctx);
+  const { limited } = memory, spills = limited && !asState && !groupBy.isGlobal ? spillsFor(plan, partition, ctx, timers) : null;
   const fresh = (): Groups => new Groups(step, calls, keysFor(step), ctx, asState || limited, timers), size = (g: Groups): number => g.byteSize(spills !== null);
   try {
     let groups = fresh(), skipping = false;
-    if (limited) memory.mustGrow(size(groups));
+    if (limited) memory.mustResize(size(groups));
     for (let r = await input.next(); r.done !== true; r = await input.next()) {
       const b = r.value;
       if (b.numRows === 0) continue;
@@ -287,22 +291,22 @@ class Bounds {
 const boundsFor = (plan: AggregateExec, ctx: TaskContext): Bounds | null => (plan.dynamicFilters().length > 0 && ctx.config.bool('optimizer.enable_aggregate_dynamic_filter_pushdown') ? ctx.shared(plan, () => new Bounds(plan)) : null);
 
 /** For input in which rows of a group are next to each other, or at least those that agree on some of the keys. */
-async function* clustered(plan: AggregateExec, partition: number, ctx: TaskContext): Batches {
-  const { mode, clustering, input } = plan, timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null, memory = memoryFor(plan, partition, ctx);
+async function* clustered(plan: AggregateExec, input: Batches, partition: number, ctx: TaskContext, memory: MemoryReservation): Batches {
+  const { mode, clustering } = plan, timers = ctx.analyze ? new Timers(plan, partition, ctx, stateSchema(plan)) : null;
   if (mode === 'PartialReduce') throw internalErr('PartialReduce aggregation must use GroupClusteringMode::None');
   const spills = memory.limited && !returnsState(mode) && clustering !== 'full' ? spillsFor(plan, partition, ctx, timers) : null;
   try {
-    yield* inRuns(stepOf(plan), input.execute(partition, ctx), callsOf(plan), ctx, timers, memory, spills);
+    yield* inRuns(stepOf(plan), input, callsOf(plan), ctx, timers, memory, spills);
     if (spills?.any === true) yield* replay(plan, spills, partition, ctx, timers);
   } finally { memory.close(); await spills?.remove(); }
 }
 /** Returns groups as soon as the input has moved on to others. If any had to go to disk, all groups after them do so, too. */
 async function* inRuns(step: Step, input: Batches, calls: readonly Call[], ctx: TaskContext, timers: Timers | null, memory: MemoryReservation, spills: SpilledGroups | null): Batches {
   const { mode, groupBy, clustering, limit, from } = step, asState = returnsState(mode), { limited } = memory, prefix = typeof clustering === 'string' ? groupBy.inputs : clustering.map((i) => groupBy.inputs[i]!), runs = new RunTracker(prefix);
-  const fresh = (): Groups => new Groups(step, calls, clustering === 'full' ? new RunKeys(groupBy.inputs, from) : keysFor(step), ctx, asState || limited, timers), size = (g: Groups): number => g.byteSize(spills !== null);
+  const fresh = (): Groups => new Groups(step, calls, tableFor(step), ctx, asState || limited, timers), size = (g: Groups): number => g.byteSize(spills !== null);
   let open = fresh(), done: Groups | null = null, found = 0;
   const empty = limited ? size(open) : 0;
-  if (limited) memory.mustGrow(empty);
+  if (limited) memory.mustResize(empty);
   for await (const b of input) {
     if (b.numRows === 0) continue;
     timers?.reduction?.addRatio(0, b.numRows);

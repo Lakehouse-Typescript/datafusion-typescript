@@ -6,6 +6,7 @@ import { batchSize } from '../arrow/size.ts';
 import { rowComparator } from '../arrow/sort.ts';
 import { Vector, concat, toVector } from '../arrow/vector.ts';
 import type { Config } from '../session/config.ts';
+import { Fifo } from '../util/fifo.ts';
 import { internalErr, notImpl } from '../util/errors.ts';
 import type { PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts';
 import type { Metric, MetricSet } from '../physical/metrics.ts';
@@ -106,7 +107,7 @@ export function partitioner(p: Partitioning, input: number, inputs: number): (b:
 
 interface Lane {
   /** What waits to be read. Null stands for a batch that is on disk. */
-  readonly queue: (RecordBatch | null)[];
+  readonly queue: Fifo<RecordBatch | null>;
   open: boolean;
   done: boolean;
   failure: { readonly error: unknown } | null;
@@ -118,7 +119,7 @@ class Store {
   readonly memory: MemoryReservation;
   readonly disk: SpillQueue;
   /** Bytes of each batch in memory, as they were when the batch came. */
-  private readonly sizes: number[] = [];
+  private readonly sizes = new Fifo<number>();
   private held = 0;
   constructor(memory: MemoryReservation, spiller: Spiller) { this.memory = memory; this.disk = new SpillQueue(spiller); }
   /** False if there is no memory left for the batch. */
@@ -131,7 +132,7 @@ class Store {
   }
   /** The oldest batch in memory has been taken. */
   taken(): void { const n = this.sizes.shift()!; this.held -= n; this.memory.shrink(n); }
-  async close(): Promise<void> { this.memory.shrink(this.held); this.held = this.sizes.length = 0; await this.disk.close(); }
+  async close(): Promise<void> { this.memory.shrink(this.held); this.held = 0; this.sizes.clear(); await this.disk.close(); }
 }
 /**
  * Carries batches from input partitions to output partitions. An input only waits while every output still has something
@@ -146,7 +147,7 @@ class Exchange {
   private started = false;
   private readonly start: (x: Exchange) => void;
   constructor(stores: readonly (Store | null)[], perInput: number, start: (x: Exchange) => void) {
-    this.lanes = stores.map((store) => ({ queue: [], open: true, done: false, failure: null, wake: null, store }));
+    this.lanes = stores.map((store) => ({ queue: new Fifo(), open: true, done: false, failure: null, wake: null, store }));
     this.gates = Array.from({ length: perInput }, (_, i) => this.lanes.filter((_, k) => k % perInput === i));
     this.start = start;
   }
@@ -169,7 +170,7 @@ class Exchange {
   }
   /** Resolves once some output has run out of rows from this input. */
   async room(input: number): Promise<void> { const g = this.gate(input); while (g.every((l) => !l.open || l.done || l.queue.length > 0) && !this.abandoned(input)) await new Promise<void>((r) => this.waiting.push(r)); }
-  private close(l: Lane): Promise<void> | undefined { l.open = false; l.queue.length = 0; return l.store?.close(); }
+  private close(l: Lane): Promise<void> | undefined { l.open = false; l.queue.clear(); return l.store?.close(); }
   /** Ends everything. Readers that still wait get an error, so that they can close what they have open. */
   abandon(): void { for (const l of this.lanes) this.close(l)?.catch(() => {}); this.fail(queryOver()); }
   finish(lane: number): void { const l = this.lanes[lane]!; l.done = true; this.notify(l); this.release(); }
@@ -295,6 +296,9 @@ export class RepartitionExec extends ExecutionPlan {
     let open = inputs;
     mixPartitions(input, ctx);
     if (inputs === 0) for (const o of all) x.finish(o);
+    // All inputs get what they reserve before the first one runs.
+    let rows: AsyncGenerator<RecordBatch, void, undefined>[];
+    try { rows = Array.from({ length: inputs }, (_, i) => input.execute(i, ctx)); } catch (e) { x.fail(e); return; }
     for (let i = 0; i < inputs; i++) {
       const lane = (o: number): number => (keepsOrder ? o * inputs + i : o), clock = clocks?.[i];
       const send = async (o: number, b: RecordBatch): Promise<void> => {
@@ -305,7 +309,7 @@ export class RepartitionExec extends ExecutionPlan {
       void (async () => {
         try {
           const split = partitioner(to, i, inputs);
-          for await (const b of input.execute(i, ctx)) {
+          for await (const b of rows[i]!) {
             clock?.fetched();
             const parts = b.numRows > 0 ? split(b) : [];
             clock?.divided();
