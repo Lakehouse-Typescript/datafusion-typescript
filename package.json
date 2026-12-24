@@ -13,6 +13,12 @@
     "analytics",
     "typescript"
   ],
+  "homepage": "https://github.com/fallintoplace/datafusion-typescript#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fallintoplace/datafusion-typescript.git"
+  },
+  "bugs": "https://github.com/fallintoplace/datafusion-typescript/issues",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
