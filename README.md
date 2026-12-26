@@ -188,12 +188,13 @@ process alive.
 ## Command line
 
 ```sh
-npx datafusion-typescript -c "SELECT city, count(*) FROM 'orders.csv' GROUP BY city"
-npx datafusion-typescript            # a prompt with history and completion
-npx datafusion-typescript --help
+npx datafusion -c "SELECT city, count(*) FROM 'orders.csv' GROUP BY city"
+npx datafusion            # a prompt with history and completion
+npx datafusion --help
 ```
 
-It has the options and commands of `datafusion-cli`. The installed command is called `datafusion-ts`.
+The installed command is `datafusion`. Its aliases are `datafusion-ts` and
+`datafusion-typescript`. It supports the options and commands of `datafusion-cli`.
 
 ## More
 

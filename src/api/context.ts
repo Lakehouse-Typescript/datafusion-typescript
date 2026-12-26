@@ -82,7 +82,7 @@ export class SessionContext implements AsyncDisposable {
   private readonly abort = new AbortController();
   constructor(options: SessionOptions = {}) {
     const threads = threadsOf(options.threads ?? 1), config = new Config(options.settings);
-    if (threads > 1 && options.settings?.['execution.target_partitions'] === undefined) config.set('datafusion.execution.target_partitions', String(threads));
+    if (threads > 1 && options.settings?.['execution.target_partitions'] === undefined && options.settings?.['datafusion.execution.target_partitions'] === undefined) config.set('datafusion.execution.target_partitions', String(threads));
     this.state = new SessionState(config);
     if (threads > 1) { this.state.parallel = { ...this.state.parallel, threads }; Pool.hold(); }
     this.engine = new Engine(this.state);
@@ -125,7 +125,11 @@ export class SessionContext implements AsyncDisposable {
     })());
   }
   /** A query for something that has begun. */
-  private now<T extends object>(frame: Promise<DataFrame<T>>): Query<T> { return new Query<T>(() => frame); }
+  private now<T extends object>(frame: Promise<DataFrame<T>>): Query<T> {
+    // A statement can fail before the caller awaits its Query. Keep the original rejection for every reader.
+    void frame.catch(() => undefined);
+    return new Query<T>(() => frame);
+  }
   private async statement<T extends object>(s: Statement, parameters?: Parameters): Promise<DataFrame<T>> {
     this.open();
     const literalOf = (v: Literal): LiteralExpr => literalNode(v), given = parameters === undefined ? null : new Bindings(Array.isArray(parameters) ? (parameters as readonly Literal[]).map(literalOf) : new Map(Object.entries(parameters as Readonly<Record<string, Literal>>).map(([k, v]) => [k, literalOf(v)])), (v, t) => inZoneOf(v, t) as LiteralExpr);
@@ -195,7 +199,7 @@ export class SessionContext implements AsyncDisposable {
   fromRows<const S extends SchemaLike>(rows: readonly InputRow<NoInfer<S>>[], schema: S): DataFrame<RowOf<S>>;
   fromRows(rows: readonly object[], schema?: SchemaLike): DataFrame<any> { const r = rowsToBatches(rows, schema === undefined ? null : toSchema(schema)); return this.memory(r.schema, r.batches); }
   /** A table of columns, which can be typed arrays: `ctx.fromColumns({ x: new Float64Array(1000) })`. */
-  fromColumns<C extends Readonly<Record<string, ColumnValues>>>(columns: C): DataFrame<{ -readonly [K in keyof C]: Stored<C[K][number]> }>;
+  fromColumns<C extends Readonly<Record<string, ColumnValues>>>(columns: C): DataFrame<{ -readonly [K in keyof C]: C[K] extends BigInt64Array | BigUint64Array ? number : Stored<C[K][number]> }>;
   fromColumns<const S extends SchemaLike>(columns: S extends Schema ? Readonly<Record<string, ColumnValues>> : { readonly [K in keyof NoInfer<S>]: ColumnValues }, schema: S): DataFrame<RowOf<S>>;
   fromColumns(columns: Readonly<Record<string, ColumnValues>>, schema?: SchemaLike): DataFrame<any> { const r = columnsToBatches(columns, schema === undefined ? null : toSchema(schema)); return this.memory(r.schema, r.batches); }
   /** A table of your own as a query: `ctx.fromTable(defineTable({ … }))`. To give it a name in SQL, use `register`. */

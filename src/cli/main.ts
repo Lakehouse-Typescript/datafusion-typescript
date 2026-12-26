@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-/* The program `datafusion-ts`. */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +12,8 @@ import { parquetFunctions } from './parquet.ts';
 import { prompt } from './prompt.ts';
 import { type Output, Shell, errorText } from './shell.ts';
 
+const invoked = process.argv[1]?.split(/[\\/]/).pop();
+const cli = invoked === 'datafusion-ts' || invoked === 'datafusion-typescript' ? invoked : 'datafusion';
 const version = (): string => (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 const put = (to: NodeJS.WriteStream, text: string | Uint8Array): Promise<void> => new Promise((resolve, reject) => { to.write(text, (e) => { if (e) reject(e); else resolve(); }); });
 const terminal: Output = { write: (t) => put(process.stdout, t), error: (t) => put(process.stderr, t) };
@@ -30,8 +31,8 @@ async function readStdin(): Promise<Uint8Array> { const parts: Buffer[] = []; fo
 
 async function main(): Promise<void> {
   const o = parseArgs(process.argv.slice(2));
-  if (o === 'help') return terminal.write(usage());
-  if (o === 'version') return terminal.write(`datafusion-ts ${version()}\n`);
+  if (o === 'help') return terminal.write(usage(cli));
+  if (o === 'version') return terminal.write(`${cli} ${version()}\n`);
   for (const f of [...o.files, ...o.startup ?? []]) if (f !== '-' && (!existsSync(f) || statSync(f).isDirectory())) throw new UsageError(`Invalid file '${f}'`);
   if (o.dataPath !== null) { if (!existsSync(o.dataPath) || !statSync(o.dataPath).isDirectory()) throw new UsageError(`Invalid data directory '${o.dataPath}'`); process.chdir(o.dataPath); }
   if (!o.quiet) await terminal.write(`DataFusion TypeScript CLI v${version()}\n`);
@@ -63,6 +64,6 @@ async function run(ctx: SessionContext, o: CliOptions): Promise<void> {
 // A reader that has enough, such as `head`, closes the pipe.
 process.stdout.on('error', (e: NodeJS.ErrnoException) => { process.exit(e.code === 'EPIPE' ? 0 : 1); });
 try { await main(); } catch (e) {
-  if (e instanceof UsageError) { await terminal.error(`error: ${e.message}\n\nFor more information, try '--help'.\n`); process.exitCode = 2; } else { await terminal.error(`Error: ${errorText(e)}\n`); process.exitCode ??= 1; }
+  if (e instanceof UsageError) { await terminal.error(`error: ${e.message}\n\nFor more information, try '${cli} --help'.\n`); process.exitCode = 2; } else { await terminal.error(`Error: ${errorText(e)}\n`); process.exitCode ??= 1; }
 }
 process.stdin.unref?.();

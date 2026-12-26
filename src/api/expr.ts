@@ -24,7 +24,8 @@ export type NullOf<T> = unknown extends T ? null : Extract<T, null>;
 /** What an operand or a member of a selection stands for. */
 export type ValueIn<X> =
   X extends Expr<infer T> ? T
-  : X extends number | bigint ? number
+  : X extends number ? number
+  : X extends bigint ? number | Decimal
   : X extends string ? string
   : X extends boolean ? boolean
   : X extends null | Date | Uint8Array ? X
@@ -63,7 +64,7 @@ type Operated<U> = U extends bigint ? U : ValueIn<U>;
 type Arith<T, U> =
   unknown extends T ? T
   : unknown extends U ? U
-  : [U] extends [bigint] ? T
+  : [U] extends [bigint] ? T | Decimal
   : NullOf<T> | NullOf<U> | (
     NonNullable<T> extends Date ? (NonNullable<U> extends Date ? Interval : Date)
     : NonNullable<U> extends Date ? Date

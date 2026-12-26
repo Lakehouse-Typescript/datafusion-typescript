@@ -426,9 +426,16 @@ export class DataFrame<T extends object = Row> {
   }
   /** Runs the query and gives the values of every column. */
   async toColumns<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> {
-    checkRowNames(this.schema);
-    const all = await this.collect(options);
-    return Object.fromEntries(this.schema.fields.map((f, i) => [f.name, all.flatMap((b) => vectorValues(b.columns[i]!, options, f.name))])) as { [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] };
+    const schema = this.schema;
+    checkRowNames(schema);
+    const columns = schema.fields.map((): unknown[] => []);
+    for await (const b of this.batches(options)) {
+      for (const [i, c] of b.columns.entries()) {
+        const dest = columns[i]!;
+        for (const value of vectorValues(c, options, schema.fields[i]!.name)) dest.push(value);
+      }
+    }
+    return Object.fromEntries(schema.fields.map((f, i) => [f.name, columns[i]!])) as { [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] };
   }
   /** Runs the query and gives all rows in Arrow batches. */
   async collect(options: RunOptions = {}): Promise<RecordBatch[]> { const out: RecordBatch[] = []; for await (const b of this.batches(options)) if (b.numRows > 0) out.push(b); return out; }

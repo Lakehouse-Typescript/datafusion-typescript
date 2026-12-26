@@ -70,6 +70,14 @@ export function sources(): void {
   ctx.fromRows([{ id: 'one' }], { id: DataType.Int64 });
   // @ts-expect-error a missing value for a column without nulls
   ctx.fromRows([{}], { id: notNull(DataType.Int64) });
+  const inferred = ctx.fromRows([{ n: 1n }]), explicit = ctx.fromRows([{ n: 1n }], { n: notNull(DataType.Int64) });
+  same<RowIn<typeof inferred>, { n: number | Decimal }>(true);
+  same<RowIn<typeof explicit>, { n: number }>(true);
+  const big = ctx.fromColumns({ wide: [1n], fixed: new BigUint64Array([2n]) });
+  same<RowIn<typeof big>, { wide: number | Decimal; fixed: number }>(true);
+  const literal = lit(1n); same<typeof literal, Expr<number | Decimal>>(true);
+  const plus = explicit.select((r) => ({ n: r.n.add(1n << 64n) }));
+  same<RowIn<typeof plus>, { n: number | Decimal }>(true);
   const columns = ctx.fromColumns({ a: [1, 2, null], b: ['x', 'y', 'z'], c: new Float32Array(3) }); same<RowIn<typeof columns>, { a: number | null; b: string; c: number }>(true);
   const table = ctx.fromTable(defineTable({ schema: { id: notNull(DataType.Int64), name: DataType.Utf8 }, *scan() { yield { id: 1, name: null }; yield [{ id: 2 }]; } }));
   same<RowIn<typeof table>, { id: number; name: string | null }>(true);

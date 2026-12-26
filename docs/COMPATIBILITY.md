@@ -12,21 +12,35 @@ DataFusion checks its SQL with `sqllogictest` files: statements with their expec
 | Rows of queries | 12,994 of 12,998 | 2,443 of 2,443 |
 | Statements | 11,119 of 11,119 | 114 of 114 |
 | `EXPLAIN` plans | 2,232 of 2,232 | 2 of 2 |
-| Errors of queries | 888 of 900 | 82 of 82 |
+| Errors of queries | 891 of 900 | 82 of 82 |
 | Errors of statements | 716 of 717 | 74 of 74 |
 
 With everything on worker threads (`DATAFUSION_TEST_THREADS=2 npm run slt`), rows and errors are the same. 4 plans differ: tables
 that workers fill take another number of bytes, which plans show and which can swap the sides of a join.
 
-What is left:
+Across the 546 files, 30,667 of 30,681 records match the recorded output. The other 14 match the released
+DataFusion 56.0.0 Python package when rows tied on every sort key are compared as a group.
 
 | Records | Why |
 | --- | --- |
 | 9 | Text with a wall-clock time that a zone skips or has twice. The suite was recorded with arrow 60.1, the released 56.0.0 is built with 60.2, which behaves differently. This engine does what the release does. |
 | 2 | `from_unixtime` of years far outside the calendar, for the same reason. |
-| 2 | `ORDER BY … LIMIT` with ties (`clickbench_extended`): other rows of the same rank. |
+| 2 | `ORDER BY … LIMIT` with ties (`clickbench_extended`): the same rows in a different order within each tie. |
 | 1 | A cast of text to `Duration`, which arrow 60.1 refuses. The release allows it, and so does this engine. |
-| 3 | Error messages that print a Rust structure (`array_transform`). |
+
+### Running the suite locally
+
+Use an Apache DataFusion 56.0.0 checkout with its test data submodules. Generate the TPC-H tables at scale 0.1
+once, then point the runner at the suite. Set `DATAFUSION_SLT` to an absolute path.
+
+```sh
+export DATAFUSION_SLT=/path/to/datafusion/datafusion/sqllogictest
+uvx tpchgen-cli tbl -s 0.1 --output-dir "$DATAFUSION_SLT/test_files/tpch/data"
+npm run slt -- --limit 600 --out differences.txt --summary results.json
+```
+
+The runner compares each record with its recorded output and returns exit code 1 for any differences.
+To focus on a single file, pass its name as a pattern, for example `npm run slt -- array_transform.slt`.
 
 ## Other checks
 

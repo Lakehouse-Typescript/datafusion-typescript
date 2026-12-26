@@ -28,7 +28,7 @@ export function toSchema(s: SchemaLike): Schema {
 export type Stored<V> =
   unknown extends V ? unknown
   : V extends undefined | null ? null
-  : V extends bigint ? number
+  : V extends bigint ? number | Decimal
   : V extends Decimal | Interval ? string
   : V extends string | number | boolean | Date ? V
   : V extends Uint8Array | ArrayBuffer ? Uint8Array

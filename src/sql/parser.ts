@@ -6,6 +6,7 @@ import type {
   Statement, StructField, TableAlias, TableConstraint, TableFactor, TableSample, TableWithJoins, WildcardAdditions, WindowSpec,
 } from './ast.ts';
 import { type Dialect, type DialectFlag, GENERIC } from './dialect.ts';
+import { lambdaSyntax, locateLambdaPart } from './lambda-debug.ts';
 import { type Token, tokenize, tokenText } from './lexer.ts';
 
 const set = (s: string): ReadonlySet<string> => new Set(s.split(' '));
@@ -48,6 +49,7 @@ export class Parser {
   private readonly eof: Token;
   private pos = 0;
   private depth: number;
+  private lambdaDepth = 0;
   private readonly limit: number;
   /** Why no expression starts at a token, and why the word there is not the start of its own syntax, such as CASE. */
   private readonly failed = new Map<number, unknown>();
@@ -1209,7 +1211,11 @@ export class Parser {
     // Every word can be read in two ways, so a failure must not be repeated by those that contain it: the time would double with each.
     const at = this.pos, known = this.failed.get(at);
     if (known !== undefined) throw known;
-    try { return this.prefixInner(); } catch (e) { this.failed.set(at, e); throw e; }
+    try {
+      const expr = this.prefixInner();
+      if (this.lambdaDepth > 0 && (expr.k === 'ident' || expr.k === 'value')) locateLambdaPart(expr, this.tokens[at]!, this.sql);
+      return expr;
+    } catch (e) { this.failed.set(at, e); throw e; }
   }
   private prefixInner(): SqlExpr {
     const t = this.peek();
@@ -1246,7 +1252,11 @@ export class Parser {
         if (this.isSubquery()) return whole();
         if ((this.has('fromFirst') && this.isKw('FROM')) || (this.isOp('(') && this.startsQuery())) { const e = this.attempt(whole); if (e !== null) return e; }
         if (this.has('lambda')) {
-          const l = this.attempt((): SqlExpr => { const params = this.commaList(() => this.ident()); this.expectOp(')'); this.expectOp('->'); return { k: 'lambda', params, body: this.expr() }; });
+          const l = this.attempt((): SqlExpr => {
+            const start = this.pos, params = this.commaList(() => this.ident());
+            this.expectOp(')'); this.expectOp('->');
+            return this.lambda(params, start, true, false);
+          });
           if (l !== null) return l;
         }
         const items = this.commaList(() => this.expr());
@@ -1361,15 +1371,28 @@ export class Parser {
         { this.pos++; const entries = this.commaList0(() => { const key = this.subexpr(PREC.other); this.expectOp(':'); return { key, value: this.expr() }; }, '}'); this.expectOp('}'); return { k: 'map', entries }; }
       case 'LAMBDA':
         if (!this.has('lambda')) return null;
-        { const params = this.isOp('(') ? this.identList() : this.commaList(() => this.ident()); this.expectOp(':'); return { k: 'lambda', params, body: this.expr() }; }
+        {
+          const many = this.isOp('('), start = this.pos + Number(many), params = many ? this.identList() : this.commaList(() => this.ident());
+          this.expectOp(':');
+          return this.lambda(params, start, many, true);
+        }
     }
     return null;
+  }
+  private lambda(params: Ident[], start: number, many: boolean, keyword: boolean): SqlExpr {
+    params.forEach((id, i) => locateLambdaPart(id, this.tokens[start + 2 * i]!, this.sql));
+    this.lambdaDepth++;
+    try {
+      const expr = { k: 'lambda' as const, params, body: this.expr() };
+      lambdaSyntax(expr, many, keyword);
+      return expr;
+    } finally { this.lambdaDepth--; }
   }
   private unreserved(t: Token): SqlExpr {
     const id: Ident = { value: t.value, quote: t.quote };
     this.marks.set(t, 'name');
     if (this.isOp('(')) return this.functionCall([id]);
-    if (this.has('lambda') && this.op('->')) return { k: 'lambda', params: [id], body: this.expr() };
+    if (this.has('lambda') && this.op('->')) return this.lambda([id], this.pos - 2, false, false);
     return { k: 'ident', id };
   }
   private dateField(): string {

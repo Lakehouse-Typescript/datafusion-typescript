@@ -1,11 +1,11 @@
 /* Turns JavaScript values into columns and back. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { castVector, fitsInt } from '../arrow/cast.ts';
-import { DataType as D, type DataType, Field, type FixedSizeListType, type ListType, Schema, type StructType, type TimeUnit, typeToString } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, Field, type FixedSizeListType, type ListType, Schema, type StructType, type TimeUnit, isInteger, typeToString, valueType } from '../arrow/datatype.ts';
 import { formatter } from '../arrow/display.ts';
 import { type Raw, UnionValue, Vector, encodeAs } from '../arrow/vector.ts';
 import { execErr, schemaErr } from '../util/errors.ts';
-import { formatDecimal, norm } from '../util/num.ts';
+import { I64_MAX, I64_MIN, U64_MAX, formatDecimal, norm } from '../util/num.ts';
 import type { RowOptions } from './types.ts';
 
 // ---- columns to values ----
@@ -35,6 +35,7 @@ function converter(t: DataType, o: RowOptions, name: string): Convert | null {
       const { scale } = t;
       return o.decimals === 'number' ? (v) => Number(formatDecimal(v as number | bigint, scale)) : (v) => formatDecimal(v as number | bigint, scale);
     }
+    case 'Binary': case 'BinaryView': case 'LargeBinary': case 'FixedSizeBinary': return (v) => new Uint8Array(v as Uint8Array);
     case 'Date32': return o.dates === 'string' ? formatter(t) : (v) => date((v as number) * DAY, name);
     case 'Date64': return o.dates === 'string' ? formatter(D.Timestamp('Millisecond')) : (v) => date(Number(v), name);
     case 'Timestamp': { const per = PER_MS[t.unit]; return o.dates === 'string' ? formatter(t) : (v) => date(ticksToMs(v as number | bigint, per), name); }
@@ -71,7 +72,8 @@ function put(o: Record<string, unknown>, name: string, v: unknown): void {
 /** The values of a column as rows show them. */
 export function vectorValues(v: Vector, o: RowOptions = {}, name = ''): unknown[] {
   const n = v.length, out = new Array<unknown>(n), convert = converter(v.type, o, name);
-  if (v.codes !== null && v.dict!.length <= n) {
+  // Convert only referenced values. An unused entry may overflow, and mutable results belong to each row.
+  if (convert === null && v.codes !== null && v.dict!.length <= n) {
     const dict = vectorValues(v.dict!, o, name), { codes, validity } = v;
     for (let i = 0; i < n; i++) out[i] = validity !== null && validity[i] === 0 ? null : dict[codes[i]!];
     return out;
@@ -99,19 +101,31 @@ export function batchRows(b: RecordBatch, o: RowOptions = {}): Record<string, un
 // ---- values to columns ----
 /** What the values of a column have in common. */
 type Guess =
-  | { readonly k: 'null' | 'boolean' | 'int' | 'float' | 'bigint' | 'string' | 'date' | 'binary' }
+  | { readonly k: 'null' | 'boolean' | 'float' | 'string' | 'date' | 'binary' }
+  | { readonly k: 'int'; readonly negative: boolean }
+  | { readonly k: 'bigint'; readonly low: bigint; readonly high: bigint }
   | { readonly k: 'list'; readonly item: Guess } | { readonly k: 'map'; readonly key: Guess; readonly value: Guess } | { readonly k: 'struct'; readonly fields: Map<string, Guess> };
 const NAMES: Record<Guess['k'], string> = { null: 'nulls', boolean: 'booleans', int: 'numbers', float: 'numbers', bigint: 'bigints', string: 'strings', date: 'dates', binary: 'bytes', list: 'arrays', map: 'maps', struct: 'objects' };
 const NOTHING: Guess = { k: 'null' };
-const ONE: { readonly [K in 'boolean' | 'int' | 'float' | 'bigint' | 'string' | 'date' | 'binary']: Guess } = { boolean: { k: 'boolean' }, int: { k: 'int' }, float: { k: 'float' }, bigint: { k: 'bigint' }, string: { k: 'string' }, date: { k: 'date' }, binary: { k: 'binary' } };
+const ONE = {
+  boolean: { k: 'boolean' }, int: { k: 'int', negative: false }, negative: { k: 'int', negative: true },
+  float: { k: 'float' }, string: { k: 'string' }, date: { k: 'date' }, binary: { k: 'binary' },
+} as const;
 const isBytes = (v: object): v is Uint8Array | ArrayBuffer => v instanceof Uint8Array || v instanceof ArrayBuffer;
 const isArray = (v: object): v is ArrayLike<unknown> & Iterable<unknown> => Array.isArray(v) || (ArrayBuffer.isView(v) && !(v instanceof DataView));
 function guess(v: unknown, so: Guess, path: string): Guess {
   switch (typeof v) {
     case 'undefined': return so;
     case 'boolean': return merge(so, ONE.boolean, path);
-    case 'number': return merge(so, Number.isSafeInteger(v) && !Object.is(v, -0) ? ONE.int : ONE.float, path);
-    case 'bigint': return merge(so, ONE.bigint, path);
+    case 'number': return merge(so, Number.isSafeInteger(v) && !Object.is(v, -0) ? (v < 0 ? ONE.negative : ONE.int) : ONE.float, path);
+    case 'bigint': {
+      // Track the range of each field independently, including map keys and values.
+      if (so.k === 'bigint') {
+        if (v >= so.low && v <= so.high) return so;
+        return { k: 'bigint', low: v < so.low ? v : so.low, high: v > so.high ? v : so.high };
+      }
+      return merge(so, { k: 'bigint', low: v, high: v }, path);
+    }
     case 'string': return merge(so, ONE.string, path);
     case 'object': break;
     default: throw schemaErr(`${path} has a ${typeof v}, which no column can hold`);
@@ -134,44 +148,37 @@ function guess(v: unknown, so: Guess, path: string): Guess {
   return so.k === 'struct' ? so : merge(so, { k: 'struct', fields }, path);
 }
 function merge(a: Guess, b: Guess, path: string): Guess {
+  if (a.k === 'int' && b.k === 'int') return a.negative ? a : b;
+  if (a.k === 'bigint' && b.k === 'int') return merge(b, a, path);
+  // A safe number already fits Int64. Its sign matters when a bigint needs UInt64.
+  if (a.k === 'int' && b.k === 'bigint') return a.negative && b.low >= 0n ? { ...b, low: -1n } : b;
   if (a.k === b.k) return a.k === 'list' || a.k === 'map' ? b : a;
   if (a.k === 'null') return b;
   if (b.k === 'null') return a;
-  if (a.k === 'int' && (b.k === 'float' || b.k === 'bigint')) return b;
-  if (b.k === 'int' && (a.k === 'float' || a.k === 'bigint')) return a;
+  if (a.k === 'int' && b.k === 'float') return b;
+  if (b.k === 'int' && a.k === 'float') return a;
   throw schemaErr(`${path} has both ${NAMES[a.k]} and ${NAMES[b.k]}. Give a schema that says what it should hold`);
 }
-function typeFor(g: Guess, widest: () => bigint[]): DataType {
+function typeFor(g: Guess): DataType {
   switch (g.k) {
     case 'null': return D.Null;
     case 'boolean': return D.Boolean;
     case 'int': return D.Int64;
     case 'float': return D.Float64;
-    case 'bigint': { const [low, high] = widest(); return high! <= 9223372036854775807n && low! >= -9223372036854775808n ? D.Int64 : low! >= 0n && high! <= 18446744073709551615n ? D.UInt64 : D.Decimal256(76, 0); }
+    case 'bigint': return g.high <= I64_MAX && g.low >= I64_MIN ? D.Int64 : g.low >= 0n && g.high <= U64_MAX ? D.UInt64 : D.Decimal256(76, 0);
     case 'string': return D.Utf8;
     case 'date': return D.Timestamp('Millisecond', 'UTC');
     case 'binary': return D.Binary;
-    case 'list': return D.List(typeFor(g.item, widest));
-    case 'map': return D.Map(typeFor(g.key, widest), typeFor(g.value, widest));
-    case 'struct': return D.Struct([...g.fields].map(([n, f]) => new Field(n, typeFor(f, widest))));
+    case 'list': return D.List(typeFor(g.item));
+    case 'map': return D.Map(typeFor(g.key), typeFor(g.value));
+    case 'struct': return D.Struct([...g.fields].map(([n, f]) => new Field(n, typeFor(f))));
   }
-}
-/** Smallest and largest bigint anywhere in the values. */
-function bigRange(values: Iterable<unknown>): bigint[] {
-  let low = 0n, high = 0n;
-  const see = (v: unknown): void => {
-    if (typeof v === 'bigint') { if (v < low) low = v; if (v > high) high = v; }
-    else if (v instanceof Map) for (const [a, b] of v) { see(a); see(b); }
-    else if (v !== null && typeof v === 'object' && !(v instanceof Date) && !isBytes(v)) for (const x of isArray(v) ? v : Object.values(v)) see(x);
-  };
-  for (const v of values) see(v);
-  return [low, high];
 }
 /** Finds the type of a column from its values. */
 export const inferType = (values: ArrayLike<unknown> & Iterable<unknown>, name: string): DataType => {
   let g: Guess = NOTHING;
   for (let i = 0; i < values.length; i++) g = guess(values[i], g, `Column ${quoted(name)}`);
-  return typeFor(g, () => bigRange(values));
+  return typeFor(g);
 };
 
 const wrong = (v: unknown, t: DataType, path: string): Error => schemaErr(`${path} should hold ${typeToString(t)} but has ${v === null ? 'null' : v instanceof Date && Number.isNaN(v.getTime()) ? 'an invalid Date' : typeof v === 'object' ? `a ${v.constructor?.name ?? 'object'}` : `the ${typeof v} ${typeof v === 'string' ? quoted(v) : String(v)}`}`);
@@ -193,24 +200,27 @@ function plainNumber(v: number | bigint): string {
 function rawOf(t: DataType, path: string): ((v: unknown) => Raw) | null {
   const bad = (v: unknown): Error => wrong(v, t, path);
   switch (t.kind) {
-    case 'Null': return () => null;
+    case 'Null': return (v) => { throw bad(v); };
     case 'Boolean': return (v) => { if (typeof v !== 'boolean') throw bad(v); return v; };
     case 'Int8': case 'Int16': case 'Int32': case 'Int64': case 'UInt8': case 'UInt16': case 'UInt32': case 'UInt64':
-      return (v) => { if (!(typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v))) || !fitsInt(t, v)) throw bad(v); return typeof v === 'bigint' ? norm(v) : v === 0 ? 0 : v; };
+      return (v) => { if (!(typeof v === 'bigint' || (typeof v === 'number' && Number.isSafeInteger(v))) || !fitsInt(t, v)) throw bad(v); return typeof v === 'bigint' ? norm(v) : v === 0 ? 0 : v; };
     case 'Float16': case 'Float32': case 'Float64': return (v) => { if (typeof v === 'number') return v; if (typeof v === 'bigint') return Number(v); throw bad(v); };
     case 'Utf8': case 'LargeUtf8': case 'Utf8View': return (v) => { if (typeof v !== 'string') throw bad(v); return v; };
-    case 'Binary': case 'LargeBinary': case 'BinaryView': return (v) => { if (v instanceof Uint8Array) return v; if (v instanceof ArrayBuffer) return new Uint8Array(v); throw bad(v); };
-    case 'FixedSizeBinary': return (v) => { const b = v instanceof ArrayBuffer ? new Uint8Array(v) : v; if (!(b instanceof Uint8Array) || b.length !== t.size) throw bad(v); return b; };
-    case 'Duration': return (v) => { if (typeof v === 'bigint') return norm(v); if (typeof v === 'number' && Number.isSafeInteger(v)) return v; throw bad(v); };
+    case 'Binary': case 'LargeBinary': case 'BinaryView': case 'FixedSizeBinary': return (v) => {
+      if (!(v instanceof Uint8Array || v instanceof ArrayBuffer) || (t.kind === 'FixedSizeBinary' && v.byteLength !== t.size)) throw bad(v);
+      return new Uint8Array(v instanceof ArrayBuffer ? v.slice(0) : v);
+    };
+    case 'Duration': return (v) => { if (typeof v === 'bigint' && fitsInt(D.Int64, v)) return norm(v); if (typeof v === 'number' && Number.isSafeInteger(v)) return v; throw bad(v); };
     default: return null;
   }
 }
 /** Makes a column of a type from JavaScript values: the same ones that rows have, with dates, objects and arrays. */
 export const vectorOf = (type: DataType, values: ArrayLike<unknown>): Vector => encode(type, values, 'the column');
 /** Makes a column, with the name for errors. */
-export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nullable = true): Vector {
+export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nullable = true, parent: Uint8Array | null = null, width = 1): Vector {
   const n = values.length, isNull = (v: unknown): boolean => v === null || v === undefined;
-  if (!nullable) for (let i = 0; i < n; i++) if (isNull(values[i])) throw schemaErr(`${path} must not have nulls, but the value of row ${i} is missing`);
+  // A null struct or fixed-size list has unused child slots, even for required children.
+  if (!nullable) for (let i = 0; i < n; i++) if (isNull(values[i]) && parent?.[Math.floor(i / width)] !== 0) throw schemaErr(`${path} must not have nulls, but the value of row ${i} is missing`);
   const raw = rawOf(t, path);
   if (raw !== null) { const out = new Array<Raw>(n); for (let i = 0; i < n; i++) out[i] = isNull(values[i]) ? null : raw(values[i]); return Vector.from(t, out); }
   let validity: Uint8Array | null = null;
@@ -223,7 +233,18 @@ export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nu
         if (isNull(v)) out[i] = null;
         else if (typeof v === 'string') { out[i] = null; text.push(i); }
         else if (!(v instanceof Date) || Number.isNaN(v.getTime())) throw wrong(v, t, path);
-        else { const ms = v.getTime(); out[i] = t.kind === 'Date32' ? Math.floor(ms / DAY) : t.kind === 'Date64' ? Math.floor(ms / DAY) * DAY : per < 1 ? Math.floor(ms / 1000) : per === 1_000_000 ? norm(BigInt(ms) * 1_000_000n) : ms * per; }
+        else {
+          const ms = v.getTime();
+          if (t.kind === 'Date32') out[i] = Math.floor(ms / DAY);
+          else if (t.kind === 'Date64') out[i] = Math.floor(ms / DAY) * DAY;
+          else if (per < 1) out[i] = Math.floor(ms / 1000);
+          else if (Number.isSafeInteger(ms * per)) out[i] = ms * per;
+          else {
+            const ticks = BigInt(ms) * BigInt(per);
+            if (!fitsInt(D.Int64, ticks)) throw schemaErr(`${path} has ${v.toISOString()}, outside the range of ${typeToString(t)}`);
+            out[i] = ticks;
+          }
+        }
       }
       if (text.length > 0) { const parsed = castVector(Vector.from(D.Utf8, text.map((i) => values[i] as string)), t); text.forEach((i, k) => { out[i] = parsed.get(k); }); }
       return Vector.from(t, out);
@@ -241,11 +262,11 @@ export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nu
         }
         offsets[i + 1] = items.length;
       }
-      return Vector.list(t, offsets, encode(item.type, items, path, item.nullable || size !== null), validity);
+      return Vector.list(t, offsets, encode(item.type, items, path, item.nullable, size === null ? null : validity, size ?? 1), validity);
     }
     case 'Struct': {
       for (let i = 0; i < n; i++) { const v = values[i]; if (!isNull(v) && (typeof v !== 'object' || isArray(v!) || v instanceof Date || v instanceof Map)) throw wrong(v, t, path); }
-      return Vector.struct(t as StructType, t.fields.map((f) => encode(f.type, column(values, f.name), `${path}.${f.name}`, f.nullable || validity !== null)), n, validity);
+      return Vector.struct(t as StructType, t.fields.map((f) => encode(f.type, column(values, f.name), `${path}.${f.name}`, f.nullable, validity)), n, validity);
     }
     case 'Map': {
       const offsets = new Int32Array(n + 1), keys: unknown[] = [], entries: unknown[] = [], [key, value] = (t.entries.type as StructType).fields;
@@ -301,19 +322,27 @@ function wrapped(v: ArrayLike<unknown>): Vector | null {
   if (v instanceof Int8Array) return make(D.Int8);
   if (v instanceof Uint32Array) return make(D.UInt32);
   if (v instanceof Uint16Array) return make(D.UInt16);
-  if (v instanceof Uint8Array) return make(D.UInt8);
+  if (v instanceof Uint8Array || v instanceof Uint8ClampedArray) return new Vector(D.UInt8, v.length, new Uint8Array(v));
   if (v instanceof BigInt64Array) return make(D.Int64);
   return v instanceof BigUint64Array ? make(D.UInt64) : null;
 }
 export type ColumnValues = ArrayLike<unknown> & Iterable<unknown>;
 /** Makes batches of columns given as arrays. */
 export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>, schema: Schema | null): { readonly schema: Schema; readonly batches: RecordBatch[] } {
-  const names = schema?.names() ?? Object.keys(columns), n = columns[names[0]!]?.length ?? 0;
+  const names = schema?.names() ?? Object.keys(columns), n = names.length === 0 ? 0 : columns[names[0]!]?.length ?? 0;
   const vectors = names.map((name, i) => {
     const values = columns[name];
-    if (values === undefined) throw schemaErr(`Column ${quoted(name)} is missing`);
+    if (values === undefined || !Object.hasOwn(columns, name)) throw schemaErr(`Column ${quoted(name)} is missing`);
     if (values.length !== n) throw schemaErr(`Column ${quoted(name)} has ${values.length} values, but ${quoted(names[0]!)} has ${n}`);
-    const own = wrapped(values), f = schema?.fields[i];
+    const f = schema?.fields[i];
+    if (f) {
+      // Validate the underlying values before SQL casts can truncate fractional inputs.
+      const type = valueType(f.type), floats = values instanceof Float32Array || values instanceof Float64Array;
+      if (type.kind === 'Null' || (floats && (type.kind === 'Duration' || isInteger(type)))) {
+        return encode(f.type, values, `Column ${quoted(name)}`, f.nullable);
+      }
+    }
+    const own = wrapped(values);
     if (own !== null) return f === undefined ? own : castVector(own, f.type);
     return encode(f?.type ?? inferType(values, name), values, `Column ${quoted(name)}`, f?.nullable ?? true);
   });

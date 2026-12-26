@@ -2,7 +2,7 @@ import { DataType as D, type DataType, Field, type MapType, type Metadata, type 
 import { Scalar, type Raw, Vector, UnionValue } from '../arrow/vector.ts';
 import type { Operator } from '../arrow/coercion.ts';
 import { DEFAULT_FORMAT, formatValue } from '../arrow/display.ts';
-import { formatDecimal, rustFloat, rustF16, norm } from '../util/num.ts';
+import { I64_MIN, I64_MAX, U64_MAX, formatDecimal, rustFloat, rustF16, norm, pow10 } from '../util/num.ts';
 import { IntervalValue, MAX_DAY, MIN_DAY, formatDate } from '../util/time.ts';
 import type { ScalarFunction, AggregateFunction, WindowFunction, HigherOrderFunction } from '../functions/types.ts';
 import { TableRef, refEquals, splitIdent, columnText } from './schema.ts';
@@ -536,11 +536,20 @@ export function literal(v: IntoExpr | Scalar): LiteralExpr {
   switch (typeof v) {
     case 'string': return new LiteralExpr(Scalar.utf8(v));
     case 'boolean': return new LiteralExpr(Scalar.bool(v));
-    case 'bigint': return new LiteralExpr(v > 9223372036854775807n ? Scalar.uint64(v) : Scalar.int64(v));
+    case 'bigint':
+      if (v >= I64_MIN && v <= I64_MAX) return new LiteralExpr(Scalar.int64(v));
+      if (v > I64_MAX && v <= U64_MAX) return new LiteralExpr(Scalar.uint64(v));
+      if (v <= -pow10(76) || v >= pow10(76)) throw planErr('A bigint literal can have at most 76 digits');
+      return new LiteralExpr(new Scalar(D.Decimal256(76, 0), v));
     case 'number': return new LiteralExpr(Number.isSafeInteger(v) ? Scalar.int64(v) : Scalar.float64(v));
     default:
-      if (v instanceof Date) return new LiteralExpr(new Scalar(D.Timestamp('Nanosecond', 'UTC'), norm(BigInt(v.getTime()) * 1_000_000n)));
-      if (v instanceof Uint8Array) return new LiteralExpr(new Scalar(D.Binary, v));
+      if (v instanceof Date) {
+        const ms = v.getTime();
+        if (Number.isNaN(ms)) throw planErr('An invalid Date is not a value for a query');
+        const ns = BigInt(ms) * 1_000_000n;
+        return new LiteralExpr(ns >= I64_MIN && ns <= I64_MAX ? new Scalar(D.Timestamp('Nanosecond', 'UTC'), norm(ns)) : new Scalar(D.Timestamp('Millisecond', 'UTC'), ms));
+      }
+      if (v instanceof Uint8Array) return new LiteralExpr(new Scalar(D.Binary, new Uint8Array(v)));
       if (v instanceof LiteralExpr) return v;
       throw planErr('literal() takes a JavaScript value, not an expression');
   }

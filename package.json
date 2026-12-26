@@ -46,7 +46,9 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "datafusion-ts": "./dist/cli/main.js"
+    "datafusion": "./dist/cli/main.js",
+    "datafusion-ts": "./dist/cli/main.js",
+    "datafusion-typescript": "./dist/cli/main.js"
   },
   "files": [
     "dist",

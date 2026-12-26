@@ -211,10 +211,19 @@ console.log(await big.toRows().catch((e: Error) => e.message.includes("integers:
 console.log(await big.toRows({ integers: 'bigint' })); // [ { x: 9007199254740993n } ]
 ```
 
+Use `bigint` for exact integer inputs beyond JavaScript’s safe range. Each field, including map keys and values,
+gets the first type that fits all its integers in order of `Int64`, `UInt64` and `Decimal256(76, 0)`.
+The decimal form reads back as text by default, so TypeScript gives inferred `bigint` fields the type
+`number | Decimal`. Arithmetic with a `bigint` operand can also produce a decimal when the integer types
+have different signs or the operand exceeds 64 bits. An explicit integer schema accepts safe whole numbers and `bigint` values in the range
+of its type. For example, `{ id: notNull(DataType.Int64) }` gives `id` the default result type `number`.
+
 ## Dates and times
 
 A `Date` is a point in time. As a value it is a timestamp in UTC, and it can be compared with columns of any time zone.
 Timestamps without a time zone are read as UTC. `DATE` columns are a `Date` at midnight UTC.
+For dates outside the nanosecond timestamp range, use `DataType.Timestamp('Millisecond', 'UTC')`.
+This covers the full range of JavaScript dates and is the default for rows.
 
 ```ts
 import { DataType, SessionContext, f, interval } from 'datafusion-typescript';

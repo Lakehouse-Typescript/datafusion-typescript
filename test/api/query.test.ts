@@ -157,3 +157,14 @@ test('a query that is nested too deeply is an error', async () => {
   await assert.rejects(ctx.sql(`SELECT ${'('.repeat(60)}1${')'.repeat(60)}`).toRows(), code('SQL_PARSE', /RecursionLimitExceeded/));
   await assert.rejects(ctx.sql(`SELECT ${Array.from({ length: 30_000 }, () => '1').join('+')}`).toRows(), code('RESOURCES', /too many steps/));
 });
+test('a failed statement can be awaited in a later turn and still reports the original error', async () => {
+  const ctx = new SessionContext();
+  const parse = ctx.sql('SELEC 1'), create = ctx.sql('CREATE TABLE t AS SELECT * FROM missing'), script = ctx.script('SELEC 1');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  for (const q of [parse, create, script]) {
+    const error = await q.catch((e: unknown) => e);
+    assert.ok(error instanceof DataFusionError);
+    assert.equal(error.code, q === create ? 'PLAN' : 'SQL_PARSE');
+    await assert.rejects(q.toRows(), (e) => e === error);
+  }
+});

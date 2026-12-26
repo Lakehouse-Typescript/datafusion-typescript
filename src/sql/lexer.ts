@@ -21,6 +21,7 @@ export interface Token {
 const tokenizerError = (m: string, line: number, col: number): DataFusionError =>
   new DataFusionError('SQL_PARSE', `TokenizerError("${m} at Line: ${line}, Column: ${col}")`);
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9';
+const isScalar = (code: number): boolean => code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
 const OPS3 = ['||/', '->>', '!~*', '!~~', '~~*', '<=>', '#>>'], OPS4 = ['!~~*'];
 const OPS2 = ['->', '||', '|>', '=>', '==', '!=', '!~', '<=', '<>', '<<', '<@', '>=', '>>', '::', ':=', '&&', '^@', '~*', '~~', '#>', '#-', '@>', '@?', '@@', '?|', '?&', '|/', '!!'];
 
@@ -66,7 +67,8 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
     }
   };
   const escaped = (p: number): [string, number] => {
-    const l = line, c = colOf(p), bad = (): never => { throw tokenizerError('Unterminated encoded string literal', l, c); };
+    const l = line, c = colOf(p - 1), bad = (): never => { throw tokenizerError('Unterminated encoded string literal', l, c); };
+    const byte = (v: number): string => v > 0 && v < 128 ? String.fromCharCode(v) : bad();
     let s = '';
     for (p++; ;) {
       if (p >= n) bad();
@@ -76,15 +78,45 @@ export function tokenize(sql: string, dialect: Dialect = GENERIC): Token[] {
       const e = sql[p + 1]; p += 2;
       const plain = ({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[e ?? ''];
       if (plain !== undefined) s += plain;
-      else if (e === 'u' || e === 'U') { const k = e === 'u' ? 4 : 8, h = sql.slice(p, p + k); if (!new RegExp(`^[0-9a-fA-F]{${k}}$`).test(h) || parseInt(h, 16) > 0x10ffff) bad(); s += String.fromCodePoint(parseInt(h, 16)); p += k; }
-      else if (e === 'x') { const h = /^[0-9a-fA-F]{1,2}/.exec(sql.slice(p, p + 2)); if (h === null) s += 'x'; else { s += String.fromCharCode(parseInt(h[0], 16)); p += h[0].length; } }
-      else if (e !== undefined && e >= '0' && e <= '7') { const h = /^[0-7]{1,3}/.exec(sql.slice(p - 1, p + 2))![0]; s += String.fromCharCode(parseInt(h, 8) & 255); p += h.length - 1; }
+      else if (e === 'u' || e === 'U') {
+        const k = e === 'u' ? 4 : 8, h = sql.slice(p, p + k), code = parseInt(h, 16);
+        if (h.length !== k || /[^0-9a-fA-F]/.test(h) || code === 0 || !isScalar(code)) bad();
+        s += String.fromCodePoint(code); p += k;
+      } else if (e === 'x') {
+        const h = /^[0-9a-fA-F]{1,2}/.exec(sql.slice(p, p + 2));
+        if (h === null) s += 'x'; else { s += byte(parseInt(h[0], 16)); p += h[0].length; }
+      } else if (e !== undefined && e >= '0' && e <= '7') {
+        const h = /^[0-7]{1,3}/.exec(sql.slice(p - 1, p + 2))![0];
+        s += byte(parseInt(h, 8) & 255); p += h.length - 1;
+      } else if (e === '\0') bad();
       else s += e ?? '';
     }
   };
   const unicode = (p: number): [string, number] => {
-    const [raw, end] = quoted(p, "'", 'plain', 'Unterminated unicode encoded string literal');
-    return [raw.replace(/\\(?:(\\)|\+([0-9a-fA-F]{6})|([0-9a-fA-F]{4}))/g, (_, b: string | undefined, six: string | undefined, four: string | undefined) => (b ? '\\' : String.fromCodePoint(parseInt(six ?? four!, 16)))), end];
+    const fail = (why: string): never => { newlines(i, p); throw tokenizerError(why, line, colOf(p)); };
+    let s = '';
+    for (p++; p < n;) {
+      const ch = sql[p++]!;
+      if (ch === "'") {
+        if (sql[p] !== "'") return [s, p];
+        p++; s += "'"; continue;
+      }
+      if (ch !== '\\') { s += ch; continue; }
+      if (sql[p] === '\\') { p++; s += '\\'; continue; }
+      const long = sql[p] === '+';
+      if (long) p++;
+      let code = 0;
+      for (let k = long ? 6 : 4; k > 0; k--) {
+        if (p === n) fail('Unexpected EOF while parsing hex digit in escaped unicode string.');
+        const digit = charAt(p); p += digit.length;
+        const d = parseInt(digit, 16);
+        if (Number.isNaN(d)) fail('Invalid hex digit in escaped unicode string: ' + digit);
+        code = code * 16 + d;
+      }
+      if (!isScalar(code)) fail('Invalid unicode character: ' + code.toString(16));
+      s += String.fromCodePoint(code);
+    }
+    return fail('Unterminated unicode encoded string literal');
   };
 
   while (i < n) {

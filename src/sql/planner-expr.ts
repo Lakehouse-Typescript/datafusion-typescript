@@ -1,5 +1,5 @@
 // Ported from Apache DataFusion's sql/src/expr (Apache-2.0).
-import { type DataType, Field, isDecimal, isFloat, isList, isNumeric, typeToString } from '../arrow/datatype.ts';
+import { type DataType, Field, debugStr, isDecimal, isFloat, isList, isNumeric, typeToString } from '../arrow/datatype.ts';
 import { DataType as D } from '../arrow/datatype.ts';
 import { type Operator, binarySignature } from '../arrow/coercion.ts';
 import { Scalar } from '../arrow/vector.ts';
@@ -13,6 +13,7 @@ import { execErr, internalErr, notImpl, planErr, sqlErr } from '../util/errors.t
 import { norm, parseInteger } from '../util/num.ts';
 import { parseInterval } from '../util/time.ts';
 import type { Access, FrameBound, FrameSpec, FunctionArg, FunctionCall, Ident, ObjectName, OrderKey, Query, SqlExpr, SqlType, SqlValue, WindowSpec } from './ast.ts';
+import { debugLambda } from './lambda-debug.ts';
 import { identText, nameText } from './parser.ts';
 import type { NamedWindow, PlanSource, Scope } from './scope.ts';
 import { sqlField, typeText } from './sqltype.ts';
@@ -206,7 +207,7 @@ export abstract class ExprPlanner {
         return e.quantifier === 'ANY' ? this.anyOf(l, r, e.op) : this.allOf(l, r, e.op);
       }
       case 'jsonAccess': return this.jsonAccess(e.value, e.path, s, scope);
-      case 'lambda': throw notImpl('Unsupported ast node in sqltorel: Lambda');
+      case 'lambda': throw notImpl(`Unsupported ast node in sqltorel: ${debugLambda(e)}`);
       case 'named': throw notImpl('Unsupported ast node in sqltorel: Named');
       case 'inUnnest': throw notImpl('Unsupported ast node in sqltorel: InUnnest');
       case 'postfix': throw notImpl(`Unsupported SQL unary operator ${e.op === '!' ? 'PGPostfixFactorial' : e.op}`);
@@ -237,7 +238,10 @@ export abstract class ExprPlanner {
         if (!/^[0-9a-fA-F]*$/.test(v.text)) throw planErr(`Invalid HexStringLiteral '${v.text}'`);
         return literal(Uint8Array.from((v.text.length % 2 ? `0${v.text}` : v.text).match(/../g) ?? [], (h) => parseInt(h, 16)));
       }
-      default: throw planErr(`Unsupported Value '${v.text}'`);
+      case 'unicode': case 'national': case 'raw': case 'bytes': {
+        const kind = { unicode: 'UnicodeStringLiteral', national: 'NationalStringLiteral', raw: 'SingleQuotedRawStringLiteral', bytes: 'SingleQuotedByteStringLiteral' }[v.k];
+        throw planErr("Unsupported Value '" + kind + '(' + debugStr(v.text) + ")'");
+      }
     }
   }
   number(text: string, negative: boolean): Expr {

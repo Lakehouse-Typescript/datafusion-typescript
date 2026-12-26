@@ -308,6 +308,7 @@ test('the number of threads', () => {
   const target = (o: SessionOptions): string | null => { const c = new SessionContext(o); open.push(c); return c.state.config.get('execution.target_partitions'); };
   assert.equal(target({ threads: 3 }), '3');
   assert.equal(target({ threads: 3, settings: { 'execution.target_partitions': 5 } }), '5');
+  assert.equal(target({ threads: 3, settings: { 'datafusion.execution.target_partitions': 5 } }), '5');
   assert.equal(target({}), target({ threads: 1 }));
 });
 /** Runs a program of its own, which has to end by itself. */

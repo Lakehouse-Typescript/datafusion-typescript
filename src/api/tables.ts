@@ -81,7 +81,7 @@ async function* batches(schema: Schema, ctx: TaskContext, scan: (signal: AbortSi
     if (x instanceof RecordBatch) {
       yield* flush();
       x.checked();
-      yield schema.fields.length === x.schema.fields.length && schema.equals(x.schema) ? x : x.project(schema.fields.map((f) => { const i = x.schema.indexOf(f.name); if (i < 0) throw execErr(`A batch of the table lacks the column ${JSON.stringify(f.name)}`); return i; })).withSchema(schema);
+      yield schema.fields.length === x.schema.fields.length && schema.equals(x.schema) ? x : x.project(schema.fields.map((f) => { const i = x.schema.indexOf(f.name); if (i < 0) throw execErr(`A batch of the table lacks the column ${JSON.stringify(f.name)}`); return i; })).withSchema(schema).checked();
       return;
     }
     if (Array.isArray(x)) for (const r of x as readonly object[]) held.push(r); else held.push(x);
