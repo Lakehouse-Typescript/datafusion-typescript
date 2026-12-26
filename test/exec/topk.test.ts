@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { RecordBatch } from '../../src/arrow/batch.ts';
 import { DataType as D, Field } from '../../src/arrow/datatype.ts';
-import type { Raw } from '../../src/arrow/vector.ts';
+import { type Raw, Vector } from '../../src/arrow/vector.ts';
 import { PartitionedTopKExec } from '../../src/exec/partitioned-topk.ts';
 import { SortExec } from '../../src/exec/sort.ts';
+import { CHUNK, Scanner } from '../../src/exec/topk.ts';
 import { MaxHeap } from '../../src/util/heap.ts';
 import { TestSession } from '../support/engine.ts';
 import { batchOf, collect, context, feed, keysOf, schemaOf, text } from '../support/exec.ts';
@@ -24,6 +25,43 @@ test('the first rows are those of a complete sort', async () => {
     }
   }
 });
+test('a changing Top-K bound does not scan an entire large dictionary for each chunk', () => {
+  let reads = 0;
+  class Counted extends Vector {
+    override get(i: number): Raw { reads++; return super.get(i); }
+  }
+  const dict = new Counted(D.Int32, 8 * CHUNK, Int32Array.from({ length: 8 * CHUNK }, (_, i) => i));
+  const v = Vector.encoded(D.Int32, Int32Array.from({ length: CHUNK }, (_, i) => i), dict);
+  const scan = new Scanner(keysOf(S, '0')[0]!, D.Int32);
+  for (let i = 0; i < 16; i++) assert.equal(scan.scan(v, CHUNK - i, true, 0, CHUNK), CHUNK - i);
+  assert.ok(reads <= 16 * CHUNK, `read ${reads} entries for ${16 * CHUNK} rows`);
+});
+
+test('dictionary Top-K agrees with decoded text before and after caching a bound', () => {
+  const words = ['a', 'b', 'c', '\ue000', '😀'], codes = Int32Array.of(2, 0, 1, 3, 4, 0, 1, 2);
+  for (const key of ['2', '2 first', '2 desc', '2 desc first']) {
+    const scan = new Scanner(keysOf(S, key)[0]!, D.Utf8);
+    for (const values of [words, [...words].reverse(), ['b', null, 'a', '😀', '\ue000']]) {
+      const dict = Vector.from(D.Utf8, values);
+      const v = Vector.encoded(D.Utf8, codes, dict, Uint8Array.of(1, 1, 1, 1, 1, 0, 1, 1));
+      const plain = v.plain();
+      for (const bound of ['b', '\ue000', '😀', null]) for (const strict of [true, false]) {
+        for (const [start, end] of [[1, 5], [4, 8], [0, 8]] as const) {
+          const rows = (col: Vector) => scan.out.slice(0, scan.scan(col, bound, strict, start, end));
+          assert.deepEqual(rows(v), rows(plain), `${key} ${bound} ${strict} [${start}, ${end})`);
+        }
+      }
+    }
+  }
+});
+
+test('a cached dictionary distinguishes positive and negative zero bounds', () => {
+  const scan = new Scanner(keysOf(S, '1')[0]!, D.Float64);
+  const v = Vector.encoded(D.Float64, Int32Array.of(0, 1), Vector.from(D.Float64, [-0, 0]));
+  assert.equal(scan.scan(v, -0, false, 0, 2), 1);
+  assert.equal(scan.scan(v, 0, false, 0, 2), 2);
+});
+
 test('partitions tell each other what is still wanted', async () => {
   const parts = [batches(Array.from({ length: 300 }, (_, i) => [i, 0, 'a', i]), 50), batches(Array.from({ length: 300 }, (_, i) => [299 - i, 0, 'b', i]), 50)];
   const sort = new SortExec(keysOf(S, '0'), feed(S, parts.map((p) => () => p)).plan, { fetch: 3, preserve: true }), { ctx } = context();

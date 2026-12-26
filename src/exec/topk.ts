@@ -78,14 +78,28 @@ export class Scanner {
   private readonly nullsFirst: boolean;
   private readonly order: RawOrder;
   readonly out = new Int32Array(CHUNK);
-  private flags: { readonly dict: Vector; readonly bound: Raw; readonly strict: boolean; readonly pass: Uint8Array } | null = null;
+  private flags: { readonly dict: Vector; readonly bound: Raw; readonly strict: boolean; rows: number; pass: Uint8Array | null } | null = null;
   constructor(k: PhysicalSortKey, type: DataType) { this.descending = k.descending; this.nullsFirst = k.nullsFirst; this.order = rawOrder(k, type); }
   /** Puts the rows of a chunk into `out` and returns how many there are. `strict` leaves out rows equal to the bound. */
   scan(v: Vector, bound: Raw, strict: boolean, from: number, to: number): number {
     const { out } = this;
     let n = 0;
     if (v.codes !== null) {
-      const pass = this.passing(v.dict!, bound, strict), { codes, validity } = v, ofNull = this.passes(null, bound, strict) ? 1 : 0;
+      const { codes, validity } = v, dict = v.dict!, pass = this.passing(dict, bound, strict, to - from);
+      if (pass === null) {
+        if (typeof bound === 'string' && !HIGH.test(bound) && dict.codes === null && dict.validity === null) {
+          // As in strings(), compare the text directly, without decoding the column.
+          const d = dict.data as string[], { descending, nullsFirst } = this;
+          for (let i = from; i < to; i++) {
+            const x = d[codes[i]!]!;
+            if (validity !== null && validity[i] === 0 ? nullsFirst : x === bound ? !strict : descending ? x > bound : x < bound) out[n++] = i;
+          }
+          return n;
+        }
+        for (let i = from; i < to; i++) if (this.passes(v.get(i), bound, strict)) out[n++] = i;
+        return n;
+      }
+      const ofNull = this.passes(null, bound, strict) ? 1 : 0;
       if (validity === null) for (let i = from; i < to; i++) { out[n] = i; n += pass[codes[i]!]!; }
       else for (let i = from; i < to; i++) { out[n] = i; n += validity[i] === 1 ? pass[codes[i]!]! : ofNull; }
       return n;
@@ -117,13 +131,18 @@ export class Scanner {
     } else if (descending) for (let i = from; i < to; i++) { out[n] = i; n += d[i]! < b ? 0 : 1; } else for (let i = from; i < to; i++) { out[n] = i; n += d[i]! > b ? 0 : 1; }
     return n;
   }
-  /** Which dictionary entries pass. */
-  private passing(dict: Vector, bound: Raw, strict: boolean): Uint8Array {
-    const f = this.flags;
-    if (f !== null && f.dict === dict && f.bound === bound && f.strict === strict) return f.pass;
+  /** Only test a whole dictionary once at least that many rows have used the same bound. */
+  private passing(dict: Vector, bound: Raw, strict: boolean, rows: number): Uint8Array | null {
+    let f = this.flags;
+    if (f === null || f.dict !== dict || !Object.is(f.bound, bound) || f.strict !== strict) {
+      this.flags = f = { dict, bound, strict, rows: 0, pass: null };
+    }
+    if (f.pass !== null) return f.pass;
+    f.rows += rows;
+    if (f.rows < dict.length) return null;
     const pass = new Uint8Array(dict.length);
     for (let i = 0; i < pass.length; i++) if (this.passes(dict.get(i), bound, strict)) pass[i] = 1;
-    this.flags = { dict, bound, strict, pass };
+    f.pass = pass;
     return pass;
   }
 }
