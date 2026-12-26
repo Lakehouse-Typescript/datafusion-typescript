@@ -334,3 +334,13 @@ async function idle(): Promise<void> {
   for (let i = 0; i < 250 && running.size > 0; i++) await sleep(20);
   assert.equal(running.size, 0, 'workers still have a query');
 }
+
+test('the built subpaths share Arrow classes and memory pools', { skip: !existsSync(join(import.meta.dirname, '../../dist/index.js')) }, async () => {
+  const load = (name: string) => import(name);
+  const root = await load('datafusion-typescript');
+  const arrow = await load('datafusion-typescript/arrow');
+  const engine = await load('datafusion-typescript/engine');
+  assert.equal(root.RecordBatch, arrow.RecordBatch);
+  assert.equal(root.Vector, arrow.Vector);
+  assert.equal(root.FairSpillPool, engine.FairSpillPool);
+});
