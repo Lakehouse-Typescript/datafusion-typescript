@@ -22,7 +22,7 @@ interface Named { readonly $k: string }
 /** Fields that only remember what can be computed again, each with the value it starts with. */
 const CACHES: readonly (readonly [abstract new (...args: never[]) => object, Readonly<Record<string, unknown>>])[] = [
   [PhysicalExprBase, { key_: null, used: null, lastSchema: null, lastField: null }], [ScalarCall, { argFields: null, forSchema: null }], [Case, { lookup: undefined }], [Binary, { parts: null }], [FileScan, { eq: null, valid_: null }],
-  [DynamicFilter, { seen: -1 }], [JoinTable, { dict: null, dictGroups: null }],
+  [DynamicFilter, { seen: -1 }], [JoinTable, { dict: null }],
 ];
 const NO_CACHES: Readonly<Record<string, unknown>> = {};
 const cachesByClass = new Map<number, Readonly<Record<string, unknown>>>();

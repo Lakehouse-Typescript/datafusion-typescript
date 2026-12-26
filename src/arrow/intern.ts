@@ -183,13 +183,13 @@ class ColumnTable {
     const n = v.length;
     if (v.codes !== null) {
       const d = v.dict!, id = seriesOf(d);
-      if (d.length <= Math.max(64, n) || this.lastDict === id || this.seenDict === id) {
+      // A lookup cannot keep misses across inserts. Its temporary table should fit in the batch.
+      if (d.length <= n || (insert && (d.length <= 64 || this.lastDict === id || this.seenDict === id))) {
         if (this.lastDict !== id || !insert) { this.lastIds = new Int32Array(d.length).fill(-2); this.lastDict = insert ? id : null; }
         else if (this.lastIds.length < d.length) { const more = new Int32Array(d.length).fill(-2); more.set(this.lastIds); this.lastIds = more; }
         return this.viaDict(v, insert);
       }
-      // A large dictionary pays off from its second batch on.
-      this.seenDict = id;
+      if (insert) this.seenDict = id;
       v = v.plain();
     }
     const out = new Int32Array(n), before = this.size;

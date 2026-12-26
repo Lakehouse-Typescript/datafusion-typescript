@@ -77,6 +77,7 @@ export interface Found {
 }
 /** How many rows are done in one go. */
 const STEP = 1 << 16;
+const NO_GROUPS = new Int32Array(0);
 function* index(keys: readonly Vector[], n: number, nullsMatch: boolean): Generator<undefined, Found, undefined> {
   let usable: Uint8Array | null = null;
   if (!nullsMatch) for (const k of keys) usable = andValidity(usable, k.validBytes());
@@ -186,21 +187,41 @@ export class JoinTable implements KeySet {
     for (;;) { const r = steps.next(); if (r.done) return new JoinTable(r.value); await ctx.breathe(); }
   }
 
-  /** The dictionary of the last keys, and the group of each of its entries once that pays off. */
-  private dict: object | null = null;
-  private dictGroups: Int32Array | null = null;
+  /** Groups for the first `filled` entries of the last dictionary, and rows probed without that cache. */
+  private dict: { id: object; groups: Int32Array; filled: number; rows: number } | null = null;
+  private dictionaryGroups(dict: Vector, n: number): Int32Array | null {
+    const id = seriesOf(dict);
+    if (this.dict?.id !== id) this.dict = { id, groups: NO_GROUPS, filled: 0, rows: 0 };
+    const cache = this.dict, missing = dict.length - cache.filled;
+    if (missing <= 0) return cache.groups;
+    // A filter may leave few rows. Once the dictionary repeats, allow up to four sequential
+    // lookups per probe, since the next batches can then use the codes directly.
+    const budget = cache.rows === 0 ? n : 4 * (cache.rows + n);
+    if (missing > budget) { cache.rows += n; return null; }
+
+    const more = this.search([dict.slice(cache.filled, missing)], missing);
+    if (cache.filled === 0) cache.groups = more;
+    else {
+      // File dictionaries can grow by just one entry per batch.
+      if (dict.length > cache.groups.length) {
+        const all = new Int32Array(Math.max(dict.length, 2 * cache.groups.length));
+        all.set(cache.groups);
+        cache.groups = all;
+      }
+      cache.groups.set(more, cache.filled);
+    }
+    cache.filled = dict.length;
+    cache.rows = 0;
+    return cache.groups;
+  }
+
   /** The group of each key, -1 for keys that no build row has. */
   find(keys: readonly Vector[], n: number): Int32Array {
+    if (n === 0) return NO_GROUPS;
     const k = keys[0];
     if (keys.length !== 1 || k!.codes === null || k!.dict!.nullCount > 0) return this.search(keys, n);
-    const { codes, validity } = k!, dict = k!.dict!, id = seriesOf(dict);
-    if (this.dict !== id) { this.dict = id; this.dictGroups = null; if (dict.length > n) return this.search(keys, n); }
-    let of = this.dictGroups;
-    if (of === null || of.length < dict.length) {
-      const have = of?.length ?? 0, more = this.search([dict.slice(have, dict.length - have)], dict.length - have);
-      if (of !== null) { const all = new Int32Array(dict.length); all.set(of); all.set(more, have); of = all; } else of = more;
-      this.dictGroups = of;
-    }
+    const { codes, validity } = k!, of = this.dictionaryGroups(k!.dict!, n);
+    if (of === null) return this.search(keys, n);
     const out = new Int32Array(n);
     const none = validity === null || validity.every((x) => x === 1) ? -1 : this.search([Vector.nulls(k!.type, 1)], 1)[0]!;
     if (validity === null) for (let i = 0; i < n; i++) out[i] = of[codes![i]!]!;
@@ -208,16 +229,15 @@ export class JoinTable implements KeySet {
     return out;
   }
   private search(keys: readonly Vector[], n: number): Int32Array {
-    const { extent, groups, marks } = this, out = new Int32Array(n);
+    const { extent, groups, marks } = this;
     if (extent !== null) {
-      const v = asWhole(keys[0]!) ?? asNumbers(keys[0]!, n);
+      const out = new Int32Array(n), v = asWhole(keys[0]!) ?? asNumbers(keys[0]!, n);
       if (marks !== null) places(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, marks, groups!, out);
       else lookUp(cls(v.data))(v.data as NumData, v.validity, extent.low, extent.span, groups!, out);
       return out;
     }
-    const slots = this.hash!.find(keys, n);
-    if (groups === null) return slots;
-    for (let i = 0; i < n; i++) { const s = slots[i]!; out[i] = s < 0 ? -1 : groups[s]! - 1; }
+    const out = this.hash!.find(keys, n);
+    if (groups !== null) for (let i = 0; i < n; i++) { const s = out[i]!; out[i] = s < 0 ? -1 : groups[s]! - 1; }
     return out;
   }
   contains(keys: readonly Vector[], n: number): Vector {

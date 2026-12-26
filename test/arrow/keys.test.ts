@@ -56,6 +56,52 @@ test('zeros of both signs are one key unless they must differ', () => {
   assert.deepEqual(Array.from(new KeyTable([D.Float64], true, true).intern([v], 5)), [0, 1, 2, 1, 0]);
 });
 
+test('a few join probes do not read a whole dictionary, even after it grows', () => {
+  let reads = 0;
+  const series = {}, words = Array.from({ length: 4096 }, (_, i) => `key${i}`);
+  const dictionary = (n: number): Vector => Vector.ofSeries(D.Utf8, new Proxy(words.slice(0, n), {
+    get(target, key) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key);
+    },
+  }), series);
+  for (const startSmall of [false, true]) {
+    const table = JoinTable.of([Vector.from(D.Utf8, ['key1', 'key4095'])], 2, false);
+    if (startSmall) table.find([Vector.encoded(D.Utf8, Int32Array.of(1, 0), dictionary(2))], 2);
+    const dict = dictionary(words.length);
+    reads = 0;
+    for (let i = 0; i < 8; i++) {
+      const v = Vector.encoded(D.Utf8, Int32Array.of(1, 4095, 2, 1), dict);
+      assert.deepEqual(table.find([v], 4), Int32Array.of(0, 1, -1, 0));
+    }
+    assert.ok(reads <= 32, `read ${reads} entries for 32 probes`);
+    // Once enough rows use the dictionary, later batches should use only the codes.
+    const codes = Int32Array.from({ length: 512 }, (_, i) => i);
+    for (let i = 0; i < 32; i++) {
+      const found = table.find([Vector.encoded(D.Utf8, codes, dict)], codes.length);
+      assert.equal(found[1], 0);
+      assert.equal(found[511], -1);
+    }
+    assert.ok(reads <= 2 * dict.length, `read ${reads} entries of a repeated dictionary`);
+  }
+});
+
+test('join probes agree with decoded keys as dictionaries grow, repeat and change', () => {
+  const words = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  for (const nullsMatch of [true, false]) {
+    const build = Vector.from(D.Utf8, ['g', 'd', 'a', 'a', null, 'b']);
+    const table = JoinTable.of([build], build.length, nullsMatch), plain = JoinTable.of([build], build.length, nullsMatch);
+    for (const values of [words, words.toReversed()]) {
+      const series = {};
+      for (const n of [3, 4, 5, 3, 6, 8, 8]) {
+        const dict = Vector.ofSeries(D.Utf8, values.slice(0, n), series);
+        const v = Vector.encoded(D.Utf8, Int32Array.of(n - 1, 0, 1, 2), dict, Uint8Array.of(1, 1, 0, 1));
+        assert.deepEqual(table.find([v], v.length), plain.find([v.plain()], v.length));
+      }
+    }
+  }
+});
+
 test('rows of a join by key', () => {
   for (const kinds of [...Object.keys(DRAWS).map((k) => [k]), ['few', 'negative'], ['text', 'dense']]) for (const nullsMatch of [false, true]) for (const size of [0, 1, 40, 3000]) {
     const at = `${kinds}, ${size} rows${nullsMatch ? ', nulls match' : ''}`, build = kinds.map((k) => column(k, size)), table = JoinTable.of(kinds.map((k, i) => vector(k, build[i]!, null)), size, nullsMatch);
