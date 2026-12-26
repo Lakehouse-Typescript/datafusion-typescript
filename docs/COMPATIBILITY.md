@@ -1,4 +1,4 @@
-# How close it is to Apache DataFusion
+# Apache DataFusion compatibility
 
 The yardstick is Apache DataFusion **56.0.0**: its own test suite, and its Python package run side by side with this one.
 
@@ -53,7 +53,7 @@ To focus on a single file, pass its name as a pattern, for example `npm run slt 
 
 "Rows the same" allows for another order where the query leaves it open, and compares floating point numbers to 9 digits.
 
-## Differences you may notice
+## Query behavior in TypeScript
 
 **Order.** Without `ORDER BY` the order of rows is not defined in either engine. Among rows that `ORDER BY` calls equal, this
 engine keeps the order of the input; DataFusion does not promise one.
@@ -107,13 +107,13 @@ settings about Tokio's threads have no effect.
 **Spark functions** (`functions: 'spark'`): `weekday` of a day outside the calendar of chrono is NULL and not 0, `collect_set`
 may give its values in another order.
 
-## Not there
+## Storage and query interfaces
 
-- Parquet: LZO compression, writing `INT96`, intervals with nanoseconds, unions, and content-defined chunking.
-- Substrait plans, and the `datafusion-ffi` and protobuf formats, which are about other programs built on the Rust libraries.
-- Object stores: there is a store for local files and an interface for your own, but none for S3, Azure or Google Cloud.
+- Query local files directly. For S3, Azure, or Google Cloud, supply your own object store through the storage interface.
+- Use Parquet files with compatible encodings. Convert LZO compression, nanosecond intervals and unions before use. For writes, choose a timestamp type in place of `INT96` and use standard chunking.
+- Use SQL or the DataFrame API to express a query. For Substrait plans, `datafusion-ffi` or protobuf exchange, use the Rust integration tools.
 
-## More than the original
+## TypeScript features
 
 - Typed frames, SQL templates with parameters, and functions and tables written in TypeScript.
 - Choices for how values become JavaScript, such as `toRows({ integers: 'bigint' })`.

@@ -339,7 +339,7 @@ console.log(await open.sql(`SELECT max(id) AS id FROM 'events.csv.gz'`).first())
 - With a schema, columns of Parquet, JSON, Arrow and Avro files are matched by name. Columns that a file lacks are null, or an
   error if they are `notNull`. The columns of CSV files are matched by position, and it is an error if the names in the first line
   are others than those of the schema.
-- It is an error to read a file or a folder that is not there, or a pattern that nothing fits.
+- Use an existing file or folder, or a pattern that matches at least one file. An empty match raises an error.
 - Writing adds files to a folder that has some already. A write that fails leaves none.
 
 ## Files that are elsewhere
@@ -503,11 +503,11 @@ error as `cause`; those of `scan` in `defineTable` and of file stores arrive as 
 | `PLAN`, `SCHEMA` | the query makes no sense: a table, column or function is missing, or types do not fit |
 | `EXECUTION`, `ARROW`, `PARQUET` | a value or a file is wrong: a division by zero, a text that is no number, a damaged file |
 | `RESOURCES` | the memory limit is too small, or a query is nested too deeply |
-| `IO` | a file is not there, or cannot be read or written |
+| `IO` | Check the file path and read/write permissions. |
 | `CANCELLED` | the session was closed |
 | `EXTERNAL` | a function of yours failed |
 | `CONFIGURATION` | a setting does not exist or has a wrong value, or a URL needs a store |
-| `NOT_IMPLEMENTED` | the engine cannot do this |
+| `NOT_IMPLEMENTED` | Choose an operation listed in the [compatibility guide](COMPATIBILITY.md). |
 | `INTERNAL`, `OPTIMIZER` | a bug of the engine |
 
 ```ts
