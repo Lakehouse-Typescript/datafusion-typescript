@@ -1,8 +1,8 @@
-# datafusion-typescript
+# DataFusion TypeScript — SQL and typed DataFrames
 
-[Apache DataFusion](https://datafusion.apache.org) in TypeScript: a query engine for SQL and typed DataFrames that runs inside
-your Node.js program. It reads and writes Parquet, CSV, JSON, Arrow and Avro, streams results, and spills to disk under a
-memory limit. It is a port of DataFusion 56, with no native code and no dependencies.
+Query Parquet, CSV, JSON, Arrow, and Avro data in Node.js with SQL and typed DataFrames. This TypeScript port of [Apache DataFusion](https://datafusion.apache.org) 56 reads and writes all five formats, streams results, and spills to disk under a memory budget. It uses zero runtime dependencies.
+
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](docs/GUIDE.md) · [API](docs/API.md) · [Benchmarks](docs/BENCHMARKS.md)
 
 ```sh
 npm install datafusion-typescript

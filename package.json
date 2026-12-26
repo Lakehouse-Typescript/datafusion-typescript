@@ -1,7 +1,7 @@
 {
   "name": "datafusion-typescript",
   "version": "0.1.0",
-  "description": "Apache DataFusion's query engine in TypeScript: SQL and DataFrames over columnar data, with zero dependencies",
+  "description": "Query Parquet, CSV, JSON, Arrow, and Avro data in Node.js with SQL and typed DataFrames.",
   "keywords": [
     "datafusion",
     "sql",
