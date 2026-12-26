@@ -1,7 +1,7 @@
 // Ported from Apache DataFusion's physical-plan/topk/mod.rs (Apache-2.0).
 /* Finding the first few rows of a sort order without sorting everything. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
-import { cmpNum, cmpRaw, cmpTotal } from '../arrow/compare.ts';
+import { cmpRaw, cmpTotal } from '../arrow/compare.ts';
 import { type DataType, type Schema, isFloat, isNested, valueType } from '../arrow/datatype.ts';
 import { SharedBytes, rowBytes, sizeExact } from '../arrow/size.ts';
 import { type Raw, Scalar, type Vector, storageOf } from '../arrow/vector.ts';
@@ -14,10 +14,10 @@ import type { MemoryReservation } from './memory.ts';
 import { LargeTopK, MANY } from './topk-large.ts';
 
 export type RawOrder = (a: Raw, b: Raw) => number;
-/** Orders values of a sort key. With `sql`, -0.0 equals 0.0 as in `<` and `=`; sorting puts it first. */
-export function rawOrder(k: PhysicalSortKey, type: DataType, sql = false): RawOrder {
+/** Orders values of a sort key, with -0.0 before 0.0 in ascending order. */
+export function rawOrder(k: PhysicalSortKey, type: DataType): RawOrder {
   const t = valueType(type), sign = k.descending ? -1 : 1, nulls = k.nullsFirst ? -1 : 1, inside = nulls === sign ? 1 : -1; // nulls inside nested values go where the outer ones go
-  const values: RawOrder = isFloat(t) ? (sql ? cmpNum : cmpTotal) as RawOrder : (a, b) => cmpRaw(t, a, b, inside, !sql);
+  const values: RawOrder = isFloat(t) ? cmpTotal as RawOrder : (a, b) => cmpRaw(t, a, b, inside, true);
   return (a, b) => (a === null || b === null ? (a === b ? 0 : a === null ? nulls : -nulls) : sign * values(a, b));
 }
 export const compareRows = (orders: readonly RawOrder[], n = orders.length) => (a: readonly Raw[], b: readonly Raw[]): number => {
@@ -43,6 +43,8 @@ function thresholdFilter(keys: Ordering, values: readonly Scalar[]): PhysicalExp
     const same: PhysicalExpr = value.isNull ? new Binary(isNull, 'OR', new Binary(expr, '=', v)) : new Binary(expr, '=', v);
     parts.push(equal === null ? before : new Binary(equal, 'AND', before));
     equal = equal === null ? same : new Binary(equal, 'AND', same);
+    // SQL equates both signs of zero. A better sign wins even when the remaining keys are worse.
+    if (value.value === 0 && isFloat(valueType(value.type))) { parts.push(equal); break; }
   }
   return parts.length === 0 ? null : parts.reduce((a, b) => new Binary(a, 'OR', b));
 }
@@ -175,7 +177,7 @@ class TopK {
   private readonly types: readonly DataType[];
   private readonly compare: (a: readonly Raw[], b: readonly Raw[]) => number;
   private readonly comparePrefix: (a: readonly Raw[], b: readonly Raw[]) => number;
-  /** Orders rows as the filter does, which may know only some of the keys. */
+  /** Compares the shared bound in sort order up to the first nested key. */
   private readonly compareFilter: (a: readonly Raw[], b: readonly Raw[]) => number;
   private readonly filterKeys: number;
   private readonly scanner: Scanner;
@@ -195,7 +197,7 @@ class TopK {
     this.compare = compareRows(orders);
     this.comparePrefix = compareRows(orders, o.prefix);
     this.filterKeys = nested < 0 ? keys.length : nested;
-    this.compareFilter = compareRows(keys.map((k, i) => rawOrder(k, types[i]!, true)), this.filterKeys);
+    this.compareFilter = compareRows(orders, this.filterKeys);
     this.scanner = new Scanner(keys[0]!, types[0]!);
     this.scratch = keys.map(() => null);
     this.heap = new MaxHeap(this.compareEntries);
@@ -224,8 +226,8 @@ class TopK {
     const below = limit !== null && filterKeys > 0, bound = below && (first === null || this.compare(limit, first) < 0) ? limit : first;
     const n = bound === null ? to - at : scanner.scan(columns[0]!, bound[0]!, only && filterKeys > 0, at, to);
     if (n === 0) return 0;
-    // A row before the worst one is within the limit too, except that the filter does not tell -0.0 from 0.0.
-    const check = below && (first === null || this.compare(first, limit) > 0 || limit.includes(0)), leads = (from.leads ??= this.leads(columns[0]!));
+    // A row before the worst one is within the limit too if the local bound is tighter.
+    const check = below && (first === null || this.compare(first, limit) > 0), leads = (from.leads ??= this.leads(columns[0]!));
     let added = 0;
     for (let c = 0; c < n; c++) {
       const index = bound === null ? at + c : scanner.out[c]!, lead = leads === NONE ? NaN : leads[index]!, worst = heap.size < fetch ? null : heap.max!, sure = worst === null || lead < worst.lead;

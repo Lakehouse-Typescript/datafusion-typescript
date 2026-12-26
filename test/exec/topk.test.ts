@@ -62,6 +62,22 @@ test('a cached dictionary distinguishes positive and negative zero bounds', () =
   assert.equal(scan.scan(v, 0, false, 0, 2), 2);
 });
 
+test('a better sign of zero wins across batches and partitions even with worse later keys', async () => {
+  for (const desc of [false, true]) {
+    const first = desc ? -0 : 0, better = desc ? 0 : -0;
+    const [a, b] = batches([[1, first, 'a', 0], [1, better, 'z', 1]], 1);
+    for (const keys of [[desc ? '1 desc' : '1'], ['0', desc ? '1 desc' : '1', '2']]) {
+      const order = keysOf(S, ...keys), { ctx } = context();
+      const local = new SortExec(order, feed(S, [() => [a!, b!]]).plan, { fetch: 1 });
+      assert.equal((await collect(local.execute(0, ctx)))[0]!.column('id')!.get(0), 1);
+      const shared = new SortExec(order, feed(S, [() => [a!], () => [b!]]).plan, { fetch: 1, preserve: true });
+      await collect(shared.execute(0, ctx));
+      assert.equal(shared.filter!.column(b!).get(0), true);
+      assert.equal((await collect(shared.execute(1, ctx)))[0]!.column('id')!.get(0), 1);
+    }
+  }
+});
+
 test('partitions tell each other what is still wanted', async () => {
   const parts = [batches(Array.from({ length: 300 }, (_, i) => [i, 0, 'a', i]), 50), batches(Array.from({ length: 300 }, (_, i) => [299 - i, 0, 'b', i]), 50)];
   const sort = new SortExec(keysOf(S, '0'), feed(S, parts.map((p) => () => p)).plan, { fetch: 3, preserve: true }), { ctx } = context();
