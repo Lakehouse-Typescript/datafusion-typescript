@@ -6,7 +6,7 @@ import { GrowingBytes, widthOf } from '../../arrow/size.ts';
 import { rowComparator, type SortOptions } from '../../arrow/sort.ts';
 import { sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
-import { ObjectBytes, doc, fit } from './state.ts';
+import { ObjectBytes, allValid, doc, fit } from './state.ts';
 
 /** Keeps one row per group. Rows are copied out of their batches and thinned out when most have been replaced. */
 class Kept {
@@ -76,7 +76,7 @@ class Edge implements Accumulator {
   merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void {
     this.offer(state[0]!, state.slice(1, -1), state[state.length - 1]!.plain().data as Uint8Array, groups, numGroups);
   }
-  private offer(v: Vector, order: readonly Vector[], usable: Uint8Array | null, groups: Int32Array, numGroups: number, sorted = false): void {
+  protected offer(v: Vector, order: readonly Vector[], usable: Uint8Array | null, groups: Int32Array, numGroups: number, sorted = false): void {
     const { kept, last, lateTies } = this, n = v.length, rows: number[] = [], base = kept.total;
     kept.resize(numGroups);
     this.bytes.note(n, numGroups);
@@ -152,3 +152,27 @@ const edge = (name: string, last: boolean, any: boolean, text: string): Aggregat
 export const firstValue = edge('first_value', false, false, 'Returns the first element in an aggregation group according to the requested ordering. If no ordering is given, returns an arbitrary element from the group.');
 export const lastValue = edge('last_value', true, false, 'Returns the last element in an aggregation group according to the requested ordering. If no ordering is given, returns an arbitrary element from the group.');
 export const anyValue = edge('any_value', false, true, 'Returns an arbitrary non-null value from a group, or NULL if the group contains only NULL values.');
+
+/** Keep the first non-null value at the minimum or maximum non-null key. */
+class ArgExtreme extends Edge {
+  constructor(args: AggregateArgs, descending: boolean) {
+    super({ ...args, orderBy: [{ descending, nullsFirst: false }], orderByTypes: [args.argTypes[1]!], presorted: false }, false, false);
+  }
+  override update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
+    this.offer(args[0]!, [args[1]!], allValid(args), groups, numGroups);
+  }
+}
+
+function argExtreme(name: string, descending: boolean): AggregateFunction {
+  return {
+    name, signature: signature(sig.any(2)),
+    returnType: ([type]) => type!,
+    returnField: ([field]) => field!.withNullable(true).withName(name),
+    create: (args) => new ArgExtreme(args, descending),
+    stateTypes: (args) => [args.argTypes[0]!, args.argTypes[1]!, D.Boolean],
+    ignoresDistinct: true,
+    doc: doc('General', 'Returns the first value at the ' + (descending ? 'largest' : 'smallest') + ' key, skipping null pairs.', name + '(value, key)'),
+  };
+}
+export const argMin = argExtreme('arg_min', false);
+export const argMax = argExtreme('arg_max', true);

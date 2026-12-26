@@ -153,7 +153,7 @@ const pair = (name: string, aliases: string[], x: 0 | 1, result: PairResult, tex
 
 const slope = (n: number, sxx: number, sxy: number): number | undefined => (n <= 1 || sxx === 0 ? undefined : sxy / n / (sxx / n));
 export const statistics: readonly AggregateFunction[] = [
-  one('var', ['var_sample', 'var_samp'], 1, false, 'General', 'Returns the statistical sample variance of a set of numbers.'),
+  one('var', ['var_sample', 'var_samp', 'variance'], 1, false, 'General', 'Returns the statistical sample variance of a set of numbers.'),
   one('var_pop', ['var_population'], 0, false, 'General', 'Returns the statistical population variance of a set of numbers.'),
   one('stddev', ['stddev_samp'], 1, true, 'Statistical', 'Returns the standard deviation of a set of numbers.'),
   one('stddev_pop', [], 0, true, 'Statistical', 'Returns the population standard deviation of a set of numbers.'),

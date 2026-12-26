@@ -4,8 +4,8 @@ import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts'
 import { notImpl } from '../../util/errors.ts';
 import { approxDistinct } from './approx.ts';
 import { bitAnd, bitOr, bitXor, boolAnd, boolOr } from './bits.ts';
-import { arrayAgg, median, nthValue, percentileCont, stringAgg } from './collect.ts';
-import { anyValue, firstValue, lastValue } from './first_last.ts';
+import { arrayAgg, median, mode, nthValue, percentileCont, stringAgg } from './collect.ts';
+import { anyValue, argMax, argMin, firstValue, lastValue } from './first_last.ts';
 import { createSlidingMinMax, max, min } from './minmax.ts';
 import { avg, count, sum } from './numeric.ts';
 import { doc } from './state.ts';
@@ -23,7 +23,7 @@ const grouping: AggregateFunction = {
 };
 
 export const aggregateFunctions: readonly AggregateFunction[] = [
-  count, sum, avg, min, max, median, percentileCont, arrayAgg, stringAgg, firstValue, lastValue, anyValue, nthValue,
+  count, sum, avg, min, max, argMin, argMax, median, mode, percentileCont, arrayAgg, stringAgg, firstValue, lastValue, anyValue, nthValue,
   bitAnd, bitOr, bitXor, boolAnd, boolOr, ...statistics, approxDistinct, approxMedian, approxPercentileCont, approxPercentileContWithWeight, grouping,
 ];
 

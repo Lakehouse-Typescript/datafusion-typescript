@@ -264,8 +264,8 @@ test('percentile_cont at the ends becomes min or max', () => {
 
 test('names, signatures and documentation', () => {
   const names = aggregateFunctions.flatMap((f) => [f.name, ...(f.aliases ?? [])]);
-  assert.equal(names.length, 46);
-  assert.equal(new Set(names).size, 46);
+  assert.equal(names.length, 50);
+  assert.equal(new Set(names).size, 50);
   for (const f of aggregateFunctions) assert.ok(f.doc && f.doc.description.endsWith('.') && f.doc.syntax.startsWith(`${f.name}(`), f.name);
 });
 

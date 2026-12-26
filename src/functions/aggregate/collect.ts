@@ -9,7 +9,7 @@ import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { execErr, internalErr, notImpl, planErr } from '../../util/errors.ts';
 import { norm, rustFloat } from '../../util/num.ts';
-import { NullResult, max, min } from './minmax.ts';
+import { NullResult, max, min, order } from './minmax.ts';
 import { ObjectBytes, allValid, doc, fit, fitWith, fromDoubles } from './state.ts';
 
 /** Remembers every row, to lay them out group by group in arrival order. */
@@ -401,4 +401,43 @@ export const median: AggregateFunction = {
   create: (a) => createPercentile(a, 'median', () => ({ get: () => 0.5 })),
   stateTypes: percentileState,
   doc: doc('General', 'Returns the median value in the specified column.', 'median(expression)'),
+};
+
+/** Keep typed rows so a final group can count values across partition boundaries. */
+class Mode implements Accumulator {
+  private readonly rows: Rows;
+  private readonly type: DataType;
+  constructor(type: DataType) { this.type = type; this.rows = new Rows(type, true); }
+  update(args: readonly Vector[], groups: Int32Array, n: number): void { this.rows.add(args[0]!, groups, n); }
+  merge(state: readonly Vector[], groups: Int32Array, n: number): void { this.rows.addLists(state[0]!, groups, n); }
+  state(n: number): Vector[] {
+    const { values, offsets } = this.rows.layout(n);
+    return [Vector.list(D.List(this.type), offsets, values)];
+  }
+  evaluate(n: number): Vector {
+    const { values, offsets } = this.rows.layout(n);
+    const winners = new Int32Array(n).fill(-1);
+    const compare = (a: number, b: number) => order(this.type, values.get(a), values.get(b));
+    for (let g = 0; g < n; g++) {
+      const start = offsets[g]!, end = offsets[g + 1]!;
+      if (start === end) continue;
+      const indices = Int32Array.from({ length: end - start }, (_, i) => start + i).sort(compare);
+      let best = 0;
+      for (let i = 0; i < indices.length;) {
+        const first = i++;
+        while (i < indices.length && compare(indices[first]!, indices[i]!) === 0) i++;
+        if (i - first > best) { best = i - first; winners[g] = indices[first]!; }
+      }
+    }
+    return values.length === 0 ? Vector.nulls(this.type, n) : values.take(winners, true);
+  }
+  byteSize(): number { return this.rows.valueBytes() + this.rows.length * 12 + room(this.rows.batches) * 40; }
+}
+
+export const mode: AggregateFunction = {
+  name: 'mode', signature: signature(sig.any(1)), returnType: ([type]) => type!,
+  returnField: ([field]) => field!.withNullable(true).withName('mode'),
+  create: (args) => new Mode(args.argTypes[0]!),
+  stateTypes: (args) => [D.List(args.argTypes[0]!)],
+  doc: doc('General', 'Returns the most frequent non-null value, choosing the smallest value on ties.', 'mode(expression)'),
 };

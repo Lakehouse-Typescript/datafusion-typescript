@@ -211,3 +211,11 @@ It has the options and commands of `datafusion-cli`. The installed command is ca
 
 Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
 `THIRD_PARTY_LICENSES.md`. It is not a product of The Apache Software Foundation.
+
+### Additional SQL aggregates
+
+- `variance(x)` is an alias for the sample variance `var_samp(x)`.
+- `arg_min(value, key)` and `arg_max(value, key)` skip null pairs and keep the
+  first value encountered at the extreme key. Ties depend on input order.
+- `mode(x)` ignores nulls and selects the smallest value on ties. It retains
+  group values for exact counts, so memory use grows with input size.
