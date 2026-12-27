@@ -231,6 +231,17 @@ Import `DataFusionError` and `isDataFusionError` from
 `datafusion-typescript/errors`. Use `isDataFusionError(error, 'PLAN')` to narrow a caught value and its
 `code` in TypeScript. The guard checks the error class and the exact code.
 
+## Compare an in-memory sort with a spill
+
+Run the same ordering under a small memory budget. The fixtures compare rows
+across merge passes and check temporary file cleanup after cancellation and
+early close.
+
+```sh
+npm ci
+node --experimental-strip-types --test test/exec/sort-spill.test.ts
+```
+
 ## License
 
 Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
