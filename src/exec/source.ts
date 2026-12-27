@@ -16,7 +16,7 @@ import type { ProjectionExec } from './project.ts';
 
 /** What the partitions of one run of a scan share, such as the files still to be read. */
 export type SourceState = unknown;
-/** Where a `DataSourceExec` gets its rows, and what it can do for the plan above it. Sources never change. */
+/** An immutable source of rows for `DataSourceExec`. It declares the operations it can perform for the plan. */
 export abstract class DataSource {
   abstract readonly equivalence: EquivalenceProperties;
   abstract readonly partitioning: Partitioning;

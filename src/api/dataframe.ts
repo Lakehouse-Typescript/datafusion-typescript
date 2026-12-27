@@ -387,13 +387,13 @@ export class DataFrame<T extends object = Row> {
   unionByName<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, JoinedByName<T, RowIn<R>>> { return this.together(other, (o) => this.next(plans.union(this.plan, planOf(o), false, true))) as Together<R, JoinedByName<T, RowIn<R>>>; }
   /** The rows that the other query has too, equal ones once. `all` keeps duplicates. */
   intersect<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftSemi', all))) as Together<R, T>; }
-  /** The rows that the other query does not have, equal ones once. `all` keeps duplicates. */
+  /** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates. */
   except<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftAnti', all))) as Together<R, T>; }
 
   // ---- details ----
   /** Gives the query a name that columns can be qualified with: `df.alias('o')` makes `col('o.id')` possible. */
   alias(name: string): DataFrame<T> { return this.next(plans.alias(this.plan, new TableRef(name))); }
-  /** Reads an expression in SQL that uses columns of this query: `df.filter(df.expr('price * 2 > 100'))`. Do not build the text from input you do not trust. */
+  /** Reads an expression in SQL that uses columns of this query: `df.filter(df.expr('price * 2 > 100'))`. Use trusted SQL text and bind external values separately. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   expr<V = any>(sql: string): Expr<V> { return new Expr<V>(this.host.engine.state.expression(sql, this.plan.schema)); }
   /** Changes the query with a function of your own, so that steps can be shared: `orders.pipe(onlyPaid)`. */

@@ -90,15 +90,15 @@ console.log(await orders.select((o) => ({ total: withTax(o.price) })).toColumns(
 console.log(await orders.filter(orders.expr("price * 2 > 30 AND city LIKE 'O%'")).count()); // 1
 ```
 
-An expression stands for a column, not for a value, so JavaScript's operators cannot work on it. `a > 5`, `a + 1` and `` `${a}` ``
-are errors. **`a && b`, `a || b`, `!a` and `a === b` are not, though they are wrong**: JavaScript does not let a library see them.
-`a && b` is just `b`. Write `a.and(b)`, `a.or(b)`, `a.not()` and `a.eq(b)`. The rule `@typescript-eslint/no-unnecessary-condition`
-finds such mistakes.
+An expression represents a column. Use `a.gt(5)` and `a.add(1)` for comparisons and arithmetic. JavaScript coercions
+such as `a > 5`, `a + 1` and `` `${a}` `` raise an error. JavaScript evaluates `&&`, `||`, `!` and `===` immediately on
+the expression objects, so `a && b` gives `b`. Build SQL conditions with `a.and(b)`, `a.or(b)`, `a.not()` and `a.eq(b)`.
+The lint rule `@typescript-eslint/no-unnecessary-condition` helps spot accidental JavaScript conditions.
 
 ## Values in SQL
 
-Never paste values into the text of a query. In a template they become parameters; otherwise use `$1` or `$name`. An array can
-stand for the list after `IN`.
+Keep data separate from SQL by binding values as parameters. The tagged template binds each interpolation for you. For
+SQL strings, use `$1` or `$name`. An array can stand for the list after `IN`.
 
 ```ts
 import { SessionContext } from 'datafusion-typescript';
@@ -241,8 +241,8 @@ console.log(await visits.select((v) => ({ hour: f.datePart('hour', v.at.cast(par
 console.log(await visits.aggregate([], (v) => ({ span: f.max(v.at).sub(f.min(v.at)) })).first()); // { span: '4 days 8 hours 30 mins 0.000 secs' }
 ```
 
-`{ dates: 'string' }` keeps microseconds and nanoseconds, which a `Date` does not have. The setting `execution.time_zone` is the
-one that SQL uses for `now()` and for text without a time zone.
+Use `{ dates: 'string' }` to preserve microseconds and nanoseconds. JavaScript `Date` stores milliseconds. SQL uses
+`execution.time_zone` for `now()` and for text with an implicit time zone.
 
 ## Nulls
 
@@ -389,8 +389,9 @@ const ctx = new SessionContext();
 console.log(await ctx.fromTable(tickets).filter((t) => t.id.gt(1)).select('id').toRows()); // [ { id: 2 }, { id: 3 } ]
 ```
 
-Rows go on in batches of some thousand. If they come slowly, a scan passes them on after 5 ms, but later steps such as filters
-still gather more. For a source that never ends, set `unbounded: true`: then every step passes on what it has.
+Rows move in batches of several thousand. A slow scan flushes available rows after 5 ms. Later operators such as filters
+can continue to gather rows. For a continuous stream, set `unbounded: true` so every stage forwards available rows
+immediately.
 
 ## Arrow
 
@@ -484,9 +485,9 @@ console.log(await ctx.sql(`SELECT letter FROM letters('abc') WHERE letter <> 'b'
 
 - Arguments become the declared types: `initials('Bo Li')`, whole numbers of any size where `Int32` is declared, a text for a date.
   A number too large for its type fails the query. A type that would lose something, such as `Float64` for `Int64`, needs a cast.
-- **Calls may be left out or made early.** Equal arguments should give equal results. If they do not, say `volatility: 'volatile'`,
-  or `'stable'` if they do within a query. `asyncUdf` is volatile unless you say otherwise; a service that only looks something up
-  is best called `stable`, so that filters run first and equal calls are made once.
+- **Choose how the planner schedules calls.** Use `volatility: 'volatile'` for results that may change from call to call.
+  Choose `'stable'` when equal arguments produce equal results during one query. `asyncUdf` defaults to volatile. Marking a
+  lookup service as stable lets filters run first and allows the planner to reuse results for equal arguments.
 - `columnUdf` gets the values as they are stored, and has to look at nulls itself: `column.isNull(i)`. A decimal `2.50` is `250`, a
   date is the number of days since 1970, and 64-bit integers are numbers in a `Float64Array`, or `bigint` in an array if one of them is large.
   `vectorValues` in `datafusion-typescript/arrow` gives the values that `udf` would get.
@@ -497,18 +498,18 @@ console.log(await ctx.sql(`SELECT letter FROM letters('abc') WHERE letter <> 'b'
 All errors of the engine are a `DataFusionError` with a `code`. Errors of your own functions have the code `EXTERNAL` and your
 error as `cause`; those of `scan` in `defineTable` and of file stores arrive as you threw them.
 
-| `code` | |
+| `code` | What to check |
 | --- | --- |
-| `SQL_PARSE` | the text is no SQL |
-| `PLAN`, `SCHEMA` | the query makes no sense: a table, column or function is missing, or types do not fit |
-| `EXECUTION`, `ARROW`, `PARQUET` | a value or a file is wrong: a division by zero, a text that is no number, a damaged file |
-| `RESOURCES` | the memory limit is too small, or a query is nested too deeply |
+| `SQL_PARSE` | Check SQL syntax near the reported location. |
+| `PLAN`, `SCHEMA` | Check the table, column and function names and the types of their inputs. |
+| `EXECUTION`, `ARROW`, `PARQUET` | Check divisors, numeric inputs and file integrity. |
+| `RESOURCES` | Review the memory budget and query nesting depth. |
 | `IO` | Check the file path and read/write permissions. |
-| `CANCELLED` | the session was closed |
-| `EXTERNAL` | a function of yours failed |
-| `CONFIGURATION` | a setting does not exist or has a wrong value, or a URL needs a store |
+| `CANCELLED` | Check the query signal and session lifetime. |
+| `EXTERNAL` | Inspect the original exception from your function. |
+| `CONFIGURATION` | Check the setting name, value and store registration for the URL. |
 | `NOT_IMPLEMENTED` | Choose an operation listed in the [compatibility guide](COMPATIBILITY.md). |
-| `INTERNAL`, `OPTIMIZER` | a bug of the engine |
+| `INTERNAL`, `OPTIMIZER` | Save the query, plan and inputs to help reproduce the engine error. |
 
 ```ts
 import { DataFusionError, SessionContext, col } from 'datafusion-typescript';
@@ -544,14 +545,15 @@ try {
 `await using ctx = new SessionContext()` closes the session at the end of the block. Node.js 22 can only run that when TypeScript
 or a bundler has compiled it. A session holds nothing but memory unless it has `threads`, so programs that end need not close it.
 
-Queries share the thread with the rest of your program and give way about every 10 ms, so a server stays responsive. A few steps
-cannot be divided and take longer, such as sorting millions of numbers. To use more cores, and to keep the thread free, see
+Queries share the session thread with the rest of your program and yield about every 10 ms. Some operations run longer
+in one piece, such as sorting millions of numbers. To use more cores and keep the main thread responsive, see
 [Threads](../README.md#threads).
 
 ## Memory
 
-Without a limit, sorts, joins and groups keep what they need in memory. With one, they move data to temporary files. What cannot
-be moved, such as the best rows of `ORDER BY … LIMIT`, must fit, or the query fails with the code `RESOURCES`.
+By default, sorts, joins and groups work in memory. With a memory limit they can spill to temporary files. Reserve
+enough memory for the rows kept in place, such as the top results of `ORDER BY … LIMIT`. The `RESOURCES` code indicates
+that this working set exceeds the budget.
 
 ```ts
 import { SessionContext } from 'datafusion-typescript';
@@ -561,8 +563,8 @@ const hashes = ctx.sql('SELECT value, md5(value::varchar) AS hash FROM generate_
 console.log(await hashes.writeParquet('sorted.parquet')); // 300000
 ```
 
-The limit covers the large pieces that operators hold, not every small object: leave the process about twice as much. Rows that
-you collect with `toRows` are yours and are not counted. A `memoryPool` of your own can share one limit between sessions.
+The limit covers the large allocations held by operators. Allow roughly twice that amount for the process, plus the rows
+your application collects with `toRows`. Supply your own `memoryPool` to share a limit across sessions.
 
 Temporary files are in the system's folder for them, or in `runtime.temp_directory`. They go away with the query, also when the program
 ends early.

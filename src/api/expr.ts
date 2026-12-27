@@ -175,9 +175,9 @@ export class Expr<out T = any> {
   gt<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('>', other); }
   /** `>=` */
   gtEq<V, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.op('>=', other); }
-  /** Like `notEq`, but two nulls are equal and the result is never null. */
+  /** Tests for different values. Two nulls compare equal. The result is always a boolean. */
   isDistinctFrom<V>(this: Expr<V>, other: Operand<V> | null): Expr<boolean> { return this.op('IS DISTINCT FROM', other); }
-  /** Like `eq`, but two nulls are equal and the result is never null. */
+  /** Tests for equal values, treating two nulls as equal. The result is always a boolean. */
   isNotDistinctFrom<V>(this: Expr<V>, other: Operand<V> | null): Expr<boolean> { return this.op('IS NOT DISTINCT FROM', other); }
   /** From `low` to `high`, both included. */
   between<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, false, toNode(low), toNode(high))); }
@@ -185,12 +185,12 @@ export class Expr<out T = any> {
   notBetween<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, true, toNode(low), toNode(high))); }
   /** Whether the value is in a list, or in the only column of a query. */
   in<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, false); }
-  /** Whether the value is not in a list. As in SQL, a null in the list makes the answer null rather than true. */
+  /** SQL `NOT IN`. Returns false for a match. An unmatched value gives null when the list includes null, or true otherwise. */
   notIn<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, true); }
   private member(v: readonly unknown[] | Subquery, negated: boolean): Expr<boolean | null> {
     return new Expr(Array.isArray(v) ? new InListExpr(this.node, v.map(toNode), negated) : new InSubqueryExpr(this.node, new SubqueryPlan(planOf(v as Subquery)), negated));
   }
-  /** True for null. Comparing with null by `eq` does not find nulls. */
+  /** Tests for null directly. `eq(null)` evaluates to SQL unknown. */
   isNull(): Expr<boolean> { return this.is('isNull'); }
   /** True for any value but null. */
   isNotNull(): Expr<boolean> { return this.is('isNotNull'); }
@@ -200,9 +200,9 @@ export class Expr<out T = any> {
   isFalse(): Expr<boolean> { return this.is('isFalse'); }
 
   // ---- logic ----
-  /** Both conditions. JavaScript's own `&&` does not work here: `a && b` is just `b`. */
+  /** Combines both conditions with SQL `AND`. JavaScript evaluates `a && b` to the expression object `b`. */
   and(this: Expr<boolean | null>, other: Operand<boolean>): Expr<boolean | null> { return this.op('AND', other); }
-  /** Either condition, or both. JavaScript's own `||` does not work here: `a || b` is just `a`. */
+  /** Accepts either condition or both with SQL `OR`. JavaScript evaluates `a || b` to the expression object `a`. */
   or(this: Expr<boolean | null>, other: Operand<boolean>): Expr<boolean | null> { return this.op('OR', other); }
   /** True for false, false for true, null for null. */
   not<V extends boolean | null>(this: Expr<V>): Expr<V> { return new Expr<V>(new UnaryExpr('not', this.node)); }
@@ -250,9 +250,9 @@ export class Expr<out T = any> {
   private matches(p: unknown, negated: boolean, ignoreCase: boolean, escape: string | undefined): Expr { return new Expr(new LikeExpr(this.node, toNode(p), negated, escape ?? null, ignoreCase)); }
 
   // ---- types ----
-  /** Converts to another type. A value that cannot be converted fails the query; see `tryCast`. */
+  /** Converts to another type and reports conversion errors to the caller. Use `tryCast` for a null fallback. */
   cast<V, const D extends DataType>(this: Expr<V>, type: D): Expr<ValueOf<D> | NullOf<V>> { return new Expr(new CastExpr(this.node, new Field('', type, true), false)); }
-  /** Converts to another type. A value that cannot be converted becomes null. */
+  /** Converts to another type with a null fallback for conversion errors. */
   tryCast<const D extends DataType>(type: D): Expr<ValueOf<D> | null> { return new Expr(new CastExpr(this.node, new Field('', type, true), true)); }
   /** A member of a struct, or the value for a key of a map. */
   field<V, const K extends MemberName<V>>(this: Expr<V>, name: K): Expr<MemberValue<V, K>> {

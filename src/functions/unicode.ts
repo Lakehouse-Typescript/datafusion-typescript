@@ -158,7 +158,7 @@ export const unicodeFunctions: readonly ScalarFunction[] = [
     aliases: ['instr', 'position'], types: sig.coercible(STR, STR), returns: (t) => lengthType(t[0]!),
     returnField: (a) => new Field('strpos', lengthType(a.types[0]!), a.fields.some((f) => f.nullable)),
     bind: (find: string) => (s: string) => { const i = s.indexOf(find); return i <= 0 || !astral(s) ? i + 1 : charCount(s.slice(0, i)) + 1; },
-    doc: { description: 'Returns the starting position of a specified substring in a string. Positions begin at 1. If the substring does not exist in the string, the function returns 0.', syntax: 'strpos(str, substr)', example: "strpos('datafusion', 'fus') = 5" },
+    doc: { description: 'Returns the one-based position of the first match, or 0 for an absent substring.', syntax: 'strpos(str, substr)', example: "strpos('datafusion', 'fus') = 5" },
   }),
   {
     name: 'substr', aliases: ['substring'],

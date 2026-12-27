@@ -798,7 +798,7 @@ function charFormatter(t: DataType, format: string): (v: Raw) => string {
 }
 const to_char: ScalarFunction = {
   name: 'to_char', aliases: ['date_format'],
-  doc: doc('Returns a string representation of a date, time, timestamp or duration based on a [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html). Unlike the PostgreSQL equivalent of this function numerical formatting is not supported.', 'to_char(expression, format)', "SELECT to_char('2023-03-01'::date, '%d-%m-%Y');"),
+  doc: doc('Returns a string representation of a date, time, timestamp or duration based on a [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html). This function works with temporal values. For numeric formatting, use a numeric formatter.', 'to_char(expression, format)', "SELECT to_char('2023-03-01'::date, '%d-%m-%Y');"),
   signature: signature(sig.oneOf(
     ...[D.Date32, D.Date64, D.Time64('Nanosecond'), D.Time64('Microsecond'), D.Time32('Millisecond'), D.Time32('Second')].map((t) => sig.exact(t, D.Utf8)),
     ...UNITS.flatMap((u) => [sig.exact(D.Timestamp(u, TIMEZONE_WILDCARD), D.Utf8), sig.exact(D.Timestamp(u), D.Utf8)]),

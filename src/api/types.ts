@@ -60,8 +60,8 @@ export type InputRow<S extends SchemaLike> = S extends Schema ? object
 /** How rows show values that JavaScript has no exact counterpart for. */
 export interface RowOptions {
   /**
-   * 64-bit integers as `number` (the default) or as `bigint`. As numbers, a value beyond 2^53 is an error rather than a
-   * slightly different number. TypeScript cannot tell such columns from others with numbers, so with `bigint` all are `number | bigint`.
+   * Read 64-bit integers as `number` (the default) or `bigint`. The default checks the safe integer range.
+   * For `bigint` mode, TypeScript represents numeric columns as `number | bigint` to cover all integer widths.
    */
   readonly integers?: 'number' | 'bigint' | undefined;
   /** Decimals as text with all their digits (the default) or as the closest `number`. */

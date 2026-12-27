@@ -614,12 +614,7 @@ function flatType(t: DataType): DataType {
   const inner = t.item.type;
   return t.kind === 'LargeList' || inner.kind === 'LargeList' ? D.LargeList(inner.item) : D.List(inner.item);
 }
-const flatten = fn('flatten', [], array('array'), `Converts an array of arrays to a flat array.
-
-- Applies to any depth of nested arrays
-- Does not change arrays that are already flat
-
-The flattened array contains all the elements from all source arrays.`, 'flatten(array)', {
+const flatten = fn('flatten', [], array('array'), `Combines nested arrays into a single array and preserves inputs that are already flat.`, 'flatten(array)', {
   returnType: ({ types }) => flatType(types[0]!),
   invoke: kernel(([a], n, ctx) => {
     const t = ctx.returnType;
@@ -870,7 +865,7 @@ function range(name: string, inclusive: boolean): ScalarFunction {
   });
   return fn(name, [], sig.oneOf(sig.coercible(int), sig.coercible(int, int), sig.coercible(int, int, int), sig.coercible(date, date, interval), sig.coercible(ts, ts, interval)),
     inclusive ? 'Similar to the range function, but it includes the upper bound.'
-      : 'Returns an Arrow array between start and stop with step. The range start..end contains all values with start <= x < end. It is empty if start >= end. Step cannot be 0.',
+      : 'Builds an Arrow array from start up to, but excluding, stop. Use a positive step for ascending ranges or a negative step for descending ranges. A step of zero raises an error.',
     `${name}(stop)\n${name}(start, stop[, step])`, {
       returnType({ types }) {
         if (types.some((t) => t.kind === 'Null')) return D.Null;

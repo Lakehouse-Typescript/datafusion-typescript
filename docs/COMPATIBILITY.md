@@ -55,14 +55,15 @@ To focus on a single file, pass its name as a pattern, for example `npm run slt 
 
 ## Query behavior in TypeScript
 
-**Order.** Without `ORDER BY` the order of rows is not defined in either engine. Among rows that `ORDER BY` calls equal, this
-engine keeps the order of the input; DataFusion does not promise one.
+**Order.** Use `ORDER BY` for a defined order in either engine. This implementation preserves input order for ties. Add
+a unique tie-breaker for consistent results across engines.
 
 **Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
 a batch without rows too, for example above a join that finds nothing, or while it plans an `EXECUTE`, and then the query fails there.
 
-**`min` and `max` of lists of structs or maps** compare what is in them. DataFusion cannot: it fails with an internal error, or keeps
-the first value of a moving window.
+**`min` and `max` of lists of structs or maps** compare their contents here. For portable moving-window queries, project
+a scalar sort key first. The reference engine may report an internal error or retain the first value in the window for
+these nested types.
 
 **`date_trunc` of a column without a type**, such as `last_value(NULL)`, is null here, as it is for a plain `NULL` in both engines. DataFusion fails
 once the column has rows.
@@ -76,13 +77,14 @@ negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaS
 `Math` and differ from Rust's in the last digit for fewer than 1 in 500 arguments (`asin` of a `FLOAT`: 1 in 30). `var` and
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.
 
-**Files.** A folder is listed anew for every query and its files are read in the order of their paths. A `COPY` or `INSERT`
-that fails leaves no files behind. `bytes_scanned` of `EXPLAIN ANALYZE` does not count page indexes. Parquet files name
-`RLE` among the encodings of every column, as arrow 60.1 does, on which the suite's file sizes rest. Arrow 60.2 of the released 56.0.0
-leaves it out for columns that cannot be null, so such files are a byte per column smaller there.
+**Files.** Each query lists the folder afresh and reads files in path order. A `COPY` or `INSERT` cleans up partial
+files on error. `EXPLAIN ANALYZE` excludes page indexes from `bytes_scanned`. Parquet lists `RLE` for every column,
+following Arrow 60.1 and the suite’s file sizes. Arrow 60.2, bundled with DataFusion 56.0.0, omits `RLE` for required
+columns, saving one byte per such column.
 
-**Text that is not UTF-8.** Parquet's `binary_as_string` reads bytes without a check in both engines. Strings in JavaScript cannot
-hold bytes that are not UTF-8: they become `\ufffd` here, so two different values can look the same.
+**UTF-8 text.** Both engines read Parquet bytes directly with `binary_as_string`. JavaScript replaces malformed UTF-8
+sequences with `\ufffd`, so distinct byte sequences can produce identical strings. Read binary columns as bytes when you
+need the exact original values.
 
 **Time zones** come from the ICU data of Node, and in DataFusion from tables in the program. They can differ where the rules changed
 lately, and for the future where changes are only predicted, as in Morocco.

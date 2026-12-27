@@ -33,8 +33,8 @@ export interface TableDefinition<S extends SchemaLike> {
   /** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more. */
   readonly scan: (request: TableScanRequest) => TableRows<Partial<InputRow<S>>>;
   /**
-   * The rows may never end. Queries that would wait for the last one, such as a sort, are then an error. Filters and joins pass
-   * rows on at once, where they otherwise gather some thousand first.
+   * Marks a continuous source. Filters and joins forward available rows immediately. Operators that require a final row,
+   * such as a full sort, report a planning error.
    */
   readonly unbounded?: boolean | undefined;
 }
@@ -44,7 +44,7 @@ export interface Table<T extends object = Row> extends TableProvider { readonly 
 const OPS = new Set(['=', '!=', '<', '<=', '>', '>=']);
 const FLIP: Record<string, '=' | '!=' | '<' | '<=' | '>' | '>='> = { '=': '=', '!=': '!=', '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
 const constant = (e: Node): { readonly value: unknown } | null => (e.kind === 'literal' && e.value.value !== null ? { value: vectorValues(e.value.toVector(1))[0] } : null);
-/** A filter as a condition, or null if it is not that simple. */
+/** Returns a simple filter condition, with null for more complex expressions. */
 function condition(e: Node): Condition | null {
   try {
     if (e.kind === 'binary' && OPS.has(e.op)) {

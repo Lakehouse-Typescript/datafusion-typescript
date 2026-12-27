@@ -34,6 +34,21 @@ for (const format of ['file', 'stream'] as const) for (const compression of ['un
   }
 });
 
+test('stream cleanup retains the first error after a valid schema', async () => {
+  for (const malformed of [true, false]) {
+    let closed = 0;
+    async function* chunks() {
+      try {
+        yield encodeSchemaMessage(schema);
+        yield malformed ? Uint8Array.of(254, 255, 255, 255) : new Uint8Array(4);
+      } finally { closed++; throw new Error('cleanup'); }
+    }
+    const reader = await IpcStreamReader.open(chunks());
+    await assert.rejects(reader.batches().next(), malformed ? /unexpected end of the stream/ : /cleanup/);
+    assert.equal(closed, 1);
+  }
+});
+
 test('buffers are aligned as asked', () => {
   for (const alignment of [8, 16, 32, 64] as const) assert.equal(write(schema, batches, { format: 'stream', alignment }).length % alignment, 8 % alignment);
   assert.throws(() => new IpcWriter(schema, { alignment: 4 as 8 }), DataFusionError);

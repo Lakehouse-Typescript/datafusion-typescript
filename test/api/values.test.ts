@@ -99,6 +99,31 @@ test('dictionary conversions visit just the selected rows, including null masks'
   assert.notEqual(dates[0], dates[1]);
 });
 
+test('typed floating point columns use the same decimal rounding as ordinary arrays', async () => {
+  const ctx = new SessionContext(), amount = D.Decimal128(12, 2);
+  const x = Float64Array.of(1.005, -1.005, 2.675);
+  assert.deepEqual(await ctx.fromColumns({ x }, { x: amount }).toColumns(), { x: ['1.01', '-1.01', '2.68'] });
+  for (const column of [x, Float32Array.of(100.003, 0.1)]) {
+    for (const type of [D.Decimal128(35, 20), D.Dictionary(D.Int32, amount), D.RunEndEncoded(D.Int32, amount)]) {
+      const expected = await ctx.fromColumns({ x: [...column] }, { x: type }).toColumns();
+      assert.deepEqual(await ctx.fromColumns({ x: column }, { x: type }).toColumns(), expected);
+    }
+  }
+});
+
+test('a rejected Arrow schema closes its source and preserves the read error', async () => {
+  const ctx = new SessionContext();
+  for (const header of [Uint8Array.of(0, 0, 0, 0), Uint8Array.of(1, 0, 0, 0, 5)]) {
+    let closed = 0;
+    async function* input() {
+      try { yield header; }
+      finally { closed++; throw new Error('cleanup'); }
+    }
+    await assert.rejects(ctx.fromArrow(input()), /Arrow error/);
+    assert.equal(closed, 1);
+  }
+});
+
 test('toColumns converts each batch in order and keeps empty and special names', async () => {
   const ctx = new SessionContext({ settings: { 'execution.batch_size': 2 } });
   const q = ctx.sql('SELECT value AS "__proto__", value * 2 AS "constructor" FROM generate_series(1, 5) ORDER BY 1');

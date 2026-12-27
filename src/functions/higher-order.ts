@@ -82,7 +82,7 @@ export const higherOrderFunctions: readonly HigherOrderFunction[] = [
       for (let i = 0; i < n; i++) { let p = r.offsets[i]!; const e = r.offsets[i + 1]!; while (p < e && hit[p] !== 1) p++; idx[i] = p < e ? p : -1; }
       return r.elements.take(idx, true);
     }),
-  listLambda('array_any_match', ['any_match', 'list_any_match'], 'Whether a lambda gives true for any element of a list. Null when it does not but gives null for some.', true,
+  listLambda('array_any_match', ['any_match', 'list_any_match'], 'Returns true on the first match. Otherwise, a null predicate result gives null and all-false results give false.', true,
     (list, lambda) => new Field('', D.Boolean, list.nullable || lambda.nullable),
     (r, n) => {
       const hit = outcomes('array_any_match', r), out = new Uint8Array(n), valid = r.valid?.slice() ?? new Uint8Array(n).fill(1);

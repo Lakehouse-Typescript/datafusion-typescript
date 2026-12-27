@@ -67,8 +67,8 @@ The data is random, made for this test:
 
 - **TPC-H** is made by its own generator at scale 1, 6 million order lines. The queries are those in DataFusion's repository.
 - **h2o** has the tables of the db-benchmark in smaller sizes, and the queries in DataFusion's repository.
-- **ClickBench** runs its 43 queries on made-up rows with the shape of the real table, not on the real file of 100 million rows. The times
-  cannot be compared with published ones.
+- **ClickBench** runs its 43 queries on synthetic rows with the original table shape. Use these timings to compare local
+  runs on the same dataset. Published results use the full 100-million-row file.
 
 To run a benchmark with your own files and queries, with this package and with the original (`pip install datafusion==56.0.0`):
 

@@ -42,7 +42,7 @@ export function fitsInt(t: DataType, v: number | bigint): boolean {
   return t.kind === 'UInt64' ? v >= 0 && v <= U64_MAX : v >= I64_MIN && v <= I64_MAX;
 }
 
-/** Arrow-compatible cast. Throws on values that do not convert unless `safe` is set. */
+/** Arrow-compatible cast. Set `safe` to turn conversion errors into nulls. The default reports an error. */
 export function cast(d: Datum, t: DataType, opts: CastOptions = STRICT): Datum {
   if (d instanceof Scalar) {
     if (typeEquals(d.type, t)) return d;

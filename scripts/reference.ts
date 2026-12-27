@@ -127,7 +127,7 @@ const NAMED = new Set(['and', 'or', 'when', 'col', 'lit', 'interval', 'exists', 
 export function reference(): string {
   return `# API reference
 
-<!-- Written by scripts/reference.ts from the comments in src. Do not edit it by hand. -->
+<!-- Edit the comments in src, then run scripts/reference.ts to refresh this page. -->
 
 Everything here has types and the same comments in your editor. For how things fit together, read the [guide](GUIDE.md).
 

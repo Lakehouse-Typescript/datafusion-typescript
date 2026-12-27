@@ -25,3 +25,32 @@ test('batches must fit their schema', () => {
   assert.throws(() => ctx.fromBatches([new RecordBatch(s, [Vector.from(D.Int32, [null]), one])]), /'a' is declared as non-nullable but contains null/);
   assert.throws(() => ctx.fromBatches([new RecordBatch(s, [one, one]), new RecordBatch(schema, [])]), /different schemas: \{ at: .*\} and \{ a: non-null Int32/);
 });
+
+test('Arrow column lookup keeps the projected vector and its nulls', () => {
+  const schema = new Schema([new Field('x', D.Int32, false), new Field('y', D.Int32, true)]);
+  const batch = new RecordBatch(schema, [Vector.from(D.Int32, [1, 2, 3]), Vector.from(D.Int32, [4, null, 6])]);
+  const view = batch.slice(1).project([1, 0]);
+  assert.equal(view.getChildAt(0), view.column('y'));
+  assert.equal(view.getChildAt(0)?.get(0), null);
+  assert.equal(view.getChildAt(1)?.get(1), 3);
+  for (const index of [-1, 0.25, 2, NaN, Infinity]) assert.equal(view.getChildAt(index), null);
+  assert.equal(view.project([]).getChildAt(0), null);
+});
+
+test('slice bounds are checked even for empty schemas', () => {
+  const vector = Vector.from(D.Int32, [10, 20, 30]);
+  const batch = new RecordBatch(new Schema([new Field('x', D.Int32, false)]), [vector]);
+  const counts = new RecordBatch(new Schema([]), [], 3);
+  for (const input of [batch, counts, vector]) {
+    assert.strictEqual(input.slice(0), input);
+    for (const [start, length] of [[-1, 2], [0.5, 1], [0, NaN], [1, 3], [0, -1], [4, 0], [0, Infinity]] as const) {
+      assert.throws(() => input.slice(start, length), { code: 'ARROW' });
+    }
+  }
+  assert.deepEqual(vectorValues(vector.slice(1)), [20, 30]);
+  assert.equal(counts.slice(3).numRows, 0);
+  assert.equal(batch.slice(1, 0).checked().numRows, 0);
+  for (const count of [-1, 2.5, NaN, Infinity]) {
+    assert.throws(() => new RecordBatch(counts.schema, [], count).checked(), { code: 'ARROW' });
+  }
+});

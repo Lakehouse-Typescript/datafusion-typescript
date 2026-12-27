@@ -28,9 +28,9 @@ The package has four entries: `src/index.ts` (the API), `src/arrow/index.ts`, `s
 2. The rules in `src/optimizer` rewrite the logical plan.
 3. `src/physical/planner.ts` chooses operators, and the rules in `src/physical/rules` add exchanges and sorts where an operator
    needs them, push limits and filters into scans, and so on. The order of the rules is DataFusion's, which is why the plans are, too.
-4. `plan.execute(partition, ctx)` gives an async generator of `RecordBatch`es. Plans never change: what an operator learns while
-   it runs is in the `TaskContext`, and `ctx.shared(plan, make, key)` holds what its partitions share. Whoever stops reading
-   ends the generators, and with them files, memory and temporary folders.
+4. `plan.execute(partition, ctx)` returns an async generator of record batches. Plans are immutable. Operators store execution
+   state in `TaskContext` and share it across partitions with `ctx.shared(plan, make, key)`. Closing the generator releases
+   its files, memory and temporary folders.
 
 ## Conventions
 
@@ -81,8 +81,8 @@ Arrow's layout (`src/arrow/size.ts`), so that a limit has the same effect as in 
 - `ctx.spiller(plan, schema, partition)` gives a `Spiller` (`src/exec/spill.ts`) that counts `spill_count`, `spilled_bytes` and
   `spilled_rows` for `EXPLAIN ANALYZE`. `write(batches, what)` makes one `SpillFile`; `start(what)` gives a writer with
   `append`, `finish` and `abort`. A file has `read()`, `consume()` (deletes it afterwards) and `largestBatch`.
-- `mergeSpills(files, keys, ctx, …)` (`src/exec/merge-spills.ts`) merges sorted files, in several rounds if there is not enough
-  memory to read all of them at once.
+- `mergeSpills(files, keys, ctx, …)` (`src/exec/merge-spills.ts`) merges sorted files in as many rounds as the available
+  memory requires.
 - Files are Arrow streams in one folder per query, which is deleted when the query ends, fails or is abandoned.
 - `state.pool` can be set to a pool that several sessions share.
 
@@ -92,10 +92,10 @@ With `threads: N`, `distribute` (`src/exec/parallel/distribute.ts`) gives a plan
 runs its own partitions of every operator: partition `i` belongs to worker `i % N`. The thread of the session runs the root.
 `EXPLAIN` shows the plan as it was before.
 
-- **Which queries.** Those that read at least `state.parallel.smallest` values, rows times columns by the statistics of the files.
-  Others stay on the thread of the session, as do unbounded ones, those with functions that are not built in, and those limited by
-  a memory pool other than the greedy one. Tables in memory and sources of classes that workers do not know are read on the
-  thread of the session, and their rows go to the workers. A recursive query runs on one thread.
+- **Which queries.** Workers handle queries that scan at least `state.parallel.smallest` values, estimated from file rows
+  times columns. The session thread handles smaller queries, unbounded inputs, custom functions and non-greedy memory pools.
+  For in-memory tables and application-defined sources, the session thread reads rows and forwards them to workers.
+  Recursive queries use one thread.
 - **Placing** (`place.ts`). `Placer` puts an `ExchangeExec` wherever rows change threads: for `RepartitionExec`, for operators that bring
   partitions together, and as a copy for everyone where a join collects its left side. Operators whose partitions share more
   than rows form a crew: its threads `gather` the bounds and keys for dynamic filters, or `collect` which rows of the left side have
@@ -106,8 +106,8 @@ runs its own partitions of every operator: partition `i` belongs to worker `i % 
   between the threads.
 - **Sending rows** (`codec.ts`, `link.ts`). The numbers of a batch are copied into one `ArrayBuffer` that changes hands, or a shared one for
   several readers; texts are joined to one string per column. Dictionaries are told apart by `seriesOf`, and each reader gets every entry
-  once: a longer version sends only what is new. Threads talk to each other directly. A sender waits when a reader has not read
-  its last four batches; copies are not held back, since a join reads all of its left side anyway.
+  once. Updates send only new entries. Threads talk directly. After four unread batches, a sender waits for the reader.
+  Copies for a join flow freely because the join consumes its entire left side.
 - **The end.** A reader that stops, such as a `LIMIT`, closes its exchange; when nobody reads one any more, its input ends, too. An
   error goes to whoever reads and arrives with its class, code and cause. A signal, `close()` or leaving the loop makes the
   session's thread tell all workers to stop, whether or not somebody is waiting for rows. A worker that dies fails the queries

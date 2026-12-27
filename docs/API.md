@@ -1,6 +1,6 @@
 # API reference
 
-<!-- Written by scripts/reference.ts from the comments in src. Do not edit it by hand. -->
+<!-- Edit the comments in src, then run scripts/reference.ts to refresh this page. -->
 
 Everything here has types and the same comments in your editor. For how things fit together, read the [guide](GUIDE.md).
 
@@ -104,12 +104,12 @@ Await it for the `DataFrame`.
 - **`df.unionDistinct(other)`** The rows of both queries, equal ones once.
 - **`df.unionByName(other)`** The rows of both queries. Columns are matched by name; those that one side lacks are null there.
 - **`df.intersect(other, options)`** The rows that the other query has too, equal ones once. `all` keeps duplicates.
-- **`df.except(other, options)`** The rows that the other query does not have, equal ones once. `all` keeps duplicates.
+- **`df.except(other, options)`** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates.
 
 ### Details
 
 - **`df.alias(name)`** Gives the query a name that columns can be qualified with: `df.alias('o')` makes `col('o.id')` possible.
-- **`df.expr(sql)`** Reads an expression in SQL that uses columns of this query: `df.filter(df.expr('price * 2 > 100'))`. Do not build the text from input you do not trust.
+- **`df.expr(sql)`** Reads an expression in SQL that uses columns of this query: `df.filter(df.expr('price * 2 > 100'))`. Use trusted SQL text and bind external values separately.
 - **`df.pipe(change)`** Changes the query with a function of your own, so that steps can be shared: `orders.pipe(onlyPaid)`.
 
 ### Running
@@ -165,21 +165,21 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 - **`e.ltEq(other)`** `<=`
 - **`e.gt(other)`** `>`
 - **`e.gtEq(other)`** `>=`
-- **`e.isDistinctFrom(other)`** Like `notEq`, but two nulls are equal and the result is never null.
-- **`e.isNotDistinctFrom(other)`** Like `eq`, but two nulls are equal and the result is never null.
+- **`e.isDistinctFrom(other)`** Tests for different values. Two nulls compare equal. The result is always a boolean.
+- **`e.isNotDistinctFrom(other)`** Tests for equal values, treating two nulls as equal. The result is always a boolean.
 - **`e.between(low, high)`** From `low` to `high`, both included.
 - **`e.notBetween(low, high)`** Less than `low` or more than `high`.
 - **`e.in(values)`** Whether the value is in a list, or in the only column of a query.
-- **`e.notIn(values)`** Whether the value is not in a list. As in SQL, a null in the list makes the answer null rather than true.
-- **`e.isNull()`** True for null. Comparing with null by `eq` does not find nulls.
+- **`e.notIn(values)`** SQL `NOT IN`. Returns false for a match. An unmatched value gives null when the list includes null, or true otherwise.
+- **`e.isNull()`** Tests for null directly. `eq(null)` evaluates to SQL unknown.
 - **`e.isNotNull()`** True for any value but null.
 - **`e.isTrue()`** True for true, false for false and null.
 - **`e.isFalse()`** True for false, false for true and null.
 
 ### Logic
 
-- **`e.and(other)`** Both conditions. JavaScript's own `&&` does not work here: `a && b` is just `b`.
-- **`e.or(other)`** Either condition, or both. JavaScript's own `||` does not work here: `a || b` is just `a`.
+- **`e.and(other)`** Combines both conditions with SQL `AND`. JavaScript evaluates `a && b` to the expression object `b`.
+- **`e.or(other)`** Accepts either condition or both with SQL `OR`. JavaScript evaluates `a || b` to the expression object `a`.
 - **`e.not()`** True for false, false for true, null for null.
 
 ### Arithmetic
@@ -207,8 +207,8 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 
 ### Types
 
-- **`e.cast(type)`** Converts to another type. A value that cannot be converted fails the query; see `tryCast`.
-- **`e.tryCast(type)`** Converts to another type. A value that cannot be converted becomes null.
+- **`e.cast(type)`** Converts to another type and reports conversion errors to the caller. Use `tryCast` for a null fallback.
+- **`e.tryCast(type)`** Converts to another type with a null fallback for conversion errors.
 - **`e.field(name)`** A member of a struct, or the value for a key of a map.
 
 ### Order
@@ -299,7 +299,7 @@ Spark to SQL.
 - **`f.ceil(value)`** Returns the nearest integer greater than or equal to a number.
 - **`f.characterLength(str)`** Returns the number of characters in a string.
 - **`f.chr(code)`** Returns a string containing the character with the specified Unicode scalar value.
-- **`f.coalesce(...values)`** Returns the first of its arguments that is not _null_. Returns _null_ if all arguments are _null_. This function is often used to substitute a default value for _null_ values.
+- **`f.coalesce(...values)`** Returns the first non-null argument, or null when all arguments are null. Put a default value last to provide a fallback.
 - **`f.concat(...values)`** Concatenates multiple strings together.
 - **`f.concatWs(separator, ...values)`** Concatenates multiple strings together with a specified separator.
 - **`f.contains(str, search)`** Return true if search_str is found within string (case-sensitive).
@@ -320,9 +320,9 @@ Spark to SQL.
 - **`f.endsWith(str, substr)`** Tests if a string ends with a substring.
 - **`f.exp(value)`** Returns the base-e exponential of a number.
 - **`f.factorial(value)`** Factorial of a non-negative integer. Errors if the argument is negative or the result overflows.
-- **`f.fileRowIndex()`** Returns the zero-based row offset within the source file that produced the current row. The value is scoped to one file, so rows from different files in the same scan can have the same row index. This function is intended to be rewritten at file-scan time. If the input file is not known (for example, if this function is evaluated outside a file scan, or was not pushed down into one), direct evaluation returns an error.
+- **`f.fileRowIndex()`** Returns the zero-based row offset within the source file that produced the current row. The value is scoped to one file, so rows from different files in the same scan can have the same row index. Use this function in a file scan. It requires the scanner to supply the row offset. Direct evaluation outside the scan reports an error.
 - **`f.findInSet(str, strlist)`** Returns a value in the range of 1 to N if the string str is in the string list strlist consisting of N substrings.
-- **`f.flatten(array)`** Converts an array of arrays to a flat array. - Applies to any depth of nested arrays - Does not change arrays that are already flat The flattened array contains all the elements from all source arrays.
+- **`f.flatten(array)`** Combines nested arrays into a single array and preserves inputs that are already flat.
 - **`f.floor(value)`** Returns the nearest integer less than or equal to a number.
 - **`f.fromUnixtime(seconds, timezone?)`** Converts an integer to a timestamp with second precision (`Timestamp(Second)`). The integer is interpreted as the number of seconds since the unix epoch (`1970-01-01T00:00:00Z`). If the optional `timezone` argument is omitted, the timestamp is returned in the session time zone (`datafusion.execution.time_zone`), which is unset (i.e. timezone-naive) by default.
 - **`f.gcd(value, y)`** Returns the greatest common divisor of `expression_x` and `expression_y`. Returns 0 if both inputs are zero.
@@ -331,7 +331,7 @@ Spark to SQL.
 - **`f.greatest(...values)`** Returns the greatest value in a list of expressions. Returns _null_ if all expressions are _null_.
 - **`f.initcap(str)`** Capitalizes the first character in each word in the input string. Words are delimited by non-alphanumeric characters.
 - **`f.innerProduct(array, other)`** Returns the inner product (dot product) of two input arrays of equal length, computed as `sum(array1[i] * array2[i])`. Returns NULL if either array is NULL or contains NULL elements. Returns 0.0 for two empty arrays.
-- **`f.inputFileName()`** Returns the path of the input file that produced the current row. Note: file paths/URIs may be sensitive metadata depending on your environment. This function is intended to be rewritten at file-scan time (when the file is known). If the input file is not known (for example, if this function is evaluated outside a file scan, or was not pushed down into one), direct evaluation returns an error.
+- **`f.inputFileName()`** Returns the path of the input file that produced the current row. Note: file paths/URIs may be sensitive metadata depending on your environment. Use this function in a file scan. It requires the scanner to supply the file path. Direct evaluation outside the scan reports an error.
 - **`f.isnan(value)`** Returns true if a given number is +NaN or -NaN otherwise returns false.
 - **`f.iszero(value)`** Returns true if a given number is +0.0 or -0.0 otherwise returns false.
 - **`f.lcm(value, y)`** Returns the least common multiple of `expression_x` and `expression_y`. Returns 0 if either input is zero.
@@ -350,7 +350,7 @@ Spark to SQL.
 - **`f.makeTime(hour, minute, second)`** Make a time from hour/minute/second component parts.
 - **`f.map(keys, values)`** Returns an Arrow map with the specified key-value pairs. The `make_map` function creates a map from two lists: one for keys and one for values. Each key must be unique and non-null.
 - **`f.mapEntries(map)`** Returns a list of all entries in the map.
-- **`f.mapExtract(map, key)`** Returns a list containing the value for the given key or an empty list if the key is not present in the map.
+- **`f.mapExtract(map, key)`** Returns the matching value in a one-element list, or an empty list for an absent key.
 - **`f.mapKeys(map)`** Returns a list of all keys in the map.
 - **`f.mapValues(map)`** Returns a list of all values in the map.
 - **`f.md5(value)`** Computes an MD5 128-bit checksum for a string expression.
@@ -358,15 +358,15 @@ Spark to SQL.
 - **`f.nanvl(value, y)`** Returns the first argument if it's not _NaN_. Returns the second argument otherwise.
 - **`f.now()`** Returns the current timestamp in the system configured timezone (None by default). The `now()` return value is determined at query time and will return the same timestamp, no matter when in the query plan the function executes.
 - **`f.nullif(value, other)`** Returns _null_ if _expression1_ equals _expression2_; otherwise it returns _expression1_.
-- **`f.nvl(value, fallback)`** Returns _expression2_ if _expression1_ is NULL otherwise it returns _expression1_ and _expression2_ is not evaluated. This function can be used to substitute a default value for NULL values.
-- **`f.nvl2(value, ifNotNull, ifNull)`** Returns _expression2_ if _expression1_ is not NULL; otherwise it returns _expression3_.
+- **`f.nvl(value, fallback)`** Returns the first expression and evaluates the fallback only when the first expression is null.
+- **`f.nvl2(value, ifNotNull, ifNull)`** Returns the third expression for a null input and the second expression otherwise.
 - **`f.octetLength(str)`** Returns the length of a string or binary in bytes.
 - **`f.overlay(str, replacement, position, count?)`** Returns the string which is replaced by another string from the specified position and specified count length.
 - **`f.pi()`** Returns an approximate value of π.
 - **`f.power(base, exponent)`** Returns a base expression raised to the power of an exponent.
 - **`f.radians(value)`** Converts degrees to radians.
 - **`f.random()`** Returns a random float value in the range [0, 1). The random seed is unique to each row.
-- **`f.range(start, stop?, step?)`** Returns an Arrow array between start and stop with step. The range start..end contains all values with start <= x < end. It is empty if start >= end. Step cannot be 0.
+- **`f.range(start, stop?, step?)`** Builds an Arrow array from start up to, but excluding, stop. Use a positive step for ascending ranges or a negative step for descending ranges. A step of zero raises an error.
 - **`f.regexpCount(str, regexp, start?, flags?)`** Returns the number of matches that a [regular expression](https://docs.rs/regex/latest/regex/#syntax) has in a string.
 - **`f.regexpInstr(str, regexp, start?, n?, flags?, subexpr?)`** Returns the position in a string where the specified occurrence of a POSIX regular expression is located.
 - **`f.regexpLike(str, regexp, flags?)`** Returns true if a [regular expression](https://docs.rs/regex/latest/regex/#syntax) has at least one match in a string, false otherwise.
@@ -390,14 +390,14 @@ Spark to SQL.
 - **`f.sqrt(value)`** Returns the square root of a number.
 - **`f.startsWith(str, substr)`** Tests if a string starts with a substring.
 - **`f.stringToArray(str, delimiter, nullStr?)`** Splits a string into an array of substrings based on a delimiter. Any substrings matching the optional `null_str` argument are replaced with NULL.
-- **`f.strpos(str, substr)`** Returns the starting position of a specified substring in a string. Positions begin at 1. If the substring does not exist in the string, the function returns 0.
+- **`f.strpos(str, substr)`** Returns the one-based position of the first match, or 0 for an absent substring.
 - **`f.struct(...values)`** Returns an Arrow struct using the specified input expressions optionally named. Fields in the returned struct use the optional name or the `cN` naming convention. For example: `c0`, `c1`, `c2`, etc.
 - **`f.substr(str, start, length?)`** Extracts a substring of a specified number of characters from a specific starting position in a string.
 - **`f.substrIndex(str, delimiter, count)`** Returns the substring from str before count occurrences of the delimiter delim. If count is positive, everything to the left of the final delimiter (counting from the left) is returned. If count is negative, everything to the right of the final delimiter (counting from the right) is returned.
 - **`f.tan(value)`** Returns the tangent of a number.
 - **`f.tanh(value)`** Returns the hyperbolic tangent of a number.
 - **`f.timezone(zone, value)`** Converts a timestamp to another timezone. This is the function form of `expression AT TIME ZONE zone`, and it follows PostgreSQL and DuckDB: - A timestamp **with** a timezone is an instant. The result is the wall-clock time of that instant in `zone`, as a timestamp **without** a timezone. - A timestamp **without** a timezone is a wall-clock time. The result is the instant at which that wall-clock time occurs in `zone`, as a timestamp **with** the timezone `zone`. - Any other type (for example a string) is converted as for a timestamp without a timezone. The result keeps the time unit of a timestamp input.
-- **`f.toChar(value, format)`** Returns a string representation of a date, time, timestamp or duration based on a [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html). Unlike the PostgreSQL equivalent of this function numerical formatting is not supported.
+- **`f.toChar(value, format)`** Returns a string representation of a date, time, timestamp or duration based on a [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html). This function works with temporal values. For numeric formatting, use a numeric formatter.
 - **`f.toDate(value, ...formats)`** Converts a value to a date (`YYYY-MM-DD`). Supports strings, numeric and timestamp types as input. Strings are parsed as YYYY-MM-DD (e.g. '2023-07-20') if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided. Integers and doubles are interpreted as days since the unix epoch (`1970-01-01T00:00:00Z`). Returns the corresponding date. Note: `to_date` returns Date32, which represents its values as the number of days since unix epoch(`1970-01-01`) stored as signed 32 bit value. The largest supported date value is `9999-12-31`.
 - **`f.toHex(value)`** Converts an integer to a hexadecimal string.
 - **`f.toLocalTime(value)`** Converts a timestamp with a timezone to a timestamp without a timezone (with no offset or timezone information). This function handles daylight saving time changes. A timestamp that already has no timezone is returned unchanged. `to_local_time` uses the timezone that the value already has. To get the wall-clock time in a timezone that you name in the query, use `timezone(zone, expression)` or `expression AT TIME ZONE zone`: for a timestamp with a timezone, both return the wall-clock time in `zone`, without a timezone.
@@ -420,7 +420,7 @@ Spark to SQL.
 
 ### Functions of arrays that take a function
 
-- **`f.arrayAnyMatch(array, test)`** Whether a lambda gives true for any element of a list. Null when it does not but gives null for some.
+- **`f.arrayAnyMatch(array, test)`** Returns true on the first match. Otherwise, a null predicate result gives null and all-false results give false.
 - **`f.arrayFilter(array, keep)`** Keeps the elements of a list for which a lambda gives true.
 - **`f.arrayFirst(array, test)`** The first element of a list for which a lambda gives true, or null.
 - **`f.arrayTransform(array, change)`** Applies a lambda to every element of a list and lists the results.
@@ -443,11 +443,11 @@ Spark to SQL.
 - **`f.boolOr(value)`** Returns true if any non-null input value is true, otherwise false.
 - **`f.corr(y, value)`** Returns the coefficient of correlation between two numeric values.
 - **`f.count(x?)`** Returns the number of non-null values in the specified column. To include null values in the total count, use `count(*)`.
-- **`f.countDistinct(x)`** Counts different values that are not null: `count(DISTINCT x)`. The same as `count(x).distinct()`.
+- **`f.countDistinct(x)`** Counts distinct non-null values with `count(DISTINCT x)`. The same as `count(x).distinct()`.
 - **`f.covarPop(y, value)`** Returns the population covariance of a set of number pairs.
 - **`f.covarSamp(y, value)`** Returns the sample covariance of a set of number pairs.
 - **`f.firstValue(value)`** Returns the first element in an aggregation group according to the requested ordering. If no ordering is given, returns an arbitrary element from the group.
-- **`f.grouping(value)`** Returns 1 if the data is aggregated across the specified column, or 0 if it is not aggregated in the result set.
+- **`f.grouping(value)`** Returns 1 for a column aggregated across the group, or 0 for a column in the grouping key.
 - **`f.lastValue(value)`** Returns the last element in an aggregation group according to the requested ordering. If no ordering is given, returns an arbitrary element from the group.
 - **`f.max(value)`** Returns the maximum value in the specified column.
 - **`f.median(value)`** Returns the median value in the specified column.
@@ -491,7 +491,7 @@ Spark to SQL.
 - **`udaf(options)`** A function of many rows, such as `sum`. It can be called with GROUP BY and as a window function.
 - **`udwf(options)`** A window function: one result for each row, computed from its partition. Use it with OVER, or with `.over(...)`.
 - **`udtf(name, call)`** A function in FROM: `SELECT * FROM lines('a.txt')`. It gets the values of its arguments and returns a table, for example from `defineTable`.
-- **`condition(e)`** A filter as a condition, or null if it is not that simple.
+- **`condition(e)`** Returns a simple filter condition, with null for more complex expressions.
 - **`PATIENCE`** How long rows wait for others to make a batch with, in milliseconds.
 - **`defineTable(definition)`** A table whose rows come from a function, such as pages of a web service.
 
@@ -503,14 +503,14 @@ Spark to SQL.
 
 **UdfOptions**: Defines a function of single rows, for `udf`.
 
-- **`nulls`** Call the function for nulls too. Without it, the result is null when an argument is, and `run` never sees one.
+- **`nulls`** Enable to pass null arguments to `run`. By default, a null argument returns null directly.
 - **`volatility`** `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out. `stable`: that is so within a query. `volatile`: every call counts, as for random numbers.
 - **`run`** Computes the result of one row.
 
 **AsyncUdfOptions**: Defines a function that is awaited, for `asyncUdf`.
 
-- **`volatility`** `volatile` is the default here: every call counts. With `stable`, equal calls within a query can be made once, and conditions that need no call run first. `immutable` is for results that never change.
-- **`run`** Computes the result of one row. After the arguments comes a signal that is aborted when the result is not needed any more: pass it on, as in `run: (id, { signal }) => fetch(url(id), { signal })`.
+- **`volatility`** `volatile` runs every call by default. With `stable`, the planner can reuse equal calls within a query and run independent filters first. Use `immutable` for results that stay constant for the same arguments across queries.
+- **`run`** Computes one result per row. Pass the trailing cancellation signal to downstream work, as in `run: (id, { signal }) => fetch(url(id), { signal })`.
 - **`concurrency`** Most calls at a time. The default is 16.
 
 **ColumnUdfOptions**: Defines a function of whole columns, for `columnUdf`.
@@ -538,7 +538,7 @@ Spark to SQL.
 **TableDefinition**: A table whose rows are made by code.
 
 - **`scan`** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more.
-- **`unbounded`** The rows may never end. Queries that would wait for the last one, such as a sort, are then an error. Filters and joins pass rows on at once, where they otherwise gather some thousand first.
+- **`unbounded`** Marks a continuous source. Filters and joins forward available rows immediately. Operators that require a final row, such as a full sort, report a planning error.
 
 **TableScanRequest**: What a query wants from a table made with `defineTable`.
 
@@ -551,15 +551,15 @@ Spark to SQL.
 
 **RowOptions**: How rows show values that JavaScript has no exact counterpart for.
 
-- **`integers`** 64-bit integers as `number` (the default) or as `bigint`. As numbers, a value beyond 2^53 is an error rather than a slightly different number. TypeScript cannot tell such columns from others with numbers, so with `bigint` all are `number | bigint`.
+- **`integers`** Read 64-bit integers as `number` (the default) or `bigint`. The default checks the safe integer range. For `bigint` mode, TypeScript represents numeric columns as `number | bigint` to cover all integer widths.
 - **`decimals`** Decimals as text with all their digits (the default) or as the closest `number`.
 - **`dates`** Dates and timestamps as `Date` (the default), which counts milliseconds, or as ISO text with all digits. A timestamp without a time zone is taken as UTC.
 
 **ReadOptions**: What all formats have in common when files are read.
 
-- **`schema`** Columns of the files. Without it, they are found in the files. In Parquet, JSON, Arrow and Avro they are matched by name, and a column that a file does not have is null. In CSV files they are matched by position, so give all of them, in the order of the file.
+- **`schema`** Supply a schema or let the reader discover one. Parquet, JSON, Arrow and Avro match columns by name and fill absent columns with nulls. CSV uses column positions, so include every column in file order.
 - **`partitionedBy`** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them.
-- **`sortedBy`** Order in which the rows of every file are. It saves sorting them again; it is not checked.
+- **`sortedBy`** Declare the order of each file to skip sorting. Verify that order before setting this option, since the planner trusts it.
 
 **TextReadOptions**: What CSV and JSON have in common when files are read.
 
@@ -772,12 +772,12 @@ For `settings` of a session, `ctx.set`, and `SET datafusion.…` in SQL. Names, 
 - **`and(l, r, n)`** Three-valued AND.
 - **`arith(op, l, r, n, checked?)`** Evaluates `l op r`. Both operands must already have types that `arithmeticType` accepts.
 - **`batchRows(b, o?)`** The rows of a batch as objects.
-- **`cast(d, t, opts?)`** Arrow-compatible cast. Throws on values that do not convert unless `safe` is set.
+- **`cast(d, t, opts?)`** Arrow-compatible cast. Set `safe` to turn conversion errors into nulls. The default reports an error.
 - **`castVector(v, t, opts?)`** Converts all values to another type, as `CAST` does. With `safe`, as `TRY_CAST` does.
 - **`compare(op, l, r, n)`** `l op r` over two columns or scalars of one type. Null operands give null.
 - **`concat(parts, type?)`** Joins vectors of one type end to end.
 - **`concatBatches(schema, batches)`** Puts batches of the same schema after each other.
-- **`distinctFrom(l, r, n, negated)`** IS [NOT] DISTINCT FROM: never null.
+- **`distinctFrom(l, r, n, negated)`** SQL `IS [NOT] DISTINCT FROM` with a boolean result for every pair, including nulls.
 - **`Field`** A named, typed column slot.
 - **`formatBatches(batches, schema, opts?, types?)`** Prints batches as an ASCII table, the way DataFusion's `show()` does.
 - **`formatter(t, opts?)`** Builds a formatter for non-null values of a type; nested nulls print as `opts.null`.
@@ -848,12 +848,12 @@ For those who extend the engine. These follow the engine's own structure and may
 
 - **`analyzePlan(plan, state, options)`** Resolves the types of a plan, as every plan needs before it can run.
 - **`Config`** The settings of a session, as `SET` and `SHOW` see them.
-- **`DataSource`** Where a `DataSourceExec` gets its rows, and what it can do for the plan above it. Sources never change.
+- **`DataSource`** An immutable source of rows for `DataSourceExec`. It declares the operations it can perform for the plan.
 - **`DataSourceExec`** Reads the rows of a `DataSource`: files or batches in memory.
 - **`DFSchema`** A schema whose fields may carry the name of the table they come from.
 - **`Engine`** Takes a statement through its stages: text, logical plan, optimized plan, operators, rows. `SessionContext` is built on it.
 - **`EquivalenceProperties`** Everything known about the output of a plan. Treat it as immutable once a plan holds it; `clone()` before changing it.
-- **`ExecutionPlan`** An operator of a physical plan. Plans never change: rules make new ones with other inputs or settings.
+- **`ExecutionPlan`** An immutable physical operator. Rules create new plans to update inputs or settings.
 - **`FairSpillPool`** Splits what others leave evenly between the operators that can write to disk.
 - **`FunctionRegistry`** The functions that a session finds by name.
 - **`FunctionTable`** Functions by name and alias.
@@ -873,7 +873,7 @@ For those who extend the engine. These follow the engine's own structure and may
 - **`TableRef`** A possibly qualified table name.
 - **`TaskContext`** What a query needs while it runs. Every run of a plan has its own, which also holds the operators' working state.
 - **`TrackingPool`** Adds to a pool that errors name the largest users of memory.
-- **`UnboundedMemoryPool`** Never refuses.
+- **`UnboundedMemoryPool`** Grants every memory reservation.
 - **`ViewTable`** A named query. The optimizer replaces scans of it with the query itself.
 
 Types: `Accumulator`, `AggregateArgs`, `AggregateFunction`, `CallContext`, `CatalogProvider`, `ColumnStatistics`, `DisplayFormat`, `Distribution`, `FilterSupport`, `FunctionDoc`, `FunctionSession`, `HigherOrderFunction`, `ListingTableOptions`, `LogicalPlan`, `MemoryPool`, `MemTableOptions`, `Partitioning`, `PartitionStream`, `PhysicalExpr`, `QualifiedField`, `ReturnArgs`, `ScalarFunction`, `ScanRequest`, `SchemaProvider`, `SettingEntry`, `SettingKey`, `Statement`, `Statistics`, `StreamingOptions`, `StreamingTableOptions`, `SyntaxFunctions`, `TableFunction`, `TableProvider`, `VariableProvider`, `WindowArgs`, `WindowEvaluator`, `WindowFunction`, `WindowPartition`, `WindowRows`.

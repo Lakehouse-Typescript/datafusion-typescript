@@ -73,7 +73,7 @@ function over(args: readonly Datum[], n: number, type: DataType, run: (vs: reado
 
 /** Defines a function of single rows, for `udf`. */
 export interface UdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends FunctionInfo<A, R>, RowOptions {
-  /** Call the function for nulls too. Without it, the result is null when an argument is, and `run` never sees one. */
+  /** Enable to pass null arguments to `run`. By default, a null argument returns null directly. */
   readonly nulls?: N | undefined;
   /**
    * `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out.
@@ -113,11 +113,11 @@ export interface AsyncCallInfo { readonly signal: AbortSignal }
 /** Defines a function that is awaited, for `asyncUdf`. */
 export interface AsyncUdfOptions<A extends Types, R extends DataType, N extends boolean = false, O = {}> extends Omit<UdfOptions<A, R, N, O>, 'run' | 'volatility'> {
   /**
-   * `volatile` is the default here: every call counts. With `stable`, equal calls within a query can be made once, and conditions
-   * that need no call run first. `immutable` is for results that never change.
+   * `volatile` runs every call by default. With `stable`, the planner can reuse equal calls within a query and run independent
+   * filters first. Use `immutable` for results that stay constant for the same arguments across queries.
    */
   readonly volatility?: Volatility | undefined;
-  /** Computes the result of one row. After the arguments comes a signal that is aborted when the result is not needed any more: pass it on, as in `run: (id, { signal }) => fetch(url(id), { signal })`. */
+  /** Computes one result per row. Pass the trailing cancellation signal to downstream work, as in `run: (id, { signal }) => fetch(url(id), { signal })`. */
   readonly run: (...args: [...Values<A, O, N extends true ? null : never>, call: AsyncCallInfo]) => PromiseLike<Result<R>>;
   /** Most calls at a time. The default is 16. */
   readonly concurrency?: number | undefined;

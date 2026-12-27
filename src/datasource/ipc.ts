@@ -549,15 +549,23 @@ export class IpcStreamReader {
   private readonly q: ByteQueue;
   private constructor(q: ByteQueue, schema: Schema, layouts: Layout[]) { this.q = q; this.schema = schema; this.layouts = layouts; }
   static async open(chunks: Chunks): Promise<IpcStreamReader> {
-    const q = new ByteQueue(chunks), m = await nextMessage(q);
-    if (m === null) throw ipcErr('the stream is empty');
-    const { schema, layouts } = guard(() => readSchemaMessage(FbTable.root(m), m.length));
-    return new IpcStreamReader(q, schema, layouts);
+    const q = new ByteQueue(chunks);
+    try {
+      const m = await nextMessage(q);
+      if (m === null) throw ipcErr('the stream is empty');
+      const { schema, layouts } = guard(() => readSchemaMessage(FbTable.root(m), m.length));
+      return new IpcStreamReader(q, schema, layouts);
+    } catch (error) {
+      await q.close().catch(() => {});
+      throw error;
+    }
   }
   async *batches(options: IpcReadOptions = {}): AsyncGenerator<RecordBatch> {
-    const { q, schema, layouts } = this, { projection } = options, out = projection === undefined ? schema : schema.project([...projection]);
-    const values = valueLayouts(layouts), dicts = new Map<number, Vector>();
+    const { q, schema, layouts } = this;
+    let failed = false;
     try {
+      const { projection } = options, out = projection === undefined ? schema : schema.project([...projection]);
+      const values = valueLayouts(layouts), dicts = new Map<number, Vector>();
       for (let m = await nextMessage(q); m !== null; m = await nextMessage(q)) {
         const msg = guard(() => { const t = FbTable.root(m); return { version: t.i16(0), kind: t.u8(1), header: t.table(2), size: t.i64(3) }; });
         if (msg.size < 0 || !(await q.need(msg.size))) throw ipcErr('unexpected end of the stream');
@@ -567,7 +575,13 @@ export class IpcStreamReader {
         else if (msg.kind === HEADER_SCHEMA) throw ipcErr('Expected a record batch, but found a schema');
         else throw arrowErr(`Parser error: Unsupported message header type in IPC stream: '${['NONE', '', '', '', 'Tensor', 'SparseTensor'][msg.kind] ?? msg.kind}'`);
       }
-    } finally { await q.close(); }
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      // Report a cleanup error only when the read itself succeeded.
+      await q.close().catch((error: unknown) => { if (!failed) throw error; });
+    }
   }
 }
 /** The metadata of the next message, or null at the end of the stream. */

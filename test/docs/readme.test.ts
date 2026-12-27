@@ -30,7 +30,8 @@ async function compiles(folder: string): Promise<void> {
 const examples = examplesOf('README.md', 'readme');
 /** What the comments in the examples say is printed, in this order. */
 const PRINTED: readonly RegExp[] = [
-  /city: 'Paris', total: 20\.5, orders: 1[\s\S]*so_far[\s\S]*20\.5[\s\S]*27\.75/, /^\{ names: 3 \}\n$/, /ADA +\| high +\| 1[\s\S]*CY +\| low +\| 2/, /^1000405\n100000\n$/, /^\{ p: 6, first: 'AL' \}\n$/,
+  /city: 'Paris', total: 20\.5, orders: 1[\s\S]*so_far[\s\S]*20\.5[\s\S]*27\.75/, /^\{ names: 3 \}\n$/, /ADA +\| high +\| 1[\s\S]*CY +\| low +\| 2/, /^1000405\n100000\n$/,
+  /^\{ amount: \[ '1\.01', '2\.68' \] \}\n$/, /^\{ p: 6, first: 'AL' \}\n$/,
   /^SCHEMA\nSchema error: No field named nme\. Did you mean 'name'\?\nValid fields are name\.\n$/,
   /^100\n$/,
 ];

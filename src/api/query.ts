@@ -79,7 +79,7 @@ export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> 
   unionByName<T extends object, R extends Other>(this: Query<T>, other: R): Query<JoinedByName<T, RowIn<R>>> { return this.step('unionByName', other); }
   /** The rows that the other query has too, equal ones once. `all` keeps duplicates. */
   intersect(other: Other, options: { readonly all?: boolean | undefined } = {}): Query<T> { return this.step('intersect', other, options); }
-  /** The rows that the other query does not have, equal ones once. `all` keeps duplicates. */
+  /** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates. */
   except(other: Other, options: { readonly all?: boolean | undefined } = {}): Query<T> { return this.step('except', other, options); }
   /** Gives the query a name that columns can be qualified with. */
   alias(name: string): Query<T> { return this.step('alias', name); }

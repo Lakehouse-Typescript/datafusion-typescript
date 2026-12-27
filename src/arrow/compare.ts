@@ -135,7 +135,7 @@ export function spread(v: Vector, per: Vector): Vector {
   return new Vector(D.Boolean, n, out, valid);
 }
 
-/** IS [NOT] DISTINCT FROM: never null. */
+/** SQL `IS [NOT] DISTINCT FROM` with a boolean result for every pair, including nulls. */
 export function distinctFrom(l: Datum, r: Datum, n: number, negated: boolean): Datum {
   const lv = l instanceof Scalar ? l.toVector(n) : l, rv = r instanceof Scalar ? r.toVector(n) : r;
   const out = new Uint8Array(n);

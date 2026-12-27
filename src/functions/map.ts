@@ -73,7 +73,7 @@ function part(name: string, description: string, item: (t: MapType) => Field, pi
 }
 const valueItem = (t: MapType): Field => mapValueField(t).withName('item');
 
-const mapExtract = fn('map_extract', ['element_at'], sig.userDefined, 'Returns a list containing the value for the given key or an empty list if the key is not present in the map.', 'map_extract(map, key)', {
+const mapExtract = fn('map_extract', ['element_at'], sig.userDefined, 'Returns the matching value in a one-element list, or an empty list for an absent key.', 'map_extract(map, key)', {
   coerceTypes(types) { checkCount('map_extract', types, 2); return types[0]!.kind === 'Null' ? [...types] : [types[0]!, mapKeyField(asMap(types[0]!)).type]; },
   returnType({ types }) { checkCount('map_extract', types, 2); return types[0]!.kind === 'Null' ? D.Null : D.List(mapValueField(asMap(types[0]!)).type); },
   invoke: kernel(([m, key], n, ctx) => {

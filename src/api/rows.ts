@@ -1,7 +1,7 @@
 /* Turns JavaScript values into columns and back. */
 import { RecordBatch } from '../arrow/batch.ts';
 import { castVector, fitsInt } from '../arrow/cast.ts';
-import { DataType as D, type DataType, Field, type FixedSizeListType, type ListType, Schema, type StructType, type TimeUnit, isInteger, typeToString, valueType } from '../arrow/datatype.ts';
+import { DataType as D, type DataType, Field, type FixedSizeListType, type ListType, Schema, type StructType, type TimeUnit, isDecimal, isInteger, typeToString, valueType } from '../arrow/datatype.ts';
 import { formatter } from '../arrow/display.ts';
 import { type Raw, UnionValue, Vector, encodeAs } from '../arrow/vector.ts';
 import { execErr, schemaErr } from '../util/errors.ts';
@@ -336,9 +336,9 @@ export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>
     if (values.length !== n) throw schemaErr(`Column ${quoted(name)} has ${values.length} values, but ${quoted(names[0]!)} has ${n}`);
     const f = schema?.fields[i];
     if (f) {
-      // Validate the underlying values before SQL casts can truncate fractional inputs.
+      // Use the same validation and decimal rounding as ordinary arrays.
       const type = valueType(f.type), floats = values instanceof Float32Array || values instanceof Float64Array;
-      if (type.kind === 'Null' || (floats && (type.kind === 'Duration' || isInteger(type)))) {
+      if (type.kind === 'Null' || (floats && (type.kind === 'Duration' || isInteger(type) || isDecimal(type)))) {
         return encode(f.type, values, `Column ${quoted(name)}`, f.nullable);
       }
     }

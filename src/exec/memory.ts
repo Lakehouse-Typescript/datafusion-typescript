@@ -19,7 +19,7 @@ export interface MemoryPool {
 const refusal = (r: MemoryReservation, bytes: number, left: number, pool: string): string =>
   `Failed to allocate additional ${readableSize(bytes)} for ${r.name} with ${readableSize(r.size)} already allocated for this reservation - ${readableSize(left)} remain available for the total memory pool: ${pool}`;
 
-/** Never refuses. */
+/** Grants every memory reservation. */
 export class UnboundedMemoryPool implements MemoryPool {
   readonly limit = null;
   reserved = 0;

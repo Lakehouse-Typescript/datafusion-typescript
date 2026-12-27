@@ -2,7 +2,7 @@
 
 Query Parquet, CSV, JSON, Arrow, and Avro data in Node.js with SQL and typed DataFrames. This TypeScript port of [Apache DataFusion](https://datafusion.apache.org) 56 reads and writes all five formats, streams results, and spills to disk under a memory budget. It uses zero runtime dependencies.
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](docs/GUIDE.md) · [API](docs/API.md) · [Benchmarks](docs/BENCHMARKS.md)
+[Quick start](#quick-start) · [DataFrames](#dataframes) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](docs/GUIDE.md) · [API](docs/API.md) · [Benchmarks](docs/BENCHMARKS.md)
 
 ```sh
 npm install datafusion-typescript
@@ -40,7 +40,7 @@ const city = 'Paris';
 await ctx.sql`SELECT day, sum(price) OVER (ORDER BY day) AS so_far FROM orders WHERE city = ${city}`.show();
 ```
 
-Columns, results and mistakes are typed: `o.prize` or `o.city.gt(10)` do not compile. The [guide](docs/GUIDE.md) has more on names,
+TypeScript checks column names and comparisons at compile time. Try `o.price.gt(10)` for a numeric filter. The [guide](docs/GUIDE.md) covers names,
 numbers, dates, nulls, joins, files and errors.
 
 ## Files
@@ -67,8 +67,8 @@ With `new SessionContext({ filesAsTables: true })`, queries can name files direc
 
 `readParquet`, `readCsv`, `readJson`, `readArrow` and `readAvro` take a file, a folder, a pattern such as `logs/*.csv`, or a
 list of these; compressed files and Hive folders (`year=2026/month=1/…`) work as well. In SQL, `CREATE EXTERNAL TABLE`,
-`COPY … TO` and `INSERT INTO` do the same. Files that are not on the disk, such as objects in S3, can be read through a store
-of your own with `ctx.registerStore('s3://bucket', store)`.
+`COPY … TO` and `INSERT INTO` do the same. To read remote files such as S3 objects, register your own store
+with `ctx.registerStore('s3://bucket', store)`.
 
 Parquet files can be encrypted, whole or column by column. The options have DataFusion's names:
 `OPTIONS ('format.crypto.file_encryption.footer_key_as_hex' '…')`, and `file_decryption` to read them.
@@ -95,7 +95,7 @@ const table = people
 console.log(await table.toText());
 ```
 
-A frame describes a query and never changes. `ctx.sql`, `ctx.table` and `ctx.readCsv` have the same methods, so steps can follow at
+Each DataFrame is an immutable query description. `ctx.sql`, `ctx.table` and `ctx.readCsv` have the same methods, so steps can follow at
 once: `ctx.readCsv<Order>('orders.csv').filter((o) => o.price.gt(5)).toRows()`. The query runs when you ask for rows: `toRows`, `toColumns`, `first`, `count`,
 `collect` (Arrow batches), `toArrow` (bytes that `apache-arrow`, Polars, pandas or DuckDB can read) or a loop:
 
@@ -136,9 +136,34 @@ console.log(count);
 | `TIME`, `INTERVAL` | text such as `'12:30:00'` and `'1 days'` |
 | arrays, structs, maps | arrays, objects, `Map` |
 
-An integer that a `number` cannot hold exactly is an error, not a rounded value; ask for `bigint` in that case. The other way
-round, whole numbers in rows make a column of 64-bit integers, dates are points in time, and `7 / 2` is 3 in SQL but
-`a.div(b)` divides as JavaScript does.
+Use `{ integers: 'bigint' }` to preserve the full 64-bit integer range. The default reader checks that each integer fits
+a safe JavaScript `number`. Whole numbers in input rows become 64-bit integers and dates represent points in time.
+SQL integer division gives `7 / 2 = 3`. The DataFrame expression `a.div(b)` uses JavaScript division.
+
+### Exchange exact amounts with Arrow
+
+An explicit decimal schema applies the same rounding to typed and ordinary arrays. This example writes Arrow IPC
+bytes that another session or a DuckDB connection can read. Run it with the same Node.js setup as the quick start.
+
+```ts
+import { DataType, SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+const prices = ctx.fromColumns(
+  { amount: Float64Array.of(1.005, 2.675) },
+  { amount: DataType.Decimal128(12, 2) },
+);
+const ipc = await prices.toArrow();
+const copy = await ctx.fromArrow(ipc);
+console.log(await copy.toColumns()); // { amount: ['1.01', '2.68'] }
+await ctx.close();
+```
+
+For in-memory exchange, pass a numeric `RecordBatch` directly to consumers
+that read `schema.fields`, `numRows` and `getChildAt(index)`. The accessor
+returns the existing vector, including its nulls, or `null` for an index
+outside the schema. For example, `new DMatrix(batch)` in XGBoost reads the
+selected vectors directly.
 
 ## Your own functions and tables
 
@@ -179,8 +204,8 @@ try {
 Settings have DataFusion's names. In SQL they begin with `datafusion.`: `SET datafusion.execution.time_zone = 'UTC'`. Sorts, joins and
 aggregates that need more than the limit move data to temporary files. Every error of the engine has a `code`.
 
-`await ctx.close()` stops the queries of a session. Where your code is compiled, `await using ctx = new SessionContext()` does it at
-the end of the block; Node.js 22 cannot run that syntax by itself.
+Use `await ctx.close()` to stop a session’s queries. With `await using ctx = new SessionContext()`, cleanup happens
+at block exit. Compile that syntax with TypeScript before running it on Node.js 22.
 
 `new SessionContext({ functions: 'spark' })` adds functions that behave as in Apache Spark. They are strict about types: `date_add` takes
 an `INT`, so write `date_add(day, 3::int)`.
@@ -199,8 +224,8 @@ await ctx.close();
 Queries normally run on the thread that asks for them, and let other work in between. With `threads`, large queries over files
 run in worker threads, which all sessions share. Small queries, and those that call functions written in TypeScript, stay on the
 thread of the session. It also reads the tables that are in memory or written in TypeScript, while workers may do the rest of the
-query. The workers start with the first large query, end when the last session with `threads` is closed, and never keep the
-process alive.
+query. Workers start with the first large query and stop when the last threaded session closes.
+The process can exit while workers are idle.
 
 ## Command line
 
@@ -218,7 +243,7 @@ The installed command is `datafusion`. Its aliases are `datafusion-ts` and
 - The [guide](docs/GUIDE.md) explains how things fit together, and the [API reference](docs/API.md) lists every method, function,
   option and setting.
 - `datafusion-typescript/arrow` has columns, types, casts and other functions on Arrow data, and Arrow's file format.
-- `datafusion-typescript/files` reads and writes Parquet, CSV, JSON, Avro and Arrow files without a session.
+- `datafusion-typescript/files` reads and writes Parquet, CSV, JSON, Avro and Arrow files directly.
 - `datafusion-typescript/engine` has plans, operators and catalogs for those who extend the engine.
 - [How close it is to the original](docs/COMPATIBILITY.md), [how fast it is](docs/BENCHMARKS.md), and
   [how it is put together](docs/ARCHITECTURE.md).
@@ -246,4 +271,4 @@ node --experimental-strip-types --test test/exec/sort-spill.test.ts
 ## License
 
 Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
-`THIRD_PARTY_LICENSES.md`. It is not a product of The Apache Software Foundation.
+`THIRD_PARTY_LICENSES.md`. This project is independent of The Apache Software Foundation.

@@ -199,7 +199,7 @@ const coalesce: ScalarFunction = {
   invoke: firstNonNull,
   simplify: coalesceToCase,
   shortCircuits: 'afterFirst',
-  doc: doc(CONDITIONAL, 'Returns the first of its arguments that is not _null_. Returns _null_ if all arguments are _null_. This function is often used to substitute a default value for _null_ values.', 'coalesce(expression1[, ..., expression_n])', "coalesce(NULL, NULL, 'datafusion')"),
+  doc: doc(CONDITIONAL, 'Returns the first non-null argument, or null when all arguments are null. Put a default value last to provide a fallback.', 'coalesce(expression1[, ..., expression_n])', "coalesce(NULL, NULL, 'datafusion')"),
 };
 
 const NVL_TYPES: readonly DataType[] = [D.Boolean, D.UInt8, D.UInt16, D.UInt32, D.UInt64, D.Int8, D.Int16, D.Int32, D.Int64, D.Float32, D.Float64, D.Utf8View, D.Utf8, D.LargeUtf8];
@@ -213,7 +213,7 @@ const nvl: ScalarFunction = {
     if (!types.every((t) => isNull(t) || NVL_TYPES.some((x) => x.kind === t.kind))) { try { return coalesceTypes(types); } catch { /* fall back to the listed types */ } }
     return verifyArguments({ name: 'coalesce', signature: signature(sig.uniform(2, ...NVL_TYPES)) }, types.map((t) => new Field('', t))).map((f) => f.type);
   },
-  doc: doc(CONDITIONAL, 'Returns _expression2_ if _expression1_ is NULL otherwise it returns _expression1_ and _expression2_ is not evaluated. This function can be used to substitute a default value for NULL values.', 'nvl(expression1, expression2)', "nvl(NULL, 'a')"),
+  doc: doc(CONDITIONAL, 'Returns the first expression and evaluates the fallback only when the first expression is null.', 'nvl(expression1, expression2)', "nvl(NULL, 'a')"),
 };
 const nvl2: ScalarFunction = {
   name: 'nvl2',
@@ -239,7 +239,7 @@ const nvl2: ScalarFunction = {
     return new CaseExpr(null, [[new UnaryExpr('isNotNull', args[0]!), args[1]!]], args[2]!);
   },
   shortCircuits: true,
-  doc: doc(CONDITIONAL, 'Returns _expression2_ if _expression1_ is not NULL; otherwise it returns _expression3_.', 'nvl2(expression1, expression2, expression3)', "nvl2(NULL, 'a', 'b')"),
+  doc: doc(CONDITIONAL, 'Returns the third expression for a null input and the second expression otherwise.', 'nvl2(expression1, expression2, expression3)', "nvl2(NULL, 'a', 'b')"),
 };
 const nullif: ScalarFunction = {
   name: 'nullif',
@@ -570,18 +570,15 @@ export const coreFunctions: readonly ScalarFunction[] = [
 
 Note: file paths/URIs may be sensitive metadata depending on your environment.
 
-This function is intended to be rewritten at file-scan time (when the file is
-known). If the input file is not known (for example, if this function is
-evaluated outside a file scan, or was not pushed down into one), direct evaluation returns an error.
+Use this function in a file scan. It requires the scanner to supply the file path.
+Direct evaluation outside the scan reports an error.
 `, 'input_file_name()')),
   struct,
   fromScan('file_row_index', D.Int64, doc(OTHER, `Returns the zero-based row offset within the source file
 that produced the current row.
 
 The value is scoped to one file, so rows from different files in the same scan
-can have the same row index. This function is intended to be rewritten at
-file-scan time. If the input file is not known (for example, if this function
-is evaluated outside a file scan, or was not pushed down into one), direct
-evaluation returns an error.
+can have the same row index. Use this function in a file scan. It requires
+the scanner to supply the row offset. Direct evaluation outside the scan reports an error.
 `, 'file_row_index()')),
 ];

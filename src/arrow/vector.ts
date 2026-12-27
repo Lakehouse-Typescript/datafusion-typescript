@@ -6,6 +6,12 @@ import { norm, MAX_SAFE, f16round } from '../util/num.ts';
 import { arrowErr, internalErr } from '../util/errors.ts';
 import { perKey, cls } from '../util/specialize.ts';
 
+export function checkSlice(size: number, start: number, length: number): void {
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length) || length < 0 || length > size - start) {
+    throw arrowErr(`Invalid argument error: Slice at ${start} with length ${length} exceeds the range of ${size} rows`);
+  }
+}
+
 /** The value of a union slot. */
 export class UnionValue {
   readonly typeId: number;
@@ -347,7 +353,8 @@ export class Vector {
     return out;
   }
 
-  slice(start: number, length: number): Vector {
+  slice(start: number, length = this.length - start): Vector {
+    checkSlice(this.length, start, length);
     if (start === 0 && length === this.length) return this;
     const end = start + length;
     const validity = this.validity === null ? null : this.validity.subarray(start, end);

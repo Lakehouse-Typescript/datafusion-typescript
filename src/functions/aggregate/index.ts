@@ -19,7 +19,7 @@ const grouping: AggregateFunction = {
   returnType: () => D.Int32,
   create() { throw notImpl('physical plan is not yet implemented for GROUPING aggregate function'); },
   ignoresDistinct: true,
-  doc: doc('General', 'Returns 1 if the data is aggregated across the specified column, or 0 if it is not aggregated in the result set.', 'grouping(expression)'),
+  doc: doc('General', 'Returns 1 for a column aggregated across the group, or 0 for a column in the grouping key.', 'grouping(expression)'),
 };
 
 export const aggregateFunctions: readonly AggregateFunction[] = [

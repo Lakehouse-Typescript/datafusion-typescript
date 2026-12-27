@@ -94,7 +94,7 @@ export const answerIfAny = (o: FilterOutcome, plan: ExecutionPlan | null = null)
 /** A plan that produces a wanted order, or one that only comes close. */
 export interface SortPushdown { readonly plan: ExecutionPlan; readonly exact: boolean }
 
-/** An operator of a physical plan. Plans never change: rules make new ones with other inputs or settings. */
+/** An immutable physical operator. Rules create new plans to update inputs or settings. */
 export abstract class ExecutionPlan {
   abstract readonly name: string;
   abstract readonly children: readonly ExecutionPlan[];

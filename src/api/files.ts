@@ -12,13 +12,13 @@ export type MoreOptions = Readonly<Record<string, string | number | boolean>>;
 /** What all formats have in common when files are read. */
 export interface ReadOptions {
   /**
-   * Columns of the files. Without it, they are found in the files. In Parquet, JSON, Arrow and Avro they are matched by name, and a
-   * column that a file does not have is null. In CSV files they are matched by position, so give all of them, in the order of the file.
+   * Supply a schema or let the reader discover one. Parquet, JSON, Arrow and Avro match columns by name and fill absent columns
+   * with nulls. CSV uses column positions, so include every column in file order.
    */
   readonly schema?: SchemaLike | undefined;
   /** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them. */
   readonly partitionedBy?: readonly string[] | undefined;
-  /** Order in which the rows of every file are. It saves sorting them again; it is not checked. */
+  /** Declare the order of each file to skip sorting. Verify that order before setting this option, since the planner trusts it. */
   readonly sortedBy?: readonly (Expr | SortExpr)[] | undefined;
   readonly options?: MoreOptions | undefined;
 }
