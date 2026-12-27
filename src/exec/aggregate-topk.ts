@@ -66,6 +66,8 @@ class TopGroups {
       this.nulls--;
     }
     if (heap.length >= limit) {
+      // The numeric filters let NaN and both signs of zero through. Check the heap's total order before evicting a group.
+      if (this.worse(value, heap[0]!.value) > 0) return;
       this.remove(this.keyOf(heap[0]!.key), heap[0]!);
       heap[0] = this.insert(k, key, value, 0);
       this.down(0);

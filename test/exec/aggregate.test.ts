@@ -108,6 +108,21 @@ test('DISTINCT with LIMIT reads no more than it needs', async () => {
   assert.ok(log.read[0]! < 10);
   assert.deepEqual(log.closed, [true]);
 });
+test('Top-K groups rank NaN and signed zeros like a full sort', async () => {
+  const t = new TestSession({ 'execution.target_partitions': 1 });
+  for (const [agg, order, best, worse] of [
+    ['min', 'ASC', '1', 'NaN'], ['max', 'DESC', 'NaN', '1'],
+    ['min', 'ASC', '-0', '0'], ['max', 'DESC', '0', '-0'],
+  ]) {
+    // Exercise both the dense numeric loop and a group that starts with a null.
+    for (const prefix of ['', '(2, NULL), ']) {
+      const values = `${prefix}(1, '${best}'::double), (2, '${worse}'::double)`;
+      const sql = `SELECT g, ${agg}(x) AS m FROM (VALUES ${values}) t(g, x) GROUP BY g ORDER BY m ${order} NULLS LAST`;
+      assert.deepEqual(await t.rows(`${sql} LIMIT 1`), (await t.rows(sql)).slice(0, 1), sql);
+    }
+  }
+  assert.deepEqual(await t.rows("SELECT DISTINCT x FROM (VALUES (1.0), (1.0), ('NaN'::double)) t(x) ORDER BY x LIMIT 1"), [[1]]);
+});
 test('EXPLAIN ANALYZE shows what each step did', async () => {
   for (const [settings, sql, want] of [
     [{}, 'SELECT g, sum(v) FROM t GROUP BY g', [/mode=FinalPartitioned.*output_rows=4,.*spill_count=0.*agg_expr_0_merge_time=/, /mode=Partial.*output_rows=4,.*reduction_factor=10% \(4\/40\)/]],
