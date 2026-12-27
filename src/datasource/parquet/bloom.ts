@@ -84,27 +84,60 @@ export function hash64(b: Uint8Array): bigint { xxh64(b, 0, b.length); return Bi
 const SALT = new Int32Array([0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]);
 const MIN = 32, MAX = 128 << 20;
 
+function countBits(words: Int32Array): number {
+  let bits = 0;
+  for (const x of words) { let v = x - ((x >>> 1) & 0x55555555); v = (v & 0x33333333) + ((v >>> 2) & 0x33333333); bits += Math.imul((v + (v >>> 4)) & 0xf0f0f0f, 0x1010101) >>> 24; }
+  return bits;
+}
+
 /** A split block Bloom filter: tells that a value is surely not in a column chunk, or that it may be. */
 export class BloomFilter {
   /** Blocks of 8 words. */
   private words: Int32Array;
+  /** Small partitions often touch only a few blocks of a filter sized for a million values. */
+  private sparse: { bytes: number; blocks: Map<number, Int32Array> } | null = null;
   constructor(words: Int32Array) { this.words = words; }
   /** An empty filter sized for `ndv` distinct values at false positive rate `fpp`. */
   static sized(ndv: number, fpp: number): BloomFilter {
     const bytes = Math.max(MIN, Math.min(MAX, (-8 * ndv) / Math.log(1 - fpp ** (1 / 8)) / 8));
-    return new BloomFilter(new Int32Array(2 ** Math.ceil(Math.log2(Math.trunc(bytes))) / 4));
+    const size = 2 ** Math.ceil(Math.log2(Math.trunc(bytes)));
+    if (size < 65536) return new BloomFilter(new Int32Array(size / 4));
+    const filter = new BloomFilter(new Int32Array(0));
+    filter.sparse = { bytes: size, blocks: new Map() };
+    return filter;
   }
-  get byteLength(): number { return this.words.byteLength; }
-  private block(): number { return Math.floor(((R[0]! >>> 0) * (this.words.length / 8)) / 4294967296) * 8; }
+  get byteLength(): number { return this.sparse?.bytes ?? this.words.byteLength; }
+  private block(): number { return Math.floor(((R[0]! >>> 0) * (this.byteLength / 32)) / 4294967296) * 8; }
+  /** Adjacent blocks merge by OR, so sparse filters can go straight to their folded size. */
+  private materialize(step: number): void {
+    if (this.sparse === null) return;
+    const out = new Int32Array(this.sparse.bytes / 4 / step);
+    for (const [at, block] of this.sparse.blocks) {
+      const to = Math.floor(at / 8 / step) * 8;
+      for (let i = 0; i < 8; i++) out[to + i]! |= block[i]!;
+    }
+    this.words = out;
+    this.sparse = null;
+  }
   /** Adds the PLAIN form of a value, without a length in front. */
   insert(b: Uint8Array, p = 0, end = b.length): void {
     xxh64(b, p, end);
-    const at = this.block(), low = R[1]!, w = this.words;
+    const low = R[1]!, { sparse } = this;
+    let at = this.block(), w = this.words;
+    if (sparse !== null) {
+      let block = sparse.blocks.get(at);
+      if (block === undefined) sparse.blocks.set(at, (block = new Int32Array(8)));
+      w = block;
+      at = 0;
+    }
     for (let i = 0; i < 8; i++) w[at + i]! |= 1 << (Math.imul(low, SALT[i]!) >>> 27);
+    if (sparse !== null && sparse.blocks.size >= 128) this.materialize(1);
   }
   check(b: Uint8Array): boolean {
     xxh64(b, 0, b.length);
-    const at = this.block(), low = R[1]!, w = this.words;
+    const low = R[1]!, offset = this.block(), w = this.sparse === null ? this.words : this.sparse.blocks.get(offset);
+    if (w === undefined) return false;
+    const at = this.sparse === null ? offset : 0;
     for (let i = 0; i < 8; i++) if ((w[at + i]! & (1 << (Math.imul(low, SALT[i]!) >>> 27))) === 0) return false;
     return true;
   }
@@ -115,10 +148,12 @@ export class BloomFilter {
   /** Halves the filter while its estimated false positive rate stays within `fpp`. */
   fold(fpp: number): void {
     let bits = 0;
-    for (const x of this.words) { let v = x - ((x >>> 1) & 0x55555555); v = (v & 0x33333333) + ((v >>> 2) & 0x33333333); bits += Math.imul((v + (v >>> 4)) & 0xf0f0f0f, 0x1010101) >>> 24; }
-    const blocks = this.words.length / 8;
+    if (this.sparse === null) bits = countBits(this.words);
+    else for (const block of this.sparse.blocks.values()) bits += countBits(block);
+    const blocks = this.byteLength / 32;
     let empty = 1 - bits / (blocks * 256), k = 0;
     for (const max = Math.log2(blocks); k < max; k++) { empty *= empty; if ((1 - empty) ** 8 > fpp) break; }
+    if (this.sparse !== null) { this.materialize(2 ** k); return; }
     if (k === 0) return;
     // The block of a hash is its top bits, so neighbours merge.
     const step = 2 ** k, out = new Int32Array(this.words.length / step);
@@ -127,6 +162,7 @@ export class BloomFilter {
   }
   /** The filter as stored in a file: header and bits. */
   serialize(cipher: ColumnCipher | null = null): Uint8Array {
+    this.materialize(1);
     const w = new ThriftWriter(), none = (): void => {};
     w.element(() => { w.i32(1, this.byteLength); w.struct(2, () => w.struct(1, none)); w.struct(3, () => w.struct(1, none)); w.struct(4, () => w.struct(1, none)); });
     const h = w.finish(), bits = new Uint8Array(this.words.buffer, this.words.byteOffset, this.byteLength);

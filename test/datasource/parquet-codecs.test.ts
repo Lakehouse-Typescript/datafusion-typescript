@@ -9,7 +9,7 @@ import { FileSink, FileSource, MemorySink, MemorySource } from '../../src/dataso
 import { snappyCompress, snappyDecompress, snappyLength, snappyMaxLength } from '../../src/util/snappy.ts';
 import { lz4Compress, lz4DecompressInto, lz4HadoopCompress, lz4HadoopDecompressInto, lz4MaxLength } from '../../src/util/lz4.ts';
 import { ThriftReader, ThriftWriter, TType } from '../../src/util/thrift.ts';
-import { hash64 } from '../../src/datasource/parquet/bloom.ts';
+import { BloomFilter, hash64 } from '../../src/datasource/parquet/bloom.ts';
 import { random } from './parquet-util.ts';
 
 const r = random(7), noise = Uint8Array.from({ length: 200000 }, () => r(256)), text = Buffer.from(Array.from({ length: 9000 }, (_, i) => `${i},name ${r(50)};`).join(''));
@@ -81,6 +81,22 @@ test('thrift', () => {
 test('xxh64', () => {
   const h = (s: string): string => hash64(Buffer.from(s)).toString(16);
   assert.deepEqual([h(''), h('a'), h('abc')], ['ef46db3751d8e999', 'd24ec4f1a98c6e5b', '44bc2cf5ad770999']);
+});
+
+test('sparse and dense Bloom filters have identical bits before and after folding', () => {
+  for (const n of [0, 1, 32, 127, 300]) {
+    const sparse = BloomFilter.sized(1048576, 0.05), dense = new BloomFilter(new Int32Array(sparse.byteLength / 4));
+    const items = Array.from({ length: n }, (_, i) => Buffer.from(`v${i}`));
+    for (const value of items) { sparse.insert(value); dense.insert(value); }
+    for (const value of [...items, Buffer.from('absent')]) assert.equal(sparse.check(value), dense.check(value));
+    sparse.fold(0.05);
+    dense.fold(0.05);
+    assert.deepEqual(sparse.serialize(), dense.serialize());
+    for (const value of items) assert.ok(sparse.check(value));
+  }
+  const sparse = BloomFilter.sized(100000, 0.05), dense = new BloomFilter(new Int32Array(sparse.byteLength / 4));
+  for (const value of [text, text, noise]) { sparse.insert(value); dense.insert(value); }
+  assert.deepEqual(sparse.serialize(), dense.serialize());
 });
 
 test('sources and sinks', async () => {
