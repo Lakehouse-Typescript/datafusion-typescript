@@ -107,6 +107,15 @@ const count = await ctx.sql('SELECT * FROM generate_series(1, 100000)').count({ 
 console.log(count);
 ```
 
+### Value aggregates
+
+- `f.argMin(value, key)` and `f.argMax(value, key)` return the value at the smallest or largest key.
+  Both skip pairs containing a null. The first row wins a tie. Use `.orderBy(...)` to choose a tie-breaker,
+  as in `f.argMax(o.city, o.price).orderBy(o.city.asc())`. SQL uses `arg_max(city, price ORDER BY city)`.
+- `f.mode(value)` returns the most frequent non-null value and chooses the smallest value on ties.
+  SQL uses `mode(value)`. Exact counts retain group values, so memory use grows with input size.
+- `f.variance(value)` computes sample variance, also available as `variance(value)` and `var_samp(value)` in SQL.
+
 ## Values
 
 | SQL type | JavaScript |
@@ -212,11 +221,3 @@ The installed command is `datafusion`. Its aliases are `datafusion-ts` and
 
 Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
 `THIRD_PARTY_LICENSES.md`. It is not a product of The Apache Software Foundation.
-
-### Additional SQL aggregates
-
-- `variance(x)` is an alias for the sample variance `var_samp(x)`.
-- `arg_min(value, key)` and `arg_max(value, key)` skip null pairs and keep the
-  first value encountered at the extreme key. Ties depend on input order.
-- `mode(x)` ignores nulls and selects the smallest value on ties. It retains
-  group values for exact counts, so memory use grows with input size.

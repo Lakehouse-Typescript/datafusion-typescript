@@ -59,6 +59,7 @@ after(async () => { for (const c of open) await c.close(); for (const d of [fold
 test('each kind of exchange gives the rows that one thread gives', async () => {
   // Hash, then rows of all partitions in the order of a sort.
   await same('SELECT g, count(*), sum(id), min(s), max(x) FROM facts GROUP BY g ORDER BY g');
+  await same('SELECT g, arg_min(s, k ORDER BY id), arg_max(s, k ORDER BY id DESC), mode(s) FROM facts GROUP BY g ORDER BY g');
   await same('SELECT k, s, count(*) AS n, avg(x) FROM facts GROUP BY k, s ORDER BY n DESC, k, s LIMIT 50');
   await same('SELECT id, s FROM facts WHERE k < 40 ORDER BY s, id');
   await same('SELECT count(DISTINCT k), count(DISTINCT s) FROM facts');

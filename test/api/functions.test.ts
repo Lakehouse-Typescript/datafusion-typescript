@@ -26,3 +26,20 @@ test('functions with a signature of their own', async () => {
   // @ts-expect-error a text is no number
   void (() => f.sqrt('x'));
 });
+
+test('value aggregates skip null pairs and use ordering to break key ties', async () => {
+  for (const partitions of [1, 3]) {
+    const ctx = new SessionContext({ settings: { 'execution.target_partitions': partitions, 'execution.batch_size': 2 } });
+    const df = ctx.fromRows([
+      { name: 'c', score: 1 }, { name: 'b', score: 9 }, { name: 'a', score: 1 }, { name: 'd', score: 9 },
+      { name: null, score: 0 }, { name: null, score: 10 }, { name: 'c', score: null },
+    ]);
+    const summary = (frame: typeof df) => frame.aggregate([], (r) => ({
+      low: f.argMin(r.name, r.score).orderBy(r.name.asc()),
+      high: f.argMax(r.name, r.score).orderBy(r.name.desc()),
+      common: f.mode(r.name), sample: f.variance(r.score),
+    }));
+    assert.deepEqual(await summary(df).toRows(), [{ low: 'a', high: 'd', common: 'c', sample: 22.8 }]);
+    assert.deepEqual(await summary(df.limit(0)).toRows(), [{ low: null, high: null, common: null, sample: null }]);
+  }
+});

@@ -479,7 +479,7 @@ class EachFrame extends Moving {
   result(): Vector { return concat(this.out, this.call.field.type); }
 }
 
-const FROM_SCRATCH = new Set(['median', 'percentile_cont', 'array_agg', 'corr', 'covar_samp', 'covar_pop', 'stddev', 'stddev_pop', 'var', 'var_pop', 'bit_xor', 'count', 'sum', 'min', 'max', 'avg']);
+const FROM_SCRATCH = new Set(['arg_min', 'arg_max', 'mode', 'median', 'percentile_cont', 'array_agg', 'corr', 'covar_samp', 'covar_pop', 'stddev', 'stddev_pop', 'var', 'var_pop', 'bit_xor', 'count', 'sum', 'min', 'max', 'avg']);
 const builtIn = new Set(aggregateFunctions);
 /** What to take off the count, and whether the result is a root. */
 const VARIANCES = new Map(([['var', 1, false], ['var_pop', 0, false], ['stddev', 1, true], ['stddev_pop', 0, true]] as const).map(([name, less, root]) => [aggregateFunctions.find((f) => f.name === name)!, { less, root }]));

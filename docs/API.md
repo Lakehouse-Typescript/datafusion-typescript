@@ -432,6 +432,8 @@ Spark to SQL.
 - **`f.approxMedian(value)`** Returns the approximate median (50th percentile) of input values. It is an alias of `approx_percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`.
 - **`f.approxPercentileCont(x, percentile, centroids?)`** Returns the approximate percentile of input values using the t-digest algorithm.
 - **`f.approxPercentileContWithWeight(x, weight, percentile, centroids?)`** Returns the weighted approximate percentile of input values using the t-digest algorithm.
+- **`f.argMax(value, key)`** Returns the first value at the largest key, skipping null pairs.
+- **`f.argMin(value, key)`** Returns the first value at the smallest key, skipping null pairs.
 - **`f.arrayAgg(value)`** Returns an array created from the expression elements. If ordering is required, elements are inserted in the specified order. This aggregation function can only mix DISTINCT and ORDER BY if the ordering expression is exactly the same as the argument expression.
 - **`f.avg(value)`** Returns the average of numeric values in the specified column.
 - **`f.bitAnd(value)`** Computes the bitwise AND of all non-null input values.
@@ -450,6 +452,7 @@ Spark to SQL.
 - **`f.max(value)`** Returns the maximum value in the specified column.
 - **`f.median(value)`** Returns the median value in the specified column.
 - **`f.min(value)`** Returns the minimum value in the specified column.
+- **`f.mode(value)`** Returns the most frequent non-null value, choosing the smallest value on ties.
 - **`f.nthValue(value, n)`** Returns the nth value in a group of values.
 - **`f.percentileCont(x, percentile)`** Returns the exact percentile of input values, interpolating between values if needed.
 - **`f.regrAvgx(y, value)`** Computes the average of the independent variable (input) expression_x for the non-null paired data points.

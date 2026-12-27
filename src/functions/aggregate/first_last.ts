@@ -1,7 +1,7 @@
 /* first_value, last_value and any_value. Ported from Apache DataFusion (Apache-2.0). */
 import { DataType as D, type DataType, valueType } from '../../arrow/datatype.ts';
 import { Vector, concat, type Raw } from '../../arrow/vector.ts';
-import { cmpRaw } from '../../arrow/compare.ts';
+import { cmpRaw, cmpTotal } from '../../arrow/compare.ts';
 import { GrowingBytes, widthOf } from '../../arrow/size.ts';
 import { rowComparator, type SortOptions } from '../../arrow/sort.ts';
 import { sig, signature } from '../signature.ts';
@@ -37,7 +37,7 @@ class Kept {
   /** Rows that others have replaced do not count. */
   byteSize(groups: number): number {
     const width = widthOf(this.type), n = this.at.length;
-    return width !== null ? n * width : n * 24 + this.bytes.of(this.parts) * Math.min(1, groups / this.total);
+    return width !== null ? n * width : n * 24 + this.bytes.of(this.parts) * Math.min(1, groups / Math.max(1, this.total));
   }
 }
 
@@ -127,14 +127,16 @@ class Edge implements Accumulator {
 const UNGROUPED: ReadonlySet<DataType['kind']> = new Set<DataType['kind']>(['Null', 'Boolean', 'Interval', 'Duration', 'FixedSizeBinary', 'Union', 'Dictionary', 'RunEndEncoded']);
 function compareKey(t: DataType, o: SortOptions, a: Raw, b: Raw): number {
   if (a === null || b === null) return a === b ? 0 : (a === null) === o.nullsFirst ? -1 : 1;
-  return o.descending ? -cmpRaw(t, a, b) : cmpRaw(t, a, b);
+  // Match rowComparator when comparing the winner of one batch to the next.
+  const inside = o.nullsFirst === o.descending ? 1 : -1;
+  return (o.descending ? -1 : 1) * cmpRaw(t, a, b, inside, true);
 }
 /** Compares two rows of a batch, quickly for one numeric column without nulls. */
 function batchOrder(cols: readonly Vector[], opts: readonly SortOptions[]): (a: number, b: number) => number {
   const c = cols[0]!, d = c.data;
   if (cols.length === 1 && c.codes === null && c.nullCount === 0 && !Array.isArray(d) && (d as Float64Array).length > 0 && c.children.length === 0 && c.type.kind !== 'Union') {
     const x = d as Float64Array, s = opts[0]!.descending ? -1 : 1;
-    return (a, b) => { const p = x[a]!, q = x[b]!; return p < q ? -s : p > q ? s : p === q ? 0 : p === p ? -s : q === q ? s : 0; };
+    return (a, b) => s * cmpTotal(x[a]!, x[b]!);
   }
   return rowComparator(cols.map((values, k) => ({ values, ...opts[k]! })));
 }
@@ -156,10 +158,10 @@ export const anyValue = edge('any_value', false, true, 'Returns an arbitrary non
 /** Keep the first non-null value at the minimum or maximum non-null key. */
 class ArgExtreme extends Edge {
   constructor(args: AggregateArgs, descending: boolean) {
-    super({ ...args, orderBy: [{ descending, nullsFirst: false }], orderByTypes: [args.argTypes[1]!], presorted: false }, false, false);
+    super({ ...args, orderBy: [{ descending, nullsFirst: false }, ...args.orderBy], orderByTypes: [args.argTypes[1]!, ...args.orderByTypes], presorted: false }, false, false);
   }
-  override update(args: readonly Vector[], groups: Int32Array, numGroups: number): void {
-    this.offer(args[0]!, [args[1]!], allValid(args), groups, numGroups);
+  override update(args: readonly Vector[], groups: Int32Array, numGroups: number, orderBy: readonly Vector[] = []): void {
+    this.offer(args[0]!, [args[1]!, ...orderBy], allValid(args), groups, numGroups);
   }
 }
 
@@ -169,9 +171,9 @@ function argExtreme(name: string, descending: boolean): AggregateFunction {
     returnType: ([type]) => type!,
     returnField: ([field]) => field!.withNullable(true).withName(name),
     create: (args) => new ArgExtreme(args, descending),
-    stateTypes: (args) => [args.argTypes[0]!, args.argTypes[1]!, D.Boolean],
+    stateTypes: (args) => [args.argTypes[0]!, args.argTypes[1]!, ...args.orderByTypes, D.Boolean],
     ignoresDistinct: true,
-    doc: doc('General', 'Returns the first value at the ' + (descending ? 'largest' : 'smallest') + ' key, skipping null pairs.', name + '(value, key)'),
+    doc: doc('General', 'Returns the first value at the ' + (descending ? 'largest' : 'smallest') + ' key, skipping null pairs.', name + '(value, key [ORDER BY expression])'),
   };
 }
 export const argMin = argExtreme('arg_min', false);

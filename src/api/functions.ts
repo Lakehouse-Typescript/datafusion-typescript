@@ -1883,6 +1883,24 @@ export const approxPercentileCont = <const X extends Num>(x: X, percentile: numb
  */
 export const approxPercentileContWithWeight = <const X extends Num>(x: X, weight: Num, percentile: number, centroids?: number): Expr<number | null> => within('approx_percentile_cont_with_weight', x, [weight, percentile, centroids]);
 /**
+ * Returns the first value at the largest key, skipping null pairs.
+ *
+ * SQL:
+ * ```sql
+ * arg_max(value, key [ORDER BY expression])
+ * ```
+ */
+export const argMax = <const X extends Any>(value: X, key: Any): Expr<ValueIn<X> | null> => aggregate('arg_max', [value, key]);
+/**
+ * Returns the first value at the smallest key, skipping null pairs.
+ *
+ * SQL:
+ * ```sql
+ * arg_min(value, key [ORDER BY expression])
+ * ```
+ */
+export const argMin = <const X extends Any>(value: X, key: Any): Expr<ValueIn<X> | null> => aggregate('arg_min', [value, key]);
+/**
  * Returns an array created from the expression elements. If ordering is required, elements are inserted in the specified order.
  * This aggregation function can only mix DISTINCT and ORDER BY if the ordering expression is exactly the same as the argument expression.
  *
@@ -2040,6 +2058,15 @@ export const median = <const X extends Num>(value: X): Expr<ValueIn<X> | null> =
  * ```
  */
 export const min = <const X extends Any>(value: X): Expr<ValueIn<X> | null> => aggregate('min', [value]);
+/**
+ * Returns the most frequent non-null value, choosing the smallest value on ties.
+ *
+ * SQL:
+ * ```sql
+ * mode(expression)
+ * ```
+ */
+export const mode = <const X extends Any>(value: X): Expr<ValueIn<X> | null> => aggregate('mode', [value]);
 /**
  * Returns the nth value in a group of values.
  *

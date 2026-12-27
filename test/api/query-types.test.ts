@@ -44,6 +44,11 @@ export async function frames(): Promise<void> {
   // @ts-expect-error a text has no sum
   later.aggregate('city', (o) => ({ s: f.sum(o.city) }));
 
+  const extremes = orders.aggregate([], (o) => ({ cheapest: f.argMin(o.city, o.price), latest: f.argMax(o.at, o.id), usual: f.mode(o.tags) }));
+  same<RowIn<typeof extremes>, { cheapest: string | null; latest: Date | null; usual: string[] | null }>(true);
+  // @ts-expect-error an extreme needs both a value and a key
+  orders.aggregate([], (o) => ({ missing: f.argMin(o.price) }));
+
   const each = later.unnest('tags'); same<RowIn<typeof each>, { id: number; city: string; price: number | null; tags: string | null; at: Date }>(true);
   // @ts-expect-error not a list
   later.unnest('city');

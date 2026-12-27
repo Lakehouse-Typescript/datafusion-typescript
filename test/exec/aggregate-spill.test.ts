@@ -44,6 +44,13 @@ test('grouping with little memory gives the same rows', async () => {
   }
   assert.ok(tight <= 12, `${tight} of 36 queries ran out of memory`);
 });
+test('spilled value aggregates preserve tie-breakers and exact counts', async () => {
+  const sql = `SELECT h, arg_min(s, g ORDER BY id), arg_max(s, g ORDER BY id DESC), mode(g) FROM ${T} GROUP BY h`;
+  const settings = { 'execution.target_partitions': 1, 'execution.batch_size': 100, 'runtime.memory_limit': '600K' };
+  const expected = await limited({ 'execution.target_partitions': 1 }, sql);
+  assert.deepEqual(await limited(settings, sql), expected);
+  assert.match((await limited(settings, `EXPLAIN ANALYZE ${sql}`)).join(' '), /spill_count=[1-9]/);
+});
 test('each kind of step writes rows to disk or passes them on early', async () => {
   const of = async (settings: Settings, sql: string): Promise<string> => { const t = new TestSession({ 'runtime.temp_directory': folder, 'execution.batch_size': 128, ...settings }), r = await t.rows(`EXPLAIN ANALYZE ${sql}`); assert.equal(t.state.memory.reserved, 0); return String(r[0]![1]); };
   for (const [settings, sql, want] of [
@@ -72,16 +79,25 @@ async function grouping(input: ExecutionPlan, keys = 'a'): Promise<ExecutionPlan
 }
 test('files go away when a query is closed early, cancelled or fails', async () => {
   const settings = { 'runtime.memory_limit': '300K', 'execution.batch_size': 100, 'runtime.temp_directory': folder };
-  for (const how of ['close', 'fail', 'cancel'] as const) {
-    const stop = new AbortController(), { plan, log } = feed(S, [() => scattered(how === 'cancel' ? 1e9 : 300, how === 'fail')]), { ctx, left } = context(settings, stop.signal), rows = (await grouping(plan)).execute(0, ctx);
-    if (how === 'close') { await rows.next(); assert.ok(left().files > 0); await rows.return(); } else {
-      if (how === 'cancel') setTimeout(() => { stop.abort(new Error('stopped')); }, 50);
-      await assert.rejects(collect(rows), how === 'fail' ? /broken input/ : /stopped/);
+  const run = async (how: 'close' | 'fail' | 'cancel'): Promise<void> => {
+    const stop = new AbortController(), reason = new Error('stopped'), { ctx, left } = context(settings, stop.signal);
+    // Trigger cancellation only once this query has real spill files, independent of machine load.
+    function* batches(): Iterable<RecordBatch> {
+      for (const b of scattered(300, how === 'fail')) {
+        if (how === 'cancel' && left().files >= 2) stop.abort(reason);
+        yield b;
+      }
     }
-    assert.deepEqual([left(), log.closed], [{ memory: 0, files: 0, bytes: 0 }, [true]], how);
-    ctx.end();
-    assert.deepEqual(readdirSync(folder), [], how);
-  }
+    const { plan, log } = feed(S, [batches]), rows = (await grouping(plan)).execute(0, ctx);
+    try {
+      if (how === 'close') { await rows.next(); assert.ok(left().files > 0); await rows.return(); }
+      else if (how === 'fail') await assert.rejects(collect(rows), /broken input/);
+      else await assert.rejects(collect(rows), (e) => e === reason);
+      assert.deepEqual([left(), log.closed], [{ memory: 0, files: 0, bytes: 0 }, [true]], how);
+    } finally { ctx.end(); }
+  };
+  await Promise.all([run('close'), run('fail'), run('cancel'), run('cancel')]);
+  assert.deepEqual(readdirSync(folder), []);
 });
 test('input that is sorted by the first key goes to disk if one of its values has many groups', async () => {
   const settings = { 'runtime.memory_limit': '300K', 'execution.batch_size': 100, 'runtime.temp_directory': folder }, { ctx, left } = context(settings);

@@ -1,6 +1,7 @@
 /* Aggregates that keep their input: array_agg, string_agg, nth_value, percentile_cont and median. Ported from Apache DataFusion (Apache-2.0). */
 import { DataType as D, type DataType, isDecimal, isNull, typeToString } from '../../arrow/datatype.ts';
 import { Scalar, Vector, concat, type Raw } from '../../arrow/vector.ts';
+import { cmpRaw } from '../../arrow/compare.ts';
 import { decimalLimit } from '../../arrow/arith.ts';
 import { cast } from '../../arrow/cast.ts';
 import { scalarText } from '../../arrow/display.ts';
@@ -9,7 +10,7 @@ import { exactly, implicitly, native, sig, signature } from '../signature.ts';
 import type { Accumulator, AggregateArgs, AggregateFunction } from '../types.ts';
 import { execErr, internalErr, notImpl, planErr } from '../../util/errors.ts';
 import { norm, rustFloat } from '../../util/num.ts';
-import { NullResult, max, min, order } from './minmax.ts';
+import { NullResult, max, min } from './minmax.ts';
 import { ObjectBytes, allValid, doc, fit, fitWith, fromDoubles } from './state.ts';
 
 /** Remembers every row, to lay them out group by group in arrival order. */
@@ -417,7 +418,7 @@ class Mode implements Accumulator {
   evaluate(n: number): Vector {
     const { values, offsets } = this.rows.layout(n);
     const winners = new Int32Array(n).fill(-1);
-    const compare = (a: number, b: number) => order(this.type, values.get(a), values.get(b));
+    const compare = (a: number, b: number) => cmpRaw(this.type, values.get(a), values.get(b));
     for (let g = 0; g < n; g++) {
       const start = offsets[g]!, end = offsets[g + 1]!;
       if (start === end) continue;
