@@ -8,6 +8,8 @@ import { FileSource } from '../datasource/source.ts';
 import { planErr } from '../util/errors.ts';
 import { rustFloat } from '../util/num.ts';
 
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 /** A smallest or largest value as text. */
 function valueText(leaf: LeafColumn, b: Uint8Array | null | undefined): string | null {
   if (b === null || b === undefined) return null;
@@ -22,7 +24,7 @@ function valueText(leaf: LeafColumn, b: Uint8Array | null | undefined): string |
       case 'INT96': return `[${[0, 4, 8].map((i) => view.getUint32(i, true)).join(', ')}]`;
       default:
     }
-    if (leaf.node.converted === 'UTF8') return new TextDecoder('utf-8', { fatal: true }).decode(b);
+    if (leaf.node.converted === 'UTF8') return utf8.decode(b);
   } catch { /* printed as bytes */ }
   return `[${b.join(', ')}]`;
 }

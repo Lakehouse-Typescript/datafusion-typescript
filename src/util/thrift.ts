@@ -4,7 +4,7 @@ import { DataFusionError } from './errors.ts';
 export const TType = { Stop: 0, True: 1, False: 2, I8: 3, I16: 4, I32: 5, I64: 6, Double: 7, Binary: 8, List: 9, Set: 10, Map: 11, Struct: 12 } as const;
 const err = (m: string): DataFusionError => new DataFusionError('PARQUET', `Parquet error: ${m}`);
 const MAX_DEPTH = 64;
-const utf8 = new TextDecoder('utf-8');
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });
 
 /** Reads compact-protocol values. Every read is bounds-checked, so corrupt input ends in an error, never in a long loop. */
 export class ThriftReader {

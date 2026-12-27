@@ -27,6 +27,17 @@ for (const [name, columns] of Object.entries(expected)) test(`reads ${name}`, as
   });
 });
 
+test('retains a leading U+FEFF in Parquet and embedded Arrow field names', async () => {
+  const name = '\uFEFFid';
+  const batch = batchOf({ [name]: new Vector(D.Int32, 1, Int32Array.of(42)) });
+  const data = await writeBytes(batch.schema, [batch]);
+  for (const skipArrowSchema of [true, false]) {
+    const file = await openBytes(data, { skipArrowSchema });
+    assert.deepEqual(file.schema.names(), [name]);
+    assert.deepEqual(canonBatches(await readAll(file), 1), [['42']]);
+  }
+});
+
 test('reader options change types', async () => {
   const types = async (name: string, o: object): Promise<string> => fieldStrings((await openParquet(new MemorySource(fixture(name)), o)).schema).filter((s) => /^(str|lstr|bin|dict|ts_ns): /.test(s)).join('; ');
   assert.equal(await types('types.parquet', {}), 'str: Utf8View; lstr: Utf8View; bin: BinaryView; ts_ns: Timestamp(ns); dict: Dictionary(Int32, Utf8)');

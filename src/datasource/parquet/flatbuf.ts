@@ -7,7 +7,7 @@ const UNITS: TimeUnit[] = ['Second', 'Millisecond', 'Microsecond', 'Nanosecond']
 const INTERVALS: IntervalUnit[] = ['YearMonth', 'DayTime', 'MonthDayNano'];
 const TYPE_IDS = ['', 'Null', 'Int', 'FloatingPoint', 'Binary', 'Utf8', 'Bool', 'Decimal', 'Date', 'Time', 'Timestamp', 'Interval', 'List', 'Struct', 'Union', 'FixedSizeBinary',
   'FixedSizeList', 'Map', 'Duration', 'LargeBinary', 'LargeUtf8', 'LargeList', 'RunEndEncoded', 'BinaryView', 'Utf8View', 'ListView', 'LargeListView'];
-const utf8 = new TextDecoder();
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });
 
 // ---- reading ----
 

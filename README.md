@@ -45,6 +45,10 @@ numbers, dates, nulls, joins, files and errors.
 
 ## Files
 
+Run the next example from a fresh directory with a `data` subdirectory
+(`mkdir data`). It writes 1,000 rows to Parquet and exports the first 100 IDs
+to CSV. The final query finds three distinct names in that smaller file.
+
 ```ts
 import { DataType, SessionContext } from 'datafusion-typescript';
 
