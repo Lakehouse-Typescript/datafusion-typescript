@@ -227,9 +227,10 @@ The installed command is `datafusion`. Its aliases are `datafusion-ts` and
 
 ## Handle errors
 
-Import `DataFusionError` and `isDataFusionError` from
-`datafusion-typescript/errors`. Use `isDataFusionError(error, 'PLAN')` to narrow a caught value and its
-`code` in TypeScript. The guard checks the error class and the exact code.
+Import `DataFusionError` and `isDataFusionError` from `datafusion-typescript`
+or `datafusion-typescript/errors`. Use `isDataFusionError(error, 'PLAN')` to
+narrow a caught value and its `code` in TypeScript. The guard checks the error
+class and the exact code.
 
 ## Compare an in-memory sort with a spill
 

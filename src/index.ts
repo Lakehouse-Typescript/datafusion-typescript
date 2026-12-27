@@ -23,3 +23,4 @@ export type { AggregateFunction, ScalarFunction, WindowFunction } from './functi
 export { DataType, type Decimal, Field, type Interval, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
 export { DataFusionError, type ErrorCode } from './util/errors.ts';
 export type { SettingKey } from './session/config.ts';
+export { isDataFusionError } from './error-catalog.ts';
