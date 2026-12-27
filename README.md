@@ -12,6 +12,10 @@ Needs Node.js 22.18 or newer. The package has ES modules and type definitions.
 
 ## Quick start
 
+Save the example as `orders.mts` and run `node orders.mts`. The DataFrame
+keeps orders above 10, giving Paris 20.50 and Oslo 12. The SQL query uses
+all Paris orders, so the running total advances from 20.50 to 27.75.
+
 ```ts
 import { SessionContext, f } from 'datafusion-typescript';
 
@@ -30,7 +34,7 @@ const sales = await orders
 // sales: { city: string; total: number | null; orders: number }[]
 console.log(sales);
 
-// The same with SQL. Values in the template are parameters and are never read as SQL.
+// Query the original rows with a bound city parameter.
 ctx.register('orders', orders);
 const city = 'Paris';
 await ctx.sql`SELECT day, sum(price) OVER (ORDER BY day) AS so_far FROM orders WHERE city = ${city}`.show();
