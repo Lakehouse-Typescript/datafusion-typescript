@@ -74,14 +74,57 @@ test('batches written to disk come back equal, and files go away', async () => {
   assert.equal(usage.files, 1);
   await w.abort();
   assert.deepEqual([usage.files, usage.bytes, readdirSync(dirname(file.path)).length], [0, 0, 0]);
-  await spiller.write(all, 'left');
+  const left = (await spiller.write(all, 'left'))!;
   folder.remove();
+  assert.deepEqual([usage.files, usage.bytes], [0, 0]);
+  await left.remove();
+  assert.deepEqual([usage.files, usage.bytes], [0, 0]);
   assert.equal(readdirSync(dir).length, 0);
 });
 test('disk space has a limit too', async () => {
   const folder = new SpillFolder(new Config({ 'runtime.temp_directory': dir, 'runtime.max_temp_directory_size': '1K' }), new DiskUsage()), spiller = new Spiller(schema, folder, null);
   await assert.rejects(spiller.write([batch(0, 1000)], 'x'), /exceeded the allowable limit of 1024.0 B/);
   folder.remove();
+});
+test('ending a query releases only its own spill files, including unfinished writes', async () => {
+  const config = new Config({ 'runtime.temp_directory': dir }), usage = new DiskUsage();
+  const first = new SpillFolder(config, usage), second = new SpillFolder(config, usage);
+  const a = new Spiller(schema, first, null), b = new Spiller(schema, second, null);
+  const [left, kept] = await Promise.all([a.write([batch(0, 10)], 'left'), b.write([batch(0, 20)], 'kept')]);
+  const w = a.start('unfinished');
+  await w.append(batch(0, 15));
+  assert.equal(usage.files, 3);
+  const finishing = w.finish();
+  first.remove();
+  assert.deepEqual([usage.files, usage.bytes], [1, kept!.bytes]);
+  await assert.rejects(finishing, /the query is over/);
+  first.remove();
+  await Promise.all([left!.remove(), w.abort()]);
+  assert.deepEqual([usage.files, usage.bytes, existsSync(kept!.path)], [1, kept!.bytes, true]);
+  await kept!.remove();
+  second.remove();
+  assert.deepEqual([usage.files, usage.bytes, readdirSync(dir)], [0, 0, []]);
+});
+test('a spill that reaches its limit in the stream footer releases the file immediately', async () => {
+  const usage = new DiskUsage(), sample = new SpillFolder(new Config({ 'runtime.temp_directory': dir }), usage);
+  const rows = [batch(0, 10)], file = (await new Spiller(schema, sample, null).write(rows, 'sample'))!;
+  await file.remove();
+  sample.remove();
+  const folder = new SpillFolder(new Config({ 'runtime.temp_directory': dir, 'runtime.max_temp_directory_size': String(file.bytes - 1) }), usage);
+  const writer = new Spiller(schema, folder, null).start('limited');
+  await writer.append(rows[0]!);
+  const { path } = await writer.flush();
+  await assert.rejects(writer.finish(), /exceeded the allowable limit/);
+  assert.deepEqual([usage.files, usage.bytes, existsSync(path)], [0, 0, false]);
+  folder.remove();
+});
+test('materialized queries can reuse the same temporary disk budget', async () => {
+  const ctx = new SessionContext({ settings: { 'runtime.temp_directory': dir, 'sql_parser.dialect': 'postgres', 'execution.target_partitions': 1, 'runtime.memory_limit': '3M', 'runtime.max_temp_directory_size': '300K' } });
+  const query = ctx.sql('WITH t AS MATERIALIZED (SELECT value AS v FROM generate_series(1, 400000)) SELECT count(*) AS n FROM t UNION ALL SELECT max(v) FROM t');
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(await query.toRows(), [{ n: 400000 }, { n: 400000 }]);
+    assert.deepEqual([ctx.state.disk.files, ctx.state.disk.bytes, ctx.state.memory.reserved, readdirSync(dir)], [0, 0, 0, []]);
+  }
 });
 test('dictionaries lose the values that no row has', () => {
   const v = Vector.encoded(D.Dictionary(D.Int32, D.Utf8), Int32Array.from([3, 1, 0]), Vector.from(D.Utf8, ['a', 'b', 'c', 'd']), Uint8Array.from([1, 1, 0])), t = trimDictionary(v);

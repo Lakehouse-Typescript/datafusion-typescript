@@ -127,6 +127,12 @@ export class FileSink implements ByteSink {
       }
     } catch (e) { throw ioError(e); }
   }
+  /** Closes a temporary file without flushing buffered writes. The caller removes the file. */
+  async discard(): Promise<void> {
+    this.pending = [];
+    this.size = 0;
+    await this.handle.close();
+  }
   async close(): Promise<void> {
     try { await this.flush(); } finally { await this.handle.close(); }
   }

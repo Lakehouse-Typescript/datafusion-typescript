@@ -53,6 +53,8 @@ const SWEEPER = new Sweeper();
 export class SpillFolder {
   readonly usage: DiskUsage;
   readonly config: Config;
+  /** Each file belongs to one query, even when several queries share the session quota. */
+  private readonly files = new Map<string, { bytes: number; sink: FileSink | null }>();
   private dir: string | null = null;
   private count = 0;
   private watched = false;
@@ -77,8 +79,45 @@ export class SpillFolder {
   }
   /** Bytes that may be on disk at once. */
   get limit(): number { return this.config.bytes('runtime.max_temp_directory_size') ?? Infinity; }
+  async open(what: string): Promise<{ path: string; sink: FileSink }> {
+    const path = this.path(what), sink = await FileSink.create(path, 'wx');
+    if (this.over) { await sink.discard(); throw queryOver(); }
+    this.files.set(path, { bytes: 0, sink });
+    this.usage.files++;
+    return { path, sink };
+  }
+  grow(path: string, bytes: number): void {
+    const file = this.files.get(path), { usage, limit } = this;
+    if (file === undefined) throw queryOver();
+    if (usage.bytes + bytes > limit) throw arrowErr(`Io error: The used disk space during the spilling process has exceeded the allowable limit of ${readableSize(limit)}. Please try increasing the config: \`datafusion.runtime.max_temp_directory_size\`.`);
+    file.bytes += bytes;
+    usage.bytes += bytes;
+  }
+  async finish(path: string): Promise<void> {
+    const file = this.files.get(path);
+    if (file?.sink == null) throw queryOver();
+    const sink = file.sink;
+    file.sink = null;
+    await sink.close();
+    if (this.over) throw queryOver();
+  }
+  /** A late cleanup after query teardown has nothing left to release. */
+  async drop(path: string): Promise<void> {
+    const file = this.files.get(path);
+    if (file === undefined) return;
+    this.files.delete(path);
+    this.usage.files--;
+    this.usage.bytes -= file.bytes;
+    try { await file.sink?.discard(); } finally { await rm(path, { force: true }); }
+  }
   remove(): void {
     this.over = true;
+    this.usage.files -= this.files.size;
+    for (const { bytes, sink } of this.files.values()) {
+      this.usage.bytes -= bytes;
+      sink?.discard().catch(() => {});
+    }
+    this.files.clear();
     if (this.watched) { this.watched = false; SWEEPER.ended(); }
     if (this.dir === null) return;
     const { dir } = this;
@@ -98,23 +137,16 @@ export class SpillFile {
   readonly largestBatch: number;
   /** Rows of the longest batch. */
   readonly longestBatch: number;
-  private readonly usage: DiskUsage;
-  private kept = true;
-  constructor(path: string, schema: Schema, o: { readonly bytes: number; readonly rows: number; readonly largestBatch: number; readonly longestBatch: number }, usage: DiskUsage) {
-    this.path = path; this.schema = schema; this.bytes = o.bytes; this.rows = o.rows; this.largestBatch = o.largestBatch; this.longestBatch = o.longestBatch; this.usage = usage;
+  private readonly folder: SpillFolder;
+  constructor(path: string, schema: Schema, o: { readonly bytes: number; readonly rows: number; readonly largestBatch: number; readonly longestBatch: number }, folder: SpillFolder) {
+    this.path = path; this.schema = schema; this.bytes = o.bytes; this.rows = o.rows; this.largestBatch = o.largestBatch; this.longestBatch = o.longestBatch; this.folder = folder;
   }
   async *read(): AsyncGenerator<RecordBatch, void, undefined> {
     const r = await IpcStreamReader.open(chunksOf(this.path));
     for await (const b of r.batches()) yield b.withSchema(this.schema);
   }
   /** Deletes the file. Files that are left go away with the query. */
-  async remove(): Promise<void> {
-    if (!this.kept) return;
-    this.kept = false;
-    this.usage.bytes -= this.bytes;
-    this.usage.files--;
-    await rm(this.path, { force: true });
-  }
+  remove(): Promise<void> { return this.folder.drop(this.path); }
   /** Reads the batches and then deletes the file. */
   async *consume(): AsyncGenerator<RecordBatch, void, undefined> { try { yield* this.read(); } finally { await this.remove(); } }
 }
@@ -155,9 +187,8 @@ export class SpillWriter {
   private longest = 0;
   constructor(spiller: Spiller, what: string) { this.spiller = spiller; this.what = what; }
   private async put(chunk: Uint8Array): Promise<void> {
-    const { folder, metrics } = this.spiller, { usage } = folder, { limit } = folder;
-    if (usage.bytes + chunk.length > limit) throw arrowErr(`Io error: The used disk space during the spilling process has exceeded the allowable limit of ${readableSize(limit)}. Please try increasing the config: \`datafusion.runtime.max_temp_directory_size\`.`);
-    usage.bytes += chunk.length;
+    const { folder, metrics } = this.spiller;
+    folder.grow(this.out!.path, chunk.length);
     this.bytes += chunk.length;
     metrics?.bytes.add(chunk.length);
     await this.out!.sink.write(chunk);
@@ -166,9 +197,8 @@ export class SpillWriter {
   async append(all: RecordBatch): Promise<number> {
     const { spiller } = this, { schema, folder, metrics, compression } = spiller, b = all.columns.some((c) => c.dict !== null) ? new RecordBatch(all.schema, all.columns.map(trimDictionary), all.numRows) : all;
     if (this.out === null) {
-      const path = folder.path(this.what);
-      this.out = { path, sink: await FileSink.create(path, 'wx'), ipc: new IpcWriter(schema, { format: 'stream', compression, alignment: 8 }) };
-      folder.usage.files++;
+      const ipc = new IpcWriter(schema, { format: 'stream', compression, alignment: 8 });
+      this.out = { ...await folder.open(this.what), ipc };
       metrics?.count.add(1);
     }
     await this.put(this.out.ipc.encode(b.withSchema(schema)));
@@ -185,18 +215,19 @@ export class SpillWriter {
   async finish(): Promise<SpillFile | null> {
     const { out } = this;
     if (out === null) return null;
-    try { await this.put(out.ipc.finish()); } finally { this.out = null; await out.sink.close(); }
-    return new SpillFile(out.path, this.spiller.schema, { bytes: this.bytes, rows: this.rows, largestBatch: this.largest, longestBatch: this.longest }, this.spiller.folder.usage);
+    try {
+      await this.put(out.ipc.finish());
+      await this.spiller.folder.finish(out.path);
+    } catch (e) { await this.abort(); throw e; }
+    this.out = null;
+    return new SpillFile(out.path, this.spiller.schema, { bytes: this.bytes, rows: this.rows, largestBatch: this.largest, longestBatch: this.longest }, this.spiller.folder);
   }
   /** Gives up on the file. */
   async abort(): Promise<void> {
-    const { out } = this, { usage } = this.spiller.folder;
+    const { out } = this;
     if (out === null) return;
     this.out = null;
-    usage.bytes -= this.bytes;
-    usage.files--;
-    await out.sink.close();
-    await rm(out.path, { force: true });
+    await this.spiller.folder.drop(out.path);
   }
 }
 /** Writes batches of one schema to disk for an operator. Get one from `TaskContext.spiller`. */
