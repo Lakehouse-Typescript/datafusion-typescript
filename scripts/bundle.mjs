@@ -5,6 +5,7 @@ import { build } from 'esbuild';
 await build({
   entryPoints: [
     'src/index.ts', 'src/arrow/index.ts', 'src/engine.ts', 'src/files.ts',
+    'src/error-catalog.ts',
     'src/cli/main.ts', 'src/exec/parallel/pool.ts', 'src/exec/parallel/worker.ts',
   ],
   outbase: 'src',

@@ -225,6 +225,12 @@ The installed command is `datafusion`. Its aliases are `datafusion-ts` and
 - To compare random queries with the Python package `datafusion` 56 (and `pyarrow`), in a checkout of the repository:
   `DATAFUSION_PYTHON=/path/to/python SEEDS=1-1000 node --test test/fuzz/queries.test.ts`.
 
+## Handle errors
+
+Import `DataFusionError` and `isDataFusionError` from
+`datafusion-typescript/errors`. Use `isDataFusionError(error, 'PLAN')` to narrow a caught value and its
+`code` in TypeScript. The guard checks the error class and the exact code.
+
 ## License
 
 Apache License 2.0. This is a port of parts of Apache DataFusion, Apache Arrow Rust and sqlparser-rs; see `NOTICE` and
