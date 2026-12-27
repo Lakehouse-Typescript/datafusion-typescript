@@ -88,26 +88,61 @@ class MovingFloatSum extends Moving {
   private valid: Uint8Array | null = null;
   private sum = 0;
   private count = 0;
+  private nans = 0;
+  private positiveInfs = 0;
+  private negativeInfs = 0;
   private out = new Float64Array(0);
   private counts = new Float64Array(0);
   constructor(average: boolean) { super(); this.average = average; }
-  protected clear(): void { this.sum = 0; this.count = 0; }
+  protected clear(): void { this.sum = this.count = this.nans = this.positiveInfs = this.negativeInfs = 0; }
   protected load([v]: readonly Vector[], n: number): void { this.d = v!.data as Float64Array; this.valid = v!.validBytes(); this.out = new Float64Array(n); this.counts = new Float64Array(n); }
+  /** Non-finite values cannot be subtracted out of a sum. Count each kind as it enters or leaves. */
+  private contribution(from: number, to: number, by: 1 | -1): number {
+    const { d, valid } = this, total = sliceSum(d, valid, from, to);
+    if (Number.isFinite(total)) return total;
+    // Only revisit the changed slice, never the rest of the frame.
+    let finite = 0;
+    for (let i = from; i < to; i++) if (valid === null || valid[i] === 1) {
+      const x = d[i]!;
+      if (Number.isNaN(x)) this.nans += by;
+      else if (x === Infinity) this.positiveInfs += by;
+      else if (x === -Infinity) this.negativeInfs += by;
+      else finite += x;
+    }
+    return finite;
+  }
   run({ start, end, base }: Bounds, from: number, to: number): void {
     const { d, valid, out, counts } = this;
     let { sum: x, count: c, from: s, to: e } = this;
-    for (let i = from; i < to; i++) {
-      const a = start[i]!, b = end[i]!;
-      if (a >= b) {
-        if (e > s) { c -= countValid(valid, s, e); x -= sliceSum(d, valid, s, e); }
-        s = a; e = b;
-      } else {
-        if (b === e + 1) { if (valid === null || valid[e] === 1) { x += d[e]!; c++; } } else if (b > e) { x += sliceSum(d, valid, e, b); c += countValid(valid, e, b); }
-        if (a === s + 1) { if (valid === null || valid[s] === 1) { x -= d[s]!; c--; } } else if (a > s) { x -= sliceSum(d, valid, s, a); c -= countValid(valid, s, a); }
-        if (a > s) s = a;
-        e = b;
+    let i = from;
+    // Dense running and sliding frames usually add one finite row at a time.
+    if (valid === null && !this.nans && !this.positiveInfs && !this.negativeInfs) {
+      for (; i < to; i++) {
+        const a = start[i]!, b = end[i]!;
+        if (b !== e + 1 || a >= b || a > s + 1 || !Number.isFinite(d[e]!)) break;
+        if (a >= e) { x = 0; c = 0; s = a; }
+        x += d[e++]!;
+        c++;
+        if (a > s) { x -= d[s++]!; c--; }
+        out[i - base] = x;
+        counts[i - base] = c;
       }
-      out[i - base] = x;
+    }
+    for (; i < to; i++) {
+      const a = start[i]!, b = end[i]!;
+      // Start afresh when no non-null value survives, even if the frames share null rows.
+      const leaving = a >= e || a >= b ? c : a > s ? countValid(valid, s, a) : 0;
+      if (leaving === c) {
+        this.clear();
+        x = c = 0;
+        if (a > s) s = a;
+        if (a > e) e = a;
+      }
+      if (b > e) { x += this.contribution(e, b, 1); c += countValid(valid, e, b); }
+      if (a > s) { x -= this.contribution(s, a, -1); c -= leaving; s = a; }
+      e = b;
+      out[i - base] = this.nans || (this.positiveInfs && this.negativeInfs) ? NaN
+        : this.positiveInfs ? Infinity : this.negativeInfs ? -Infinity : x;
       counts[i - base] = c;
     }
     this.sum = x; this.count = c; this.from = s; this.to = e;

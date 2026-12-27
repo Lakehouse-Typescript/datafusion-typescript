@@ -74,6 +74,35 @@ test('window functions and frames, whatever the batches', async () => {
     for (const [q, want] of [...CASES.map(([e, r]) => [queryOf(e), r] as const), ...QUERIES]) assert.equal(text(await t.batches(q)), want, q);
   }
 });
+test('floating sums and averages recover when non-finite values leave the frame', async () => {
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    assert.deepEqual(await t.rows(`SELECT sum(x) OVER w, avg(x) OVER w
+      FROM (VALUES (1,'NaN'::double), (2,1.5), (3,2.5), (4,'Infinity'::double),
+                   (5,'-Infinity'::double), (6,NULL), (7,NULL), (8,6.0)) t(i,x)
+      WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`), [
+      [NaN, NaN], [NaN, NaN], [4, 2], [Infinity, Infinity],
+      [NaN, NaN], [-Infinity, -Infinity], [null, null], [6, 6],
+    ]);
+    assert.deepEqual(await t.rows(`SELECT sum(x) FILTER (WHERE i <> 3) OVER w, avg(x) FILTER (WHERE i <> 3) OVER w
+      FROM (VALUES (1,1,1,'Infinity'::double), (2,1,1,'Infinity'::double), (3,1,2,'NaN'::double), (4,1,2,3.0),
+                   (5,1,3,5.0), (6,1,3,7.0), (7,1,4,'-Infinity'::double), (8,2,1,2.0)) t(i,p,g,x)
+      WINDOW w AS (PARTITION BY p ORDER BY g GROUPS 1 PRECEDING) ORDER BY i`), [
+      [Infinity, Infinity], [Infinity, Infinity], [Infinity, Infinity], [Infinity, Infinity],
+      [15, 5], [15, 5], [-Infinity, -Infinity], [2, 2],
+    ]);
+  }
+});
+test('disjoint float frames do not carry rounding errors from previous rows', async () => {
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    assert.deepEqual(await t.rows(`SELECT sum(x) OVER w, avg(x) OVER w
+      FROM (VALUES (1,1e25), (2,1.25), (3,2.5), (4,NULL), (5,-2.0)) t(i,x)
+      WINDOW w AS (ORDER BY i ROWS CURRENT ROW) ORDER BY i`), [
+      [1e25, 1e25], [1.25, 1.25], [2.5, 2.5], [null, null], [-2, -2],
+    ]);
+  }
+});
 test('what cannot be computed', async () => {
   const t = new TestSession();
   await t.rows(TABLE);
