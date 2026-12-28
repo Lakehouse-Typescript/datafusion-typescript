@@ -157,10 +157,18 @@ class GroupFrames extends Frames {
 interface Targets { readonly values: Vector; readonly over: Uint8Array | null }
 function targetsOf(v: Vector, by: Scalar, op: '+' | '-'): Targets {
   const { type, length: n } = v, d = numbersOf(v);
-  if (op === '-' && isUnsigned(type) && d !== null) {
-    const x = Number(by.value), out = d.slice(0, n);
-    for (let i = 0; i < n; i++) out[i] = d[i]! < x ? 0 : d[i]! - x;
-    return { values: new Vector(type, n, out, v.validity), over: null };
+  if (op === '-' && isUnsigned(type)) {
+    // DataFusion clamps unsigned RANGE targets to zero in both storage layouts.
+    if (v.data instanceof BigUint64Array) {
+      const x = BigInt(by.value as number | bigint), out = new BigUint64Array(n);
+      for (let i = 0; i < n; i++) out[i] = v.data[i]! < x ? 0n : v.data[i]! - x;
+      return { values: new Vector(type, n, out, v.validity), over: null };
+    }
+    if (d !== null) {
+      const x = Number(by.value), out = d.slice(0, n);
+      for (let i = 0; i < n; i++) out[i] = d[i]! < x ? 0 : d[i]! - x;
+      return { values: new Vector(type, n, out, v.validity), over: null };
+    }
   }
   try { return { values: arith(op, v, by, n, true) as Vector, over: null }; } catch { /* some value is out of range */ }
   const over = new Uint8Array(n), values = new Array<Scalar>(n);

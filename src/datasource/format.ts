@@ -126,7 +126,7 @@ export class JsonFormat extends TextFormat {
   protected readonly sink = 'JsonSink';
   protected readonly label = 'Json';
   inferSchema(files: readonly FileInfo[], store: FileStore, state: SessionState): Promise<Schema> { return this.inferred(files, store, state, (_, p) => p); }
-  protected infer(chunks: AsyncIterable<Uint8Array>, max: number): Promise<{ readonly schema: Schema; readonly rows: number }> { return inferJsonSchema(chunks, { newlineDelimited: this.options.newlineDelimited }, max); }
+  protected infer(chunks: AsyncIterable<Uint8Array>, max: number): Promise<{ readonly schema: Schema; readonly rows: number }> { return inferJsonSchema(chunks, { newlineDelimited: this.options.newlineDelimited, strictArray: true }, max); }
   source(table: TableSchema): FormatSource { return new JsonSource(table, this.options.newlineDelimited); }
   protected writer(schema: Schema): (sink: ByteSink) => RowWriter { return (sink) => encoding(new JsonWriter(schema), this.compressed(sink)); }
 }

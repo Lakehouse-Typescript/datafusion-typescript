@@ -211,7 +211,7 @@ export abstract class QueryPlanner extends ExprPlanner {
     if (j.kind === 'unsupported') throw notImpl(`Unsupported JOIN operator ${j.what}`);
     if (j.kind === 'cross') { if (c.k !== 'none') throw notImpl(`Unsupported JOIN operator ${j.what}`); return crossJoin(left, right); }
     const keys = (names: readonly ObjectName[], what: string): ColumnExpr[] => names.map((n) => { if (n.length !== 1) throw notImpl(`Invalid identifier in ${what} clause. Expected single identifier, got ${nameText(n)}`); return new ColumnExpr(null, this.ident(n[0]!)); });
-    const on = (e: SqlExpr): Expr => { const x = this.checked(e, left.schema.join(right.schema), scope); noWindowFunctions(x, 'JOIN ON'); return x; };
+    const on = (e: SqlExpr): Expr => { const x = this.checked(e, this.withKeys(left.schema.join(right.schema), left, right), scope); noWindowFunctions(x, 'JOIN ON'); return x; };
     if (j.kind === 'asof') {
       const match = this.checked(j.match!, left.schema.join(right.schema), scope);
       if (c.k === 'natural') throw planErr('NATURAL ASOF JOIN is not supported');
@@ -238,15 +238,14 @@ export abstract class QueryPlanner extends ExprPlanner {
   }
   protected where(e: SqlExpr | null, p: LogicalPlan, scope: Scope): LogicalPlan {
     if (e === null) return p;
-    const x = this.withoutWindows(scope, () => this.checked(e, p.schema, scope));
+    const x = this.withoutWindows(scope, () => this.checked(e, this.withKeys(p.schema, p), scope));
     if (some(x, (y) => y.kind === 'aggregate')) throw planErr('Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead');
     noWindowFunctions(x, 'WHERE');
-    const using = new Set<string>();
-    walk(x, (y) => { if (y.kind === 'column') using.add(exprKey(y)); });
     const under = p.kind === 'window' || p.kind === 'projection' || p.kind === 'aggregate' || p.kind === 'unnest' || p.kind === 'join' || p.kind === 'asofJoin' ? p.inputs().map((i) => i.schema) : [];
-    return new Filter(normalizeWith(x, [[p.schema], under, ...[...scope.outer].reverse().map((s) => [s])], [using]), p);
+    return new Filter(normalizeWith(x, [[p.schema], under, ...[...scope.outer].reverse().map((s) => [s])], usingColumns(p)), p);
   }
   selectItems(p: LogicalPlan, items: readonly SelectItem[], scope: Scope): Expr[] {
+    this.withKeys(p.schema, p);
     const empty = p.kind === 'empty', out: Expr[] = [];
     let first: unknown = null;
     // Go on after an error so that later items cannot hide the first one behind side effects.
@@ -259,7 +258,11 @@ export abstract class QueryPlanner extends ExprPlanner {
     if (item.k === 'expr') {
       if (item.aliases !== undefined && item.aliases.length > 0) throw notImpl('SELECT item with multiple aliases is not supported');
       const x = plan(item.expr);
-      if (item.alias === null) return x;
+      if (item.alias === null) {
+        let input = item.expr;
+        while (input.k === 'nested') input = input.expr;
+        return input.k === 'ident' && x.kind === 'scalarFn' ? x.alias(this.ident(input.id)) : x;
+      }
       const name = this.ident(item.alias);
       return x.kind === 'column' && x.name === name ? x : new AliasExpr(x, name);
     }
@@ -291,8 +294,11 @@ export abstract class QueryPlanner extends ExprPlanner {
   private selectOver(sel: Select, order: Query['orderBy'], base: LogicalPlan, leftNames: DFSchema | null, scope: Scope): LogicalPlan {
     const projected = this.projectChecked(base, this.selectItems(base, sel.items, scope), leftNames);
     let select = [...projected.expressions()];
-    const combined = base.schema.merge(projected.schema);
+    const combined = this.withKeys(base.schema.merge(projected.schema), base);
     let keys = normalizeSorts(this.sortKeys(orderKeys(order, select.length), projected.schema, scope, true, base.schema), projected);
+    // ORDER BY sees output aliases, but its aggregate arguments refer to input rows.
+    if (usingColumns(base).length) keys = keys.map((k) => k.withExpr(mapDown(k.expr, (x) =>
+      x.kind === 'aggregate' ? { stop: normalize(x, base) } : x)));
     const names = aliasesOf(select), norm = (e: Expr): Expr => inferPlaceholders(normalize(e, projected), combined);
     const isOn = typeof sel.distinct !== 'string', onSchema = isOn ? projected.schema.merge(base.schema) : combined;
     let on = typeof sel.distinct === 'string' ? [] : sel.distinct.map((e) => inferPlaceholders(normalize(byAlias(this.expr(e, onSchema, scope), names), projected), onSchema));

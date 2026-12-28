@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SessionContext } from '../../src/index.ts';
 
+test('SQL statistics keep fractional means across batches at large offsets', async () => {
+  const ctx = new SessionContext({ settings: { 'execution.target_partitions': 3, 'execution.batch_size': 1 } });
+  const q = `SELECT g, covar_samp(x, y) AS xy, covar_samp(y, x) AS yx, var_samp(x) AS v, corr(x, y) AS r
+    FROM (VALUES (1,4503599627370496,1),(2,4503599627370496,2),
+                 (1,4503599627370497,2),(2,4503599627370497,1)) t(g,x,y) GROUP BY g ORDER BY g`;
+  assert.deepEqual(await ctx.sql(q).toRows(), [
+    { g: 1, xy: 0.5, yx: 0.5, v: 0.5, r: 1 },
+    { g: 2, xy: -0.5, yx: -0.5, v: 0.5, r: -1 },
+  ]);
+});
+
 test('arg_min, arg_max, mode and variance across groups, batches and nulls', async () => {
   const ctx = new SessionContext({ settings: { 'execution.target_partitions': 3, 'execution.batch_size': 2 } });
   ctx.register('t', ctx.fromRows([

@@ -132,6 +132,55 @@ const CASES: [call: string, type: string, groups: (string | null)[]][] = [
 
 test('results per group', () => { for (const [sql, type, want] of CASES) assert.deepEqual(run(sql), [type, want], sql); });
 
+test('small deviations survive grouped updates, partial merges and retractions', () => {
+  const base = 2 ** 52, groups = Int32Array.of(0, 1, 0, 1, 0, 1, 0, 1);
+  const data = {
+    x: Vector.from(D.Float64, [base, -base, base + 1, -base - 1, base + 2, null, base + 3, null]),
+    y: Vector.from(D.Float64, [1, 1, 2, 2, 3, 9, 4, null]),
+  };
+  for (const [sql, full, first, last] of [
+    ['var_samp(x)', 5 / 3, 0.5, 0.5], ['var_pop(x)', 1.25, 0.25, 0.25],
+    ['stddev_pop(x)', Math.sqrt(1.25), 0.5, 0.5],
+    ['covar_samp(x, y)', 5 / 3, -0.5, 0.5], ['covar_samp(y, x)', 5 / 3, -0.5, 0.5],
+    ['covar_pop(x, y)', 1.25, -0.25, 0.25], ['corr(x, y)', 1, -1, 1],
+    ['regr_slope(y, x)', 1, -1, 1], ['regr_intercept(y, x)', 1 - base, 1 - base, 1 - base],
+  ] as const) {
+    const c = parse(sql, data, groups), direct = c.f.create(c.args), merged = c.f.create(c.args);
+    feed(c, direct, 0, 8, groups, 2);
+    for (const [start, end] of [[0, 4], [4, 6], [6, 8]] as const) {
+      const part = c.f.create(c.args);
+      feed(c, part, start, end, groups, 2);
+      merged.merge!(part.state!(2), Int32Array.of(0, 1), 2);
+    }
+    for (const acc of [direct, merged]) {
+      const [a, b] = acc.evaluate(2);
+      assert.ok(typeof a === 'number' && Math.abs(a - full) < 1e-12, `${sql} returned ${a}`);
+      assert.equal(b, first, sql);
+      acc.retract!(c.cols.map((v) => v.slice(0, 4)), groups.slice(0, 4), 2);
+      assert.deepEqual([...acc.evaluate(2)], [last, null], sql);
+      feed(c, acc, 0, 4, groups, 2);
+      assert.equal(acc.evaluate(2).get(1), first, sql);
+    }
+  }
+});
+
+test('finite group means and covariances survive an overflowing difference', () => {
+  const data = { x: Vector.from(D.Float64, [-1e308, 1e308]), y: Vector.from(D.Float64, [0, 1]) };
+  for (const [sql, expected] of [
+    ['covar_samp(x, y)', 1e308], ['covar_samp(y, x)', 1e308],
+    ['regr_avgx(y, x)', 0], ['var_samp(x)', Infinity],
+  ] as const) {
+    const c = parse(sql, data, new Int32Array(2)), direct = c.f.create(c.args), merged = c.f.create(c.args);
+    feed(c, direct, 0, 2, c.groups, 1);
+    for (let i = 0; i < 2; i++) {
+      const part = c.f.create(c.args);
+      feed(c, part, i, i + 1, c.groups, 1);
+      merged.merge!(part.state!(1), Int32Array.of(0), 1);
+    }
+    for (const acc of [direct, merged]) assert.equal(acc.evaluate(1).get(0), expected, sql);
+  }
+});
+
 test('two phases give the same result as one', () => {
   for (const [sql, , want] of CASES) {
     const c = parse(sql);

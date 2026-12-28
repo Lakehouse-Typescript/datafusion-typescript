@@ -58,6 +58,12 @@ To focus on a single file, pass its name as a pattern, for example `npm run slt 
 **Order.** Use `ORDER BY` for a defined order in either engine. This implementation preserves input order for ties. Add
 a unique tie-breaker for consistent results across engines.
 
+**Outer joins.** In `a FULL JOIN b USING (id)`, the unqualified `id` takes the first available value from
+`a.id` and `b.id`. This keeps right-only IDs separate in `GROUP BY id`. A right join uses `b.id`, and
+`SELECT *` places each shared key at its first position. The same rules apply to `NATURAL` joins.
+DataFusion 56.0.0 uses the left input for an unqualified full join key. Select `a.id` for that behavior
+or `COALESCE(a.id, b.id)` for a merged key in both engines.
+
 **Distinct pairs in a window.** Pass one expression to `COUNT(DISTINCT ...)` in each frame. Use
 `COUNT(DISTINCT struct(k, v)) OVER (ORDER BY id ROWS 2 PRECEDING)` to count unique pairs across the
 current and previous two rows. The struct keeps both fields in the comparison, including null fields.
@@ -82,8 +88,9 @@ which rows meet first, in both engines. NaN is one value here and sorts last. On
 negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's
 `Math` and differ from Rust's in the last digit for fewer than 1 in 500 arguments (`asin` of a `FLOAT`: 1 in 30). `var` and
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.
-Sliding variance and standard deviation combine summaries of the rows in the current frame. Results recover
-as soon as an outlier, infinity or NaN leaves the frame. The order of operations can affect the last few digits.
+Sliding variance, standard deviation, covariance, correlation and regression combine summaries of the
+current frame. Results recover as soon as an outlier, infinity or NaN leaves the frame. Paired statistics
+use rows where both inputs are present. The order of operations can affect the last few digits.
 
 **Files.** Each query lists the folder afresh and reads files in path order. A `COPY` or `INSERT` cleans up partial
 files on error. `EXPLAIN ANALYZE` excludes page indexes from `bytes_scanned`. Parquet lists `RLE` for every column,

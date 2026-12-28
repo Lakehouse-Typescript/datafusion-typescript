@@ -28,6 +28,91 @@ async function check(cases: readonly FileCase[]): Promise<void> {
 test('files read like DataFusion reads them', () => check(fileCases('json')));
 test('random files read like DataFusion reads them', { skip: python === '' }, () => check(randomCases('json', 1, 400)));
 
+test('checked arrays preserve multi-line records, escaped delimiters and exact integers across chunks', async () => {
+  const options = { newlineDelimited: false, strictArray: true };
+  const label = '北,"[]{}\\\n"';
+  const data = [{ id: 1, nested: { items: [label, 'a'] } }, { id: 2, nested: null }];
+  const bytes = Buffer.from('\uFEFF \r\n' + JSON.stringify(data, null, 2).replace(/\n/g, '\r\n').replace('"id": 1', '"id": 9007199254740993') + '\n');
+  for (const size of [1, 2, 7, bytes.length]) {
+    const chunks = split(bytes, size);
+    const { schema, rows } = await inferJsonSchema(chunks, options);
+    assert.equal(rows, 2);
+    const batches = await toArray(readJson(chunks, schema, { ...options, batchSize: 1 }));
+    assert.deepEqual(batches.map(b => b.columns[0]!.get(0)), [9007199254740993n, 2]);
+    const back = new JsonWriter(schema, { newlineDelimited: false, explicitNulls: true });
+    const text = Buffer.concat([...batches.map(b => back.encode(b)), back.finish()]).toString();
+    assert.deepEqual(JSON.parse(text.replace('9007199254740993', '1')), data);
+  }
+  assert.equal((await inferJsonSchema([Buffer.from('[\n ]')], options)).rows, 0);
+});
+
+test('checked arrays reject incomplete envelopes and extra records with inferred and supplied schemas', async () => {
+  const options = { newlineDelimited: false, strictArray: true, batchSize: 1 };
+  const schema = new Schema([new Field('id', D.Int64)]);
+  for (const text of [
+    '', ' ', '[', '[{}', '[{},', '[] []', 'x[{}]', '[{}]x', '[{},]', '[,{}]', '[{},,{}]', '[{}{}]',
+    '[{"a":1} {"a":2}]', '[{"a":[1,2}]', '[{"a":"x\nx"}]', '[{"a":"x', '[null]', '\uFEFFx[]',
+  ]) {
+    for (const size of [1, 1024]) {
+      const chunks = split(Buffer.from(text), size);
+      await assert.rejects(inferJsonSchema(chunks, options), /Invalid JSON array/, text);
+      await assert.rejects(toArray(readJson(chunks, schema, options)), /Invalid JSON array/, text);
+    }
+  }
+});
+
+test('checked arrays validate fields outside the sample and projection', async () => {
+  const options = { newlineDelimited: false, strictArray: true, batchSize: 1 };
+  const schema = new Schema([new Field('id', D.Int64), new Field('rest', D.Utf8)]);
+  for (const record of [
+    '{"id":2,}', '{,"id":2}', '{"id":2 "ignored":3}', '{"id":2,,"ignored":3}',
+    '{"id":2,"rest":[1 2]}', '{"id":2,"rest":[1,]}', '{"id":2,"rest":[,1]}',
+    '{"id":02}', '{"id":2,"rest":1e}', '{"id":2,"rest":1.}', '{"id":2,"rest":-.5}',
+  ]) {
+    const bytes = Buffer.from('[{"id":1},' + record + ']');
+    for (const size of [1, 7, bytes.length]) {
+      const chunks = split(bytes, size);
+      await assert.rejects(inferJsonSchema(chunks, options), DataFusionError, record);
+      assert.equal((await inferJsonSchema(chunks, options, 1)).rows, 1);
+      await assert.rejects(toArray(readJson(chunks, schema, { ...options, projection: [0] })), DataFusionError, record);
+    }
+  }
+  const valid = Buffer.from('[{"id":1,"rest":[[],{},-0,0.3,1e-4,2E+10,{"a":[],"b":[true,false,null]}]}]');
+  const rows = await toArray(readJson(split(valid, 1), schema, { ...options, projection: [0] }));
+  assert.equal(rows[0]!.columns[0]!.get(0), 1);
+});
+
+test('array sampling reads exactly the requested prefix at every chunk boundary', async () => {
+  const options = { newlineDelimited: false, strictArray: true, batchSize: 1 };
+  for (const suffix of [',null]', ',{"bad":]}]', ',]', '] []', '']) {
+    const bytes = Buffer.from('[{"id":1}' + suffix);
+    for (let size = 1; size <= bytes.length; size++) {
+      const chunks = split(bytes, size);
+      const { rows, schema } = await inferJsonSchema(chunks, options, 1);
+      assert.equal(rows, 1);
+      const batches = readJson(chunks, schema, options);
+      assert.equal((await batches.next()).value.columns[0].get(0), 1);
+      await assert.rejects(batches.next(), /Invalid JSON array/);
+    }
+  }
+});
+
+test('array sampling and early return close the source without waiting for the rest of the file', async () => {
+  let closed = 0;
+  async function* input() {
+    try { yield Buffer.from('[{"id":1},'); assert.fail('read past requested input'); }
+    finally { closed++; }
+  }
+  const options = { newlineDelimited: false, strictArray: true };
+  const { schema, rows } = await inferJsonSchema(input(), options, 1);
+  assert.equal(rows, 1);
+  for await (const batch of readJson(input(), schema, { ...options, batchSize: 1 })) {
+    assert.equal(batch.numRows, 1);
+    break;
+  }
+  assert.equal(closed, 2);
+});
+
 const write = (batches: readonly RecordBatch[], schema: Schema, options?: JsonWriteOptions): string => { const w = new JsonWriter(schema, options); return Buffer.concat([...batches.map((b) => w.encode(b)), w.finish()]).toString(); };
 
 // The text of the first check is what `COPY ... STORED AS JSON` of DataFusion writes; it has no options for the others.

@@ -4,8 +4,8 @@ import { DataType as D } from '../arrow/datatype.ts';
 import { type Operator, binarySignature } from '../arrow/coercion.ts';
 import { Scalar } from '../arrow/vector.ts';
 import type { FieldOrLambda, ScalarFunction, WindowFunction, AggregateFunction } from '../functions/types.ts';
-import { ColumnExpr, LiteralExpr, AliasExpr, BinaryExpr, UnaryExpr, LikeExpr, BetweenExpr, CaseExpr, CastExpr, InListExpr, SubqueryPlan, InSubqueryExpr, ExistsExpr, ScalarSubqueryExpr, SetComparisonExpr, ScalarFnExpr, AggregateExpr, WindowExpr, HigherOrderExpr, LambdaExpr, LambdaVarExpr, GroupingSetExpr, WildcardExpr, PlaceholderExpr, OuterRefExpr, UnnestExpr, VariableExpr, SortKey, WindowFrame, columnsOf, exprEquals, exprKey, literal, walk, type Bound, type Expr, type NullTreatment, type UnaryKind, type WindowFunc } from '../logical/expr.ts';
-import { columnAt, inferPlaceholders, keepName } from '../logical/builder.ts';
+import { ColumnExpr, LiteralExpr, AliasExpr, BinaryExpr, UnaryExpr, LikeExpr, BetweenExpr, CaseExpr, CastExpr, InListExpr, SubqueryPlan, InSubqueryExpr, ExistsExpr, ScalarSubqueryExpr, SetComparisonExpr, ScalarFnExpr, AggregateExpr, WindowExpr, HigherOrderExpr, LambdaExpr, LambdaVarExpr, GroupingSetExpr, WildcardExpr, PlaceholderExpr, OuterRefExpr, UnnestExpr, VariableExpr, SortKey, WindowFrame, columnsOf, exprEquals, exprKey, literal, mapUp, walk, type Bound, type Expr, type NullTreatment, type UnaryKind, type WindowFunc } from '../logical/expr.ts';
+import { columnAt, inferPlaceholders, keepName, normalizeWith, usingColumns } from '../logical/builder.ts';
 import { bindLambdas, fieldOf, typeOf } from '../logical/types.ts';
 import type { LogicalPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef, levenshtein } from '../logical/schema.ts';
@@ -44,6 +44,7 @@ interface PlannedArg { readonly expr: Expr; readonly name: Ident | null }
 export abstract class ExprPlanner {
   protected readonly src: PlanSource;
   protected readonly normalizeIdents: boolean;
+  private readonly mergedKeys = new WeakMap<DFSchema, ReturnType<typeof usingColumns>>();
   private readonly floatAsDecimal: boolean;
   private readonly nulls: (asc: boolean) => boolean;
   constructor(src: PlanSource) {
@@ -281,13 +282,31 @@ export abstract class ExprPlanner {
   }
 
   // ---- columns ----
+  /** Resolve merged keys before functions and bound parameters request their argument types. */
+  protected withKeys(s: DFSchema, ...plans: LogicalPlan[]): DFSchema {
+    const groups = plans.flatMap(usingColumns);
+    if (groups.length) this.mergedKeys.set(s, groups);
+    return s;
+  }
+  private merged(s: DFSchema, name: string): Expr | undefined {
+    const keys = this.mergedKeys.get(s);
+    if (keys && s.matching(null, name).length > 1) return normalizeWith(new ColumnExpr(null, name), [[s]], keys);
+    return undefined;
+  }
   private identifier(id: Ident, s: DFSchema, scope: Scope): Expr {
     if (id.quote === null && id.value.startsWith('@')) return this.variable([id.value]);
     const name = this.ident(id), lambda = scope.lambdas.get(name);
     if (lambda !== undefined) return new LambdaVarExpr(name, lambda);
     const i = quiet(s, null, name);
     if (i >= 0) return new ColumnExpr(s.fields[i]!.qualifier, name);
-    for (let k = scope.outer.length - 1; k >= 0; k--) { const o = scope.outer[k]!, j = quiet(o, null, name); if (j >= 0) return new OuterRefExpr(o.field(j), columnAt(o, j)); }
+    const merged = this.merged(s, name);
+    if (merged) return merged;
+    for (let k = scope.outer.length - 1; k >= 0; k--) {
+      const o = scope.outer[k]!, j = quiet(o, null, name);
+      if (j >= 0) return new OuterRefExpr(o.field(j), columnAt(o, j));
+      const outer = this.merged(o, name);
+      if (outer) return mapUp(outer, (e) => e.kind === 'column' ? new OuterRefExpr(o.fieldOf(e.relation, e.name), e) : e);
+    }
     return new ColumnExpr(null, name);
   }
   private variable(names: readonly string[]): Expr {

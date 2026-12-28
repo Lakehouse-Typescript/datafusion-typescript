@@ -577,7 +577,7 @@ Spark to SQL.
 
 **JsonReadOptions**: How JSON files are read.
 
-- **`layout`** `lines` for one object in each line (the default), `array` for one array of objects.
+- **`layout`** `lines` for one object in each line (the default), `array` for one array of objects. Array files support indentation and a UTF-8 byte order mark. A session reads each array in order and can read separate files in parallel. Consume the full result to check the entire file. With `datafusion-typescript/files`, pass `{ newlineDelimited: false, strictArray: true }` to both `inferJsonSchema` and `readJson` for the same checks.
 
 **WriteOptions**: What all formats have in common when files are written. `C` are the names of the columns.
 
@@ -840,7 +840,7 @@ Types: `ArithOp`, `CastOptions`, `CmpOp`, `Data`, `DataType`, `Datum`, `FormatOp
 - **`toParquetSchema(s, name?)`** The Parquet schema that columns of an Arrow schema are written with.
 - **`writeParquet(sink, schema, batches, options?)`** Writes batches as a whole Parquet file and closes the sink.
 
-Types: `AvroCodec`, `AvroReadOptions`, `AvroWriteOptions`, `ByteSink`, `ByteSource`, `Codec`, `ColumnChunkMeta`, `ColumnStatistics`, `ColumnWriteOptions`, `Compression`, `CsvInferOptions`, `CsvOptions`, `CsvQuoteStyle`, `CsvReadOptions`, `CsvWriteOptions`, `Encoding`, `EncryptionKey`, `FileDecryption`, `FileEncryption`, `FileInfo`, `FileMeta`, `FileStore`, `IpcCompression`, `IpcReadOptions`, `IpcWriteOptions`, `JsonOptions`, `JsonReadOptions`, `JsonWriteOptions`, `LeafColumn`, `LogicalType`, `OpenOptions`, `PageStatistics`, `ParquetWriteOptions`, `PhysicalType`, `RowGroupMeta`, `RowRange`, `SchemaNode`.
+Types: `AvroCodec`, `AvroReadOptions`, `AvroWriteOptions`, `ByteSink`, `ByteSource`, `Codec`, `ColumnChunkMeta`, `ColumnStatistics`, `ColumnWriteOptions`, `Compression`, `CsvInferOptions`, `CsvOptions`, `CsvQuoteStyle`, `CsvReadOptions`, `CsvWriteOptions`, `Encoding`, `EncryptionKey`, `FileDecryption`, `FileEncryption`, `FileInfo`, `FileMeta`, `FileStore`, `IpcCompression`, `IpcReadOptions`, `IpcWriteOptions`, `JsonInputOptions`, `JsonOptions`, `JsonReadOptions`, `JsonWriteOptions`, `LeafColumn`, `LogicalType`, `OpenOptions`, `PageStatistics`, `ParquetWriteOptions`, `PhysicalType`, `RowGroupMeta`, `RowRange`, `SchemaNode`.
 
 ## datafusion-typescript/engine
 

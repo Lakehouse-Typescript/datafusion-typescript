@@ -48,7 +48,11 @@ export interface CsvReadOptions extends TextReadOptions {
 }
 /** How JSON files are read. */
 export interface JsonReadOptions extends TextReadOptions {
-  /** `lines` for one object in each line (the default), `array` for one array of objects. */
+  /** `lines` for one object in each line (the default), `array` for one array of objects.
+   * Array files support indentation and a UTF-8 byte order mark. A session reads each array in order
+   * and can read separate files in parallel. Consume the full result to check the entire file.
+   * With `datafusion-typescript/files`, pass `{ newlineDelimited: false, strictArray: true }` to
+   * both `inferJsonSchema` and `readJson` for the same checks. */
   readonly layout?: 'lines' | 'array' | undefined;
 }
 

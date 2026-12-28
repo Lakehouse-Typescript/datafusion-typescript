@@ -3,13 +3,14 @@ import { typeUnionCoercion } from '../arrow/coercion.ts';
 import { type DataType, type DecimalType, isDecimal, isFloat, isInteger, isNumeric, typeEquals, typeToString } from '../arrow/datatype.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { DataFusionError, planErr, schemaErr } from '../util/errors.ts';
+import { coalesce } from '../functions/core.ts';
 import { determinedBy } from './deps.ts';
 import {
   AliasExpr, type AggregateExpr, BetweenExpr, BinaryExpr, ColumnExpr, type Expr, InListExpr, InSubqueryExpr, LikeExpr, PlaceholderExpr, ScalarFnExpr, SetComparisonExpr, type SortKey, type SubqueryPlan, SortKey as Key,
   type WildcardExpr, type WindowExpr, type WildcardOptions, columnsOf, conjuncts, exprEquals, exprKey, mapDown, mapUp, some, walk,
 } from './expr.ts';
 import {
-  Aggregate, type AsOfMatch, AsOfJoin, Distinct, DistinctOn, Filter, Join, type JoinPair, type JoinType, type LogicalPlan, Projection, RecursiveQuery, Sort, SubqueryAlias, TableScan, Union, Window, passthrough, subqueriesOf,
+  Aggregate, type AsOfMatch, AsOfJoin, Distinct, DistinctOn, Filter, Join, type JoinPair, type JoinType, type LogicalPlan, Projection, RecursiveQuery, Sort, SubqueryAlias, TableScan, Union, Window, passthrough,
 } from './plan.ts';
 import { type DFSchema, type QualifiedField, TableRef, columnText, fieldNotFound, quoteIdent, refEquals } from './schema.ts';
 import { castTo, fieldOf, outputColumn, tupleValues, typeOf } from './types.ts';
@@ -21,36 +22,69 @@ const hasColumn = (s: DFSchema, c: ColumnExpr): boolean => (c.relation === null 
 
 // ---- resolving unqualified columns ----
 type UsingSet = ReadonlySet<string>;
-const usingCache = new WeakMap<LogicalPlan, readonly UsingSet[]>();
-/** The key columns of every USING and NATURAL join in a plan. */
-export function usingColumns(p: LogicalPlan): readonly UsingSet[] {
+/** A USING key has one public value, while qualified references still name the individual inputs. */
+class UsingKey extends Set<string> {
+  readonly value: Expr;
+  readonly first: ColumnExpr;
+  constructor(left: Expr, right: Expr, type: JoinType, inherited: readonly UsingKey[]) {
+    const cols = columnsOf([left, right]);
+    super(cols.map(exprKey));
+    // An earlier LEFT or RIGHT join can expose a single side of a wider group.
+    for (const group of inherited) if (cols.some((c) => group.has(exprKey(c)))) {
+      for (const key of group) this.add(key);
+    }
+    this.first = cols[0]!;
+    this.value = type === 'Full' ? new ScalarFnExpr(coalesce, [left, right]) : type === 'Right' ? right : left;
+  }
+}
+const usingCache = new WeakMap<LogicalPlan, readonly UsingKey[]>();
+function usingKeys(p: LogicalPlan): readonly UsingKey[] {
   const hit = usingCache.get(p);
   if (hit !== undefined) return hit;
-  const out: UsingSet[] = [];
-  if ((p.kind === 'join' || p.kind === 'asofJoin') && p.using) out.push(new Set(p.on.flat().map((e) => exprKey(e.kind === 'cast' ? e.expr : e))));
-  for (const q of subqueriesOf(p)) out.push(...usingColumns(q.plan));
-  for (const i of p.inputs()) out.push(...usingColumns(i));
+  // A projection or alias starts a fresh namespace. Semi and anti joins expose only one input.
+  let out: readonly UsingKey[];
+  if (p.kind === 'subqueryAlias' || p.kind === 'projection' || p.kind === 'aggregate' || p.kind === 'union') out = [];
+  else if (p.kind === 'join' && (p.type === 'LeftAnti' || p.type === 'LeftSemi')) out = usingKeys(p.left);
+  else if (p.kind === 'join' && (p.type === 'RightAnti' || p.type === 'RightSemi')) out = usingKeys(p.right);
+  else out = p.inputs().flatMap(usingKeys);
+  if ((p.kind === 'join' || p.kind === 'asofJoin') && p.using) {
+    const type = p.kind === 'asofJoin' ? 'Left' : p.type;
+    if (type === 'Inner' || type === 'Left' || type === 'Right' || type === 'Full') {
+      const groups = p.on.map(([l, r]) => new UsingKey(l, r, type, out));
+      out = [...groups, ...out.filter((u) => !groups.some((g) => g.has(exprKey(u.first))))];
+    }
+  }
   usingCache.set(p, out);
   return out;
 }
-/** Finds the only column a name can mean, looking through the levels in order. */
-export function normalizeColumn(c: ColumnExpr, levels: readonly (readonly DFSchema[])[], using: readonly UsingSet[] = []): ColumnExpr {
+/** The physical columns belonging to each merged USING or NATURAL key. */
+export function usingColumns(p: LogicalPlan): readonly UsingSet[] { return usingKeys(p); }
+function resolveColumn(c: ColumnExpr, levels: readonly (readonly DFSchema[])[], using: readonly UsingSet[]): ColumnExpr | UsingKey {
   if (c.relation !== null) return c;
   for (const level of levels) {
     const found = level.flatMap((s) => s.matching(null, c.name).map((i) => s.fields[i]!));
     if (found.length === 0) continue;
     if (found.length === 1) return ofField(found[0]!);
     const cols = found.map(ofField), keys = cols.map(exprKey);
-    if (using.some((u) => keys.every((k) => u.has(k)))) return cols[0]!;
+    const group = using.find((u) => keys.every((k) => u.has(k)));
+    if (group) return group instanceof UsingKey ? group : cols[0]!;
     throw ambiguous(c.name);
   }
   const seen = new Set<string>(), valid: { q: TableRef | null; name: string }[] = [];
   for (const level of levels) for (const s of level) for (const f of s.fields) { const k = exprKey(ofField(f)); if (!seen.has(k)) { seen.add(k); valid.push({ q: f.qualifier, name: f.field.name }); } }
   throw fieldNotFound(null, c.name, valid);
 }
+/** A physical column for callers that need an input field rather than a computed expression. */
+export function normalizeColumn(c: ColumnExpr, levels: readonly (readonly DFSchema[])[], using: readonly UsingSet[] = []): ColumnExpr {
+  const result = resolveColumn(c, levels, using);
+  return result instanceof UsingKey ? (result.value.kind === 'column' ? result.value : result.first) : result;
+}
 export const ambiguous = (name: string): Error => schemaErr(`Ambiguous reference to unqualified field ${quoteIdent(name)}`);
 const mapColumns = (e: Expr, f: (c: ColumnExpr) => Expr): Expr => mapUp(e, (x) => (x.kind === 'column' ? f(x) : x));
-export const normalizeWith = (e: Expr, levels: readonly (readonly DFSchema[])[], using: readonly UsingSet[] = []): Expr => mapColumns(e, (c) => normalizeColumn(c, levels, using));
+export const normalizeWith = (e: Expr, levels: readonly (readonly DFSchema[])[], using: readonly UsingSet[] = []): Expr => mapColumns(e, (c) => {
+  const result = resolveColumn(c, levels, using);
+  return result instanceof UsingKey ? result.value : result;
+});
 /** Adds table names to unqualified columns, as seen from the output of a plan. */
 export class Normalizer {
   private readonly plan: LogicalPlan;
@@ -63,7 +97,10 @@ export class Normalizer {
   /** Whether all columns of an expression can be found. */
   finds(e: Expr): boolean { return !some(e, (c) => c.kind === 'column' && c.relation === null && !this.seen().some((l) => l.some((s) => s.matching(null, c.name).length > 0))); }
   column(c: ColumnExpr): ColumnExpr { return c.relation !== null ? c : normalizeColumn(c, this.seen(), usingColumns(this.plan)); }
-  expr(e: Expr): Expr { return mapColumns(e, (c) => this.column(c)); }
+  expr(e: Expr): Expr {
+    const p = this.plan;
+    return normalizeWith(e, this.seen(), usingKeys(p.kind === 'projection' ? p.input : p));
+  }
   sort(k: SortKey): SortKey { return k.withExpr(this.expr(k.expr)); }
 }
 export const normalize = (e: Expr, p: LogicalPlan): Expr => new Normalizer(p).expr(e);
@@ -75,31 +112,33 @@ const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const rank = (r: TableRef | null): number => (r === null ? 0 : r.catalog !== null ? 3 : r.schema !== null ? 2 : 1);
 /** Order of columns: by table (names with fewer parts first), then by name. */
 export const compareColumns = (a: ColumnExpr, b: ColumnExpr): number => rank(a.relation) - rank(b.relation) || cmp(String(a.relation), String(b.relation)) || cmp(a.name, b.name);
-function duplicatedByUsing(p: LogicalPlan): Set<string> {
-  const out = new Set<string>(), cols = columnsIn(p.schema);
-  for (const u of usingColumns(p)) {
-    const names = new Set<string>();
-    for (const c of cols.filter((x) => u.has(exprKey(x))).sort(compareColumns)) { if (names.has(c.name)) out.add(exprKey(c)); else names.add(c.name); }
+function wildcardColumns(s: DFSchema, q: TableRef | null, o: WildcardOptions | null, groups: readonly UsingKey[]): Expr[] {
+  const cols = columnsIn(s).filter((c) => q === null || refEquals(c.relation, q));
+  if (q !== null && cols.length === 0) throw planErr(`Invalid qualifier ${q}`);
+  const names = [...(o?.except ?? []), ...(o?.exclude ?? [])], skip = new Set(names);
+  if (skip.size !== names.length) throw planErr('EXCLUDE or EXCEPT contains duplicate column names');
+  for (const name of skip) {
+    if (q === null) normalizeColumn(new ColumnExpr(null, name), [[s]], groups);
+    else s.indexOf(q, name);
+  }
+  // Emit each merged key once at its first position, even when its value comes from the right.
+  const emitted = new Set<UsingKey>(), out: Expr[] = [];
+  for (const c of cols) {
+    if (skip.has(c.name)) continue;
+    const group = groups.find((g) => g.has(exprKey(c)));
+    if (group && emitted.has(group)) continue;
+    if (group) emitted.add(group);
+    const replacement = o?.replace.find((r) => r.name === c.name);
+    const value = group?.value ?? c;
+    out.push(replacement ? replacement.expr.alias(c.name) : value.kind === 'column' ? value : value.alias(c.name));
   }
   return out;
 }
-function excluded(o: WildcardOptions | null, s: DFSchema, q: TableRef | null): string[] {
-  if (o === null) return [];
-  const names = [...o.except, ...o.exclude];
-  if (new Set(names).size !== names.length) throw planErr('EXCLUDE or EXCEPT contains duplicate column names');
-  return names.map((n) => exprKey(columnAt(s, s.indexOf(q, n))));
-}
-const replaced = (cols: readonly ColumnExpr[], o: WildcardOptions | null): Expr[] => cols.map((c) => { const r = o?.replace.find((x) => x.name === c.name); return r === undefined ? c : new AliasExpr(r.expr, c.name); });
 export function expandWildcard(p: LogicalPlan, o: WildcardOptions | null = null): Expr[] {
-  const skip = duplicatedByUsing(p);
-  for (const k of excluded(o, p.schema, null)) skip.add(k);
-  return replaced(columnsIn(p.schema).filter((c) => !skip.has(exprKey(c))), o);
+  return wildcardColumns(p.schema, null, o, usingKeys(p));
 }
 export function expandQualifiedWildcard(q: TableRef, s: DFSchema, o: WildcardOptions | null = null): Expr[] {
-  const cols = columnsIn(s).filter((c) => refEquals(c.relation, q));
-  if (cols.length === 0) throw planErr(`Invalid qualifier ${q}`);
-  const skip = new Set(excluded(o, s, q));
-  return replaced(cols.filter((c) => !skip.has(exprKey(c))), o);
+  return wildcardColumns(s, q, o, []);
 }
 export const expand = (w: WildcardExpr, p: LogicalPlan): Expr[] => (w.qualifier === null ? expandWildcard(p, w.options) : expandQualifiedWildcard(w.qualifier, p.schema, w.options));
 
@@ -249,7 +288,7 @@ export function equiPair(a: Expr, b: Expr, l: DFSchema, r: DFSchema): JoinPair |
 }
 /** Joins on any condition. */
 export function joinOn(l: LogicalPlan, r: LogicalPlan, type: JoinType, on: Expr | null): Join {
-  const f = on === null ? null : normalizeWith(on, [[l.schema, r.schema]]);
+  const f = on === null ? null : normalizeWith(on, [[l.schema, r.schema]], [...usingKeys(l), ...usingKeys(r)]);
   if (type !== 'Inner' && f === null) throw planErr('join condition should not be empty');
   return new Join(l, r, { type, filter: f });
 }
@@ -270,9 +309,9 @@ export function joinColumns(l: LogicalPlan, r: LogicalPlan, type: JoinType, pair
 export function joinUsing(l: LogicalPlan, r: LogicalPlan, type: JoinType, keys: readonly ColumnExpr[]): LogicalPlan {
   const on: JoinPair[] = [];
   let f: Expr | null = null;
-  const pairs = keys.map((k) => normalizeKey(l, k)).map((a, i) => [a, normalizeKey(r, keys[i]!)] as const);
+  const pairs = keys.map((k) => [normalize(k, l), normalize(k, r)] as const);
   for (const [a, b] of pairs) {
-    if (hasColumn(l.schema, a) && hasColumn(r.schema, b) && canHash(typeOf(a, l.schema))) on.push([a, b]);
+    if (canHash(typeOf(a, l.schema))) on.push([a, b]);
     else { const e = new BinaryExpr(a, '=', b); f = f === null ? e : new BinaryExpr(e, 'AND', f); }
   }
   if (on.length === 0) { if (f === null) throw planErr('filters should not be None here'); return filter(new Join(l, r), f); }
@@ -302,7 +341,7 @@ export function asofOn(l: LogicalPlan, r: LogicalPlan, on: Expr | null, match: E
   return asof(l, r, pairs, asofMatch(match), false);
 }
 export const asofUsing = (l: LogicalPlan, r: LogicalPlan, keys: readonly ColumnExpr[], match: Expr): AsOfJoin =>
-  asof(l, r, keys.map((k): JoinPair => [normalizeKey(l, k), normalizeKey(r, k)]), asofMatch(match), true);
+  asof(l, r, keys.map((k): JoinPair => [normalize(k, l), normalize(k, r)]), asofMatch(match), true);
 
 // ---- set operations ----
 export const union = (l: LogicalPlan, r: LogicalPlan, distinct: boolean, byName = false): LogicalPlan => {

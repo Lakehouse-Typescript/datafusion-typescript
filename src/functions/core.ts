@@ -190,7 +190,7 @@ const coalesceTypes = (types: readonly DataType[]): DataType[] => {
   if (types.length === 0) throw execErr('coalesce must have at least one argument');
   return tryTypeUnionResolution(types);
 };
-const coalesce: ScalarFunction = {
+export const coalesce: ScalarFunction = {
   name: 'coalesce',
   signature: signature(sig.userDefined),
   coerceTypes: coalesceTypes,

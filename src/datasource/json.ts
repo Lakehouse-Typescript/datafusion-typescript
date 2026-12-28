@@ -16,8 +16,13 @@ export interface JsonOptions {
   /** One object per line, the default. Otherwise the file is one array of objects. */
   newlineDelimited?: boolean;
 }
+/** Shared by schema inference and record decoding. */
+export interface JsonInputOptions extends JsonOptions {
+  /** Check the array and the syntax of all fields, including across chunks. Session reads enable this for array files. */
+  strictArray?: boolean;
+}
 /** What to read of a JSON file. */
-export interface JsonReadOptions extends JsonOptions {
+export interface JsonReadOptions extends JsonInputOptions {
   /** Columns to read, as positions in the schema. */
   projection?: readonly number[];
   batchSize?: number;
@@ -27,7 +32,7 @@ const JSON_ERROR = 'Json error: ';
 const jsonErr = (m: string): DataFusionError => arrowErr(JSON_ERROR + m);
 const isSpace = (c: number): boolean => c === 32 || c === 10 || c === 13 || c === 9;
 
-/** Turns the elements of a top-level array into lines. What stands around the array is ignored. */
+/** Apache DataFusion's permissive framing for the low-level reader. */
 async function* arrayLines(chunks: Chunks): AsyncGenerator<Uint8Array> {
   let state = 0, depth = 0, quoted = false, escaped = false;
   for await (const chunk of chunks) {
@@ -47,6 +52,77 @@ async function* arrayLines(chunks: Chunks): AsyncGenerator<Uint8Array> {
     if (o > 0) yield out.subarray(0, o);
     if (state === 2) return;
   }
+}
+
+/** Keep one object per line for inference, even when the source uses indentation.
+ * Only the enclosing array is removed. Numbers and escapes stay in their original bytes. */
+async function* arrayObjects(chunks: Chunks): AsyncGenerator<Uint8Array> {
+  let state: 'start' | 'first' | 'next' | 'separator' | 'end' = 'start';
+  let quoted = false, escaped = false, offset = 0, bom = 0;
+  const closing: number[] = [];
+  const fail = (reason: string): never => { throw jsonErr(`Invalid JSON array at byte ${offset}: ${reason}`); };
+  for await (const chunk of chunks) {
+    // The comma between objects pays for the preceding newline, except at a chunk boundary.
+    const out = new Uint8Array(chunk.length + 1);
+    let n = 0, complete = 0;
+    try {
+      for (let i = 0; i < chunk.length; i++) {
+        const c = chunk[i]!;
+        offset++;
+        if (quoted) {
+          if (c < 32) fail('unescaped control character in string');
+          if (escaped) escaped = false;
+          else if (c === 92) escaped = true;
+          else if (c === 34) quoted = false;
+        } else if (closing.length) {
+          if (c === 34) quoted = true;
+          else if (c === 123 || c === 91) closing.push(c === 123 ? 125 : 93);
+          else if (c === 125 || c === 93) {
+            if (c !== closing.pop()) fail('mismatched closing delimiter');
+          } else if (c === 10 || c === 13) {
+            out[n++] = 32;
+            continue;
+          }
+        } else {
+          if (offset === 1 && c === 0xef) { bom = 1; continue; }
+          if (bom) {
+            if (c !== (bom === 1 ? 0xbb : 0xbf)) fail('invalid UTF-8 byte order mark');
+            bom = bom === 1 ? 2 : 0;
+            continue;
+          }
+          if (isSpace(c)) continue;
+          if (state === 'start') {
+            if (c !== 91) fail('expected "["');
+            state = 'first';
+            continue;
+          }
+          if (state === 'end') fail('trailing data');
+          if (c === 93 && state !== 'next') { state = 'end'; continue; }
+          if (state === 'separator') {
+            if (c !== 44) fail('expected "," or "]"');
+            state = 'next';
+            continue;
+          }
+          if (c !== 123) fail('expected an object');
+          closing.push(125);
+          state = 'separator';
+        }
+        out[n++] = c;
+        if (!closing.length) { out[n++] = 10; complete = n; }
+      }
+    } catch (error) {
+      // A caller sampling earlier records sees the same prefix regardless of chunk size.
+      if (complete) yield out.subarray(0, complete);
+      throw error;
+    }
+    if (n) yield out.subarray(0, n);
+  }
+  if (state !== 'end') fail('unexpected end of input');
+}
+
+function recordChunks(chunks: Chunks, options: JsonInputOptions): Chunks {
+  if (options.newlineDelimited !== false) return chunks;
+  return options.strictArray ? arrayObjects(chunks) : arrayLines(chunks);
 }
 
 // --------------------------------------------------------------------------------------------------------------- reading
@@ -82,7 +158,8 @@ class Scanner {
   private side: Uint8Array = new Uint8Array(1024);
   private sideEnd = 0;
   private stack = new Int32Array(64);
-  constructor(batchSize: number) { this.rows = new Int32Array(batchSize); }
+  private readonly strict: boolean;
+  constructor(batchSize: number, strict: boolean) { this.rows = new Int32Array(batchSize); this.strict = strict; }
 
   /** Reads records until the batch is full or the text ends. Gives the number of bytes it wants to see, or 0 when it has enough. */
   scan(b: Uint8Array, final: boolean): number {
@@ -134,6 +211,11 @@ class Scanner {
         const from = p++;
         while (p < end && (((c = b[p]!) >= 48 && c <= 57) || c === 46 || c === 45 || c === 101 || c === 69 || c === 43)) p++;
         if (p >= end) return stop('number');
+        if (this.strict) {
+          const token = textAt(b, from, p);
+          if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token) || !Number.isFinite(Number(token)))
+            throw jsonErr('Invalid JSON array: invalid number');
+        }
         kind[n] = NUMBER;
         s[n] = from;
         e[n++] = p;
@@ -149,10 +231,19 @@ class Scanner {
         for (const x of lit[0]) { if (p >= end) return stop(lit[1]); if (b[p] !== x) throw unexpected(b[p]!, 'parsing literal'); p++; }
         kind[n++] = lit[2];
       }
-      // Go on with what is around the value. Commas are optional here, as in arrow.
+      // Arrow accepts optional commas. Checked arrays require one between consecutive entries.
       for (;;) {
         if (depth === 0) { this.n = n; return p; }
-        while (p < end && ((c = b[p]!) === 44 || c === 32 || c === 10 || c === 13 || c === 9)) p++;
+        if (this.strict) {
+          while (p < end && isSpace(b[p]!)) p++;
+          if (p < end && n > stack[depth - 1]! + 1 && b[p] !== (inObject ? 125 : 93)) {
+            if (b[p++] !== 44) throw jsonErr('Invalid JSON array: expected a comma');
+            while (p < end && isSpace(b[p]!)) p++;
+            if (b[p] === (inObject ? 125 : 93)) throw jsonErr('Invalid JSON array: trailing comma');
+          }
+        } else {
+          while (p < end && ((c = b[p]!) === 44 || c === 32 || c === 10 || c === 13 || c === 9)) p++;
+        }
         if (p >= end) return stop(inObject ? 'object' : 'list');
         c = b[p]!;
         if (c !== (inObject ? 125 : 93)) break;
@@ -461,10 +552,20 @@ function decoder(type: DataType, nullable: boolean): Decoder {
 /** Reads the objects of a JSON file into batches of `batchSize` rows (8192 by default). */
 export async function* readJson(chunks: Chunks, schema: Schema, options: JsonReadOptions = {}): AsyncGenerator<RecordBatch> {
   const out = options.projection === undefined ? schema : schema.project([...options.projection]), decode = struct({ kind: 'Struct', fields: out.fields }, false);
-  const scan = new Scanner(Math.max(1, options.batchSize ?? 8192)), q = new ByteQueue(options.newlineDelimited === false ? arrayLines(chunks) : chunks);
+  const strict = options.newlineDelimited === false && options.strictArray === true;
+  const scan = new Scanner(Math.max(1, options.batchSize ?? 8192), strict), q = new ByteQueue(recordChunks(chunks, options));
   try {
     for (;;) {
-      for (let want = scan.scan(q.buf.subarray(q.pos, q.end), q.done); want > 0; want = scan.scan(q.buf.subarray(q.pos, q.end), q.done)) await q.need(want);
+      for (;;) {
+        const want = scan.scan(q.buf.subarray(q.pos, q.end), q.done);
+        if (want === 0) break;
+        if (!strict) { await q.need(want); continue; }
+        // A complete record can finish a batch before the scanner's size estimate is reached.
+        while (q.length < want) {
+          const previous = q.length;
+          if (!await q.more() || q.buf.subarray(q.pos + previous, q.end).includes(10)) break;
+        }
+      }
       if (scan.count === 0) return;
       const rows = decode(scan.tape(q.buf.subarray(q.pos, q.end)), scan.rows.subarray(0, scan.count));
       yield new RecordBatch(out, rows.children, rows.length);
@@ -710,10 +811,10 @@ async function* lines(chunks: Chunks): AsyncGenerator<Uint8Array> {
 }
 
 /** Finds the schema of a JSON file from its first `maxRows` objects, and says how many it looked at. */
-export async function inferJsonSchema(chunks: Chunks, options: JsonOptions = {}, maxRows = 1000): Promise<{ schema: Schema; rows: number }> {
+export async function inferJsonSchema(chunks: Chunks, options: JsonInputOptions = {}, maxRows = 1000): Promise<{ schema: Schema; rows: number }> {
   const fields = new Map<string, Inferred>();
   let rows = 0;
-  if (maxRows > 0) for await (const line of lines(options.newlineDelimited === false ? arrayLines(chunks) : chunks)) {
+  if (maxRows > 0) for await (const line of lines(recordChunks(chunks, options))) {
     if (!isUtf8(line)) throw jsonErr('Failed to read JSON record: stream did not contain valid UTF-8');
     const text = asBuffer(line).toString('utf8').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
     if (text === '') continue;

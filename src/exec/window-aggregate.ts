@@ -6,6 +6,7 @@ import { type Raw, Vector, concat, maskToIndices } from '../arrow/vector.ts';
 import { aggregateFunctions, createSliding } from '../functions/aggregate/index.ts';
 import { avg, count, sum } from '../functions/aggregate/numeric.ts';
 import { max, min } from '../functions/aggregate/minmax.ts';
+import { meanError, pairStatistics, type PairStatistic } from '../functions/aggregate/stats.ts';
 import { constantFraction, interpolate, median, percentileCont } from '../functions/aggregate/collect.ts';
 import { allValid, fit, fromDoubles, whereNonZero } from '../functions/aggregate/state.ts';
 import type { Accumulator, FunctionSession, WindowEvaluator, WindowRows } from '../functions/types.ts';
@@ -36,6 +37,8 @@ abstract class Moving {
 }
 
 class MovingCount extends Moving {
+  private readonly type: DataType;
+  constructor(type: DataType) { super(); this.type = type; }
   private valid: Uint8Array | null = null;
   private count = 0;
   private out = new Float64Array(0);
@@ -54,7 +57,7 @@ class MovingCount extends Moving {
     }
     this.count = c; this.from = s; this.to = e;
   }
-  result(): Vector { return new Vector(D.Int64, this.out.length, this.out); }
+  result(): Vector { return new Vector(this.type, this.out.length, this.out); }
 }
 
 /** Adds up a slice the way Arrow does: in four lanes, or two when there are nulls. */
@@ -385,56 +388,43 @@ class MovingDistinct extends Moving {
 }
 
 /**
- * Variance and standard deviation. Subtracting a departing outlier from a
- * running sum of squares can erase the variance of all the remaining rows.
- * Keep Welford summaries of the shrinking front and the growing tail instead.
- * A row enters the tail once and moves to the front at most once.
+ * Subtracting a departing outlier can erase the variation of all remaining
+ * rows. Merge summaries of the shrinking front and the growing tail instead.
+ * Each row enters the tail once and moves to the front at most once.
  */
-class MovingVariance extends Moving {
-  /** 1 divides by n - 1, 0 by n. */
-  private readonly less: 0 | 1;
-  private readonly root: boolean;
-  private d: Float64Array = new Float64Array(0);
-  private valid: Uint8Array | null = null;
-  private n = 0;
-  private mean = 0;
-  private m2 = 0;
-  /** Count, mean and sum of squared deviations for each suffix of the front, shortest first. */
+abstract class MovingMoments extends Moving {
+  private readonly width: number;
+  /** One summary per suffix of the front, shortest first. */
   private suffixes = new Float64Array(0);
   private front = 0;
+  private valid: Uint8Array | null = null;
   private out = new Float64Array(0);
-  private counts = new Float64Array(0);
-  constructor(less: 0 | 1, root: boolean) { super(); this.less = less; this.root = root; }
-  protected clear(): void { this.front = this.n = this.mean = this.m2 = 0; }
-  protected load([v]: readonly Vector[], n: number): void { this.d = v!.data as Float64Array; this.valid = v!.validBytes(); this.out = new Float64Array(n); this.counts = new Float64Array(n); }
-  private add(i: number): void {
-    if (this.valid !== null && this.valid[i] === 0) return;
-    const x = this.d[i]!, delta = x - this.mean;
-    this.n++;
-    // Two finite values with opposite signs can overflow their difference.
-    if (!Number.isFinite(delta) && Number.isFinite(x) && Number.isFinite(this.mean)) {
-      this.mean += x / this.n - this.mean / this.n;
-      this.m2 = Infinity;
-      return;
-    }
-    this.mean += delta / this.n;
-    this.m2 += delta * (x - this.mean);
+  private present: Uint8Array | null = null;
+  constructor(width: number) { super(); this.width = width; }
+  protected abstract columns(args: readonly Vector[]): void;
+  protected abstract reset(): void;
+  protected abstract add(i: number): void;
+  protected abstract save(suffixes: Float64Array, at: number): void;
+  /** Combine the tail with the suffix starting at `at`. A negative offset means an empty front. */
+  protected abstract value(suffixes: Float64Array, at: number): number | undefined;
+  protected clear(): void { this.front = 0; this.reset(); }
+  protected load(args: readonly Vector[], n: number): void {
+    this.columns(args);
+    this.valid = allValid(args);
+    this.out = new Float64Array(n);
+    this.present = null;
   }
-  /** The previous front has expired. Transfer the surviving tail in reverse order. */
   private transfer(start: number): void {
-    this.clear();
+    this.reset();
     this.front = Math.max(0, this.to - start);
-    const suffixes = (this.suffixes = fit(this.suffixes, 3 * this.front));
-    for (let i = this.to - 1, at = 0; i >= start; i--) {
-      this.add(i);
-      suffixes[at++] = this.n;
-      suffixes[at++] = this.mean;
-      suffixes[at++] = this.m2;
+    this.suffixes = fit(this.suffixes, this.width * this.front);
+    for (let i = this.to - 1, at = 0; i >= start; i--, at += this.width) {
+      if (this.valid === null || this.valid[i] === 1) this.add(i);
+      this.save(this.suffixes, at);
     }
-    this.n = this.mean = this.m2 = 0;
+    this.reset();
   }
   run({ start, end, base }: Bounds, from: number, to: number): void {
-    const { out, counts, less } = this;
     for (let i = from; i < to; i++) {
       const b = end[i]!, a = Math.min(start[i]!, b);
       if (a > this.from) {
@@ -443,25 +433,117 @@ class MovingVariance extends Moving {
         this.from = a;
         if (a > this.to) this.to = a;
       }
-      for (; this.to < b; this.to++) this.add(this.to);
-      const at = 3 * this.front, left = at === 0 ? 0 : this.suffixes[at - 3]!, n = left + this.n;
-      if (n <= less) continue;
-      let m2 = this.m2;
-      if (left > 0) {
-        m2 += this.suffixes[at - 1]!;
-        if (this.n > 0) {
-          const delta = this.suffixes[at - 2]! - this.mean;
-          m2 += delta * (delta * (left / n) * this.n);
-        }
-      }
-      counts[i - base] = n - less;
-      out[i - base] = n === 1 ? 0 : m2 / (n - less);
+      for (; this.to < b; this.to++) if (this.valid === null || this.valid[this.to] === 1) this.add(this.to);
+      const value = this.value(this.suffixes, (this.front - 1) * this.width);
+      if (value === undefined) {
+        this.present ??= new Uint8Array(this.out.length).fill(1);
+        this.present[i - base] = 0;
+      } else this.out[i - base] = value;
     }
   }
-  result(): Vector {
-    const { out } = this, n = out.length;
-    if (this.root) for (let i = 0; i < n; i++) out[i] = Math.sqrt(out[i]!);
-    return new Vector(D.Float64, n, out, whereNonZero(this.counts, n));
+  result(): Vector { return new Vector(D.Float64, this.out.length, this.out, this.present); }
+}
+
+/** Variance and standard deviation. */
+class MovingVariance extends MovingMoments {
+  private readonly less: 0 | 1;
+  private readonly root: boolean;
+  private d: Float64Array = new Float64Array(0);
+  private n = 0;
+  private mean = 0;
+  private low = 0;
+  private m2 = 0;
+  constructor(less: 0 | 1, root: boolean) { super(4); this.less = less; this.root = root; }
+  protected columns([v]: readonly Vector[]): void { this.d = v!.data as Float64Array; }
+  protected reset(): void { this.n = this.mean = this.low = this.m2 = 0; }
+  protected add(i: number): void {
+    const x = this.d[i]!, delta = (x - this.mean) - this.low;
+    this.n++;
+    // Two finite values with opposite signs can overflow their difference.
+    if (!Number.isFinite(delta) && Number.isFinite(x) && Number.isFinite(this.mean)) {
+      this.mean += x / this.n - this.mean / this.n;
+      this.low = 0;
+      this.m2 = Infinity;
+      return;
+    }
+    const step = this.low + delta / this.n, next = this.mean + step;
+    this.low = meanError(this.mean, step, next);
+    this.mean = next;
+    this.m2 += delta * ((x - next) - this.low);
+  }
+  protected save(s: Float64Array, at: number): void {
+    s[at] = this.n; s[at + 1] = this.mean; s[at + 2] = this.m2; s[at + 3] = this.low;
+  }
+  protected value(s: Float64Array, at: number): number | undefined {
+    const left = at < 0 ? 0 : s[at]!, n = left + this.n;
+    if (n <= this.less) return undefined;
+    if (n === 1) return 0;
+    let m2 = this.m2;
+    if (left > 0) {
+      m2 += s[at + 2]!;
+      if (this.n > 0) {
+        const delta = (s[at + 1]! - this.mean) + (s[at + 3]! - this.low);
+        m2 += delta * (delta * (left / n) * this.n);
+      }
+    }
+    const variance = m2 / (n - this.less);
+    return this.root ? Math.sqrt(variance) : variance;
+  }
+}
+
+/** Correlation, covariance and regression over complete pairs. */
+class MovingPairs extends MovingMoments {
+  private readonly x: 0 | 1;
+  private readonly finish: NonNullable<PairStatistic['result']>;
+  private xs: Float64Array = new Float64Array(0);
+  private ys: Float64Array = new Float64Array(0);
+  private n = 0;
+  private mx = 0;
+  private my = 0;
+  private ex = 0;
+  private ey = 0;
+  private sxx = 0;
+  private syy = 0;
+  private sxy = 0;
+  constructor(x: 0 | 1, finish: NonNullable<PairStatistic['result']>) { super(8); this.x = x; this.finish = finish; }
+  protected columns(args: readonly Vector[]): void {
+    this.xs = args[this.x]!.data as Float64Array;
+    this.ys = args[1 - this.x]!.data as Float64Array;
+  }
+  protected reset(): void { this.n = this.mx = this.my = this.ex = this.ey = this.sxx = this.syy = this.sxy = 0; }
+  protected add(i: number): void {
+    const x = this.xs[i]!, y = this.ys[i]!, dx = (x - this.mx) - this.ex, dy = (y - this.my) - this.ey;
+    const n = ++this.n;
+    // Divide first when the difference of two finite inputs overflows.
+    const sx = this.ex + (Number.isFinite(dx) ? dx / n : x / n - this.mx / n);
+    const sy = this.ey + (Number.isFinite(dy) ? dy / n : y / n - this.my / n);
+    const mx = this.mx + sx, my = this.my + sy;
+    this.ex = meanError(this.mx, sx, mx); this.ey = meanError(this.my, sy, my);
+    this.mx = mx; this.my = my;
+    const rx = (x - mx) - this.ex, ry = (y - my) - this.ey;
+    this.sxx += dx * rx;
+    this.syy += dy * ry;
+    this.sxy += Number.isFinite(dx) ? dx * ry : dy * rx;
+  }
+  protected save(s: Float64Array, at: number): void {
+    s[at] = this.n; s[at + 1] = this.mx; s[at + 2] = this.my;
+    s[at + 3] = this.sxx; s[at + 4] = this.syy; s[at + 5] = this.sxy;
+    s[at + 6] = this.ex; s[at + 7] = this.ey;
+  }
+  protected value(s: Float64Array, at: number): number | undefined {
+    const a = at < 0 ? 0 : s[at]!, b = this.n;
+    if (!a) return this.finish(b, this.mx, this.my, this.sxx, this.syy, this.sxy, this.ex, this.ey);
+    const mx = s[at + 1]!, my = s[at + 2]!, sxx = s[at + 3]!, syy = s[at + 4]!, sxy = s[at + 5]!;
+    const n = a + b, ex = s[at + 6]!, ey = s[at + 7]!;
+    if (!b) return this.finish(a, mx, my, sxx, syy, sxy, ex, ey);
+    const dx = (this.mx - mx) + (this.ex - ex), dy = (this.my - my) + (this.ey - ey);
+    const rx = Number.isFinite(dx) ? dx * (b / n) : this.mx * (b / n) - mx * (b / n);
+    const ry = Number.isFinite(dy) ? dy * (b / n) : this.my * (b / n) - my * (b / n);
+    const x = mx + (ex + rx), y = my + (ey + ry);
+    return this.finish(n, x, y,
+      sxx + this.sxx + dx * (rx * a), syy + this.syy + dy * (ry * a),
+      sxy + this.sxy + (Number.isFinite(dx) ? dx * (ry * a) : dy * (rx * a)),
+      meanError(mx, ex + rx, x), meanError(my, ey + ry, y));
   }
 }
 /** median and percentile_cont of floats. */
@@ -560,7 +642,7 @@ function sliding(call: AggregateWindow, session: FunctionSession): Accumulator |
 
 function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
   const { aggregate: a, grows } = call, { func, distinct } = a, type = a.argFields[0]!.type, to = a.returnField.type, input = valueType(type);
-  if (func === count && !distinct) return new MovingCount();
+  if (func === count && !distinct) return new MovingCount(to);
   if (func === count) { if (a.argFields.length > 1) throw notImpl('COUNT DISTINCT with multiple arguments'); return new MovingDistinct(type); }
   if ((func === min || func === max) && (numbersOf(Vector.empty(input)) !== null || ['Utf8', 'LargeUtf8', 'Utf8View'].includes(input.kind))) return new MovingExtreme(to, func === max, grows);
   if (func === avg && type.kind === 'Null') a.createAccumulator(session, false); // which refuses
@@ -581,6 +663,8 @@ function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
     if (fraction !== null) return new MovingPercentile(input, fraction);
   }
   if (grows) return new MovingAny(call, session, false);
+  const pair = distinct ? undefined : pairStatistics.find(f => f === func);
+  if (pair) return pair.result === null ? new MovingCount(to) : new MovingPairs(pair.x, pair.result);
   if (distinct && func === sum && to.kind !== 'Int64') throw notImpl(`SUM(DISTINCT) over sliding window frames is only supported for Int64, got ${typeToString(type)}`);
   if (cannotSlide(call)) a.createAccumulator(session, false); // it may have more to complain about
   if (cannotSlide(call)) throw notImpl(`Aggregate can not be used as a sliding accumulator because \`retract_batch\` is not implemented: ${a.name}`);

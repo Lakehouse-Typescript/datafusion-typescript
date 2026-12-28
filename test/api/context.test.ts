@@ -78,6 +78,20 @@ test('register, deregister and names', async () => {
   const joined = (await ctx.table('s.x')).join(await ctx.table('"T1"'), { on: 'a' });
   assert.deepEqual(await joined.toRows(), [{ a: 2 }, { a: 3 }]);
 });
+test('JSON array scans check the entire envelope even with a supplied schema or a limited sample', async () => {
+  const ctx = new SessionContext({ settings: {
+    'execution.batch_size': 1, 'execution.target_partitions': 4, 'optimizer.repartition_file_min_size': 0,
+  } });
+  const path = join(dir, 'orders.json');
+  const rows = [{ id: 1, items: [{ name: 'É', qty: 1 }] }, { id: 2, items: [] }];
+  writeFileSync(path, JSON.stringify(rows, null, 2));
+  assert.deepEqual(await ctx.readJson(path, { layout: 'array' }).toRows(), rows);
+  for (const text of ['[{"id":1},{"id":2}', '[{"id":1}] [{"id":2}]']) {
+    writeFileSync(path, text);
+    for (const extra of [{}, { schema: { id: DataType.Int64 } }, { inferRows: 1 }])
+      await rejects(ctx.readJson(path, { layout: 'array', ...extra }).toRows(), /Invalid JSON array/, 'ARROW');
+  }
+});
 test('files', async () => {
   const ctx = new SessionContext({ filesAsTables: true }), csv = join(dir, 'in.csv');
   writeFileSync(csv, 'id|name\n1|"a, b"\n# no\n2|\n');

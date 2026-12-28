@@ -31,7 +31,8 @@ const CASES: [exprs: string, rows: string, localRows?: string][] = [
   ['var_pop(x) OVER (ORDER BY id ROWS 1 PRECEDING), stddev(x) OVER (PARTITION BY p), var_samp(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), stddev_pop(f) OVER (PARTITION BY p ORDER BY id)', '1,0.0,11.086778913041726,312.5,0.0 2,0.0,11.086778913041726,158.33333333333334,0.5 3,0.0,11.086778913041726,66.33333333333334,0.5 4,156.25,11.086778913041726,56.33333333333334,1.4719601443879744 5,56.25,11.086778913041726,12.000000000000014,1.2930100540985752 6,42.25,3.4641016151377544,18.00000000000003,0.0 7,7.105427357601002e-15,3.4641016151377544,24.50000000000003,0.0 8,9.000000000000009,3.4641016151377544,-,0.9428090415820634 9,0.0,-,-,- 10,0.0,-,-,0.0',
     '1,0.0,11.086778913041726,312.5,0.0 2,0.0,11.086778913041726,158.33333333333334,0.5 3,0.0,11.086778913041726,66.33333333333333,0.5 4,156.25,11.086778913041726,56.333333333333336,1.4719601443879744 5,56.25,11.086778913041726,12.0,1.2930100540985752 6,42.25,3.4641016151377544,18.0,0.0 7,0.0,3.4641016151377544,24.5,0.0 8,9.0,3.4641016151377544,-,0.9428090415820634 9,0.0,-,-,- 10,0.0,-,-,0.0'],
   ["array_agg(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), string_agg(s, '-') OVER (PARTITION BY p ORDER BY id), bool_or(x > 20) OVER (PARTITION BY p ORDER BY id)", '1,[1, 2],x,false 2,[1, 2, 3],x-y,false 3,[2, 3, 4],x-y,true 4,[3, 4, 5],x-y-x,true 5,[4, 5, 6],x-y-x-z,true 6,[5, 6, 7],-,false 7,[6, 7, 8],w,false 8,[7, 8, 9],w-v,false 9,[8, 9, 10],u,- 10,[9, 10],u-x,false'],
-  ['corr(x, f) OVER (PARTITION BY p ORDER BY id), covar_samp(x, id) OVER (ORDER BY id ROWS 3 PRECEDING), bit_xor(x) OVER (ORDER BY id ROWS 1 PRECEDING)', '1,-,-,10 2,-,-,10 3,-,20.0,30 4,1.0,-1.7763568394002505e-15,27 5,0.43355498476206006,-5.000000000000002,17 6,-,-9.000000000000002,19 7,-,-1.1666666666666667,0 8,0.9999999999999999,-9.5,6 9,-,-3.0,1 10,-,1.8333333333333337,8'],
+  ['corr(x, f) OVER (PARTITION BY p ORDER BY id), covar_samp(x, id) OVER (ORDER BY id ROWS 3 PRECEDING), bit_xor(x) OVER (ORDER BY id ROWS 1 PRECEDING)', '1,-,-,10 2,-,-,10 3,-,20.0,30 4,1.0,-1.7763568394002505e-15,27 5,0.43355498476206006,-5.000000000000002,17 6,-,-9.000000000000002,19 7,-,-1.1666666666666667,0 8,0.9999999999999999,-9.5,6 9,-,-3.0,1 10,-,1.8333333333333337,8',
+    '1,-,-,10 2,-,-,10 3,-,20.0,30 4,1.0,-1.7763568394002505e-15,27 5,0.43355498476206006,-5.0,17 6,-,-9.0,19 7,-,-1.1666666666666667,0 8,0.9999999999999999,-9.5,6 9,-,-3.0,1 10,-,1.833333333333333,8'],
 ];
 const QUERIES: [sql: string, rows: string][] = [
   ['SELECT id, row_number() OVER w, sum(x) OVER (w ROWS 1 PRECEDING), count(*) OVER (PARTITION BY p) - 1 FROM t WINDOW w AS (PARTITION BY p ORDER BY id) ORDER BY id', '1,1,10,4 2,2,10,4 3,3,30,4 4,4,35,4 5,5,25,4 6,1,7,2 7,2,14,2 8,3,8,2 9,1,-,1 10,2,8,1'],
@@ -44,6 +45,19 @@ const QUERIES: [sql: string, rows: string][] = [
   ["SELECT id, sum(id) OVER (ORDER BY to_timestamp(id * 86400) RANGE BETWEEN interval '2 day' PRECEDING AND interval '1 day' FOLLOWING) FROM t ORDER BY id", '1,3 2,6 3,10 4,14 5,18 6,22 7,26 8,30 9,34 10,27'],
   ['SELECT id, sum(id) OVER (PARTITION BY f IS NULL ORDER BY f, id ROWS 1 PRECEDING), dense_rank() OVER (ORDER BY f IS NULL, f) FROM t ORDER BY id', '1,6,3 2,10,5 3,3,8 4,4,1 5,9,2 6,8,6 7,13,6 8,9,4 9,12,8 10,17,7'],
 ];
+// A high key switches the vector to bigint storage. Subtracting an unsigned
+// RANGE offset still stops at zero and includes every peer at that boundary.
+for (const [offset, expected] of [
+  ['1', '1,2,2 2,2,2 3,2,2 4,3,3 5,4,4 6,6,6'],
+  ['9007199254740993', '1,2,2 2,2,2 3,2,2 4,2,2 5,3,3 6,6,6'],
+] as const) {
+  QUERIES.push([`SELECT id,
+    count(*) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND ${offset} PRECEDING),
+    count(*) OVER (ORDER BY x DESC RANGE BETWEEN ${offset} FOLLOWING AND UNBOUNDED FOLLOWING)
+    FROM (SELECT id, arrow_cast(a, 'UInt64') x FROM
+      (VALUES (1,0),(2,0),(3,1),(4,9007199254740993),(5,9007199254740994),(6,NULL)) t(id,a))
+    ORDER BY id`, expected]);
+}
 // One partition needs more than doubles hold, and those after it do not.
 QUERIES.push(
   ["SELECT id, sum(y) OVER (PARTITION BY p), avg(y::decimal(20,2)) OVER (PARTITION BY p), sum(y) OVER (PARTITION BY p ORDER BY id ROWS 1 PRECEDING) FROM (SELECT id, p, CASE p WHEN 'a' THEN 5000000000000000 ELSE id END y FROM t) ORDER BY id", '1,25000000000000000,5000000000000000.000000,5000000000000000 2,25000000000000000,5000000000000000.000000,10000000000000000 3,25000000000000000,5000000000000000.000000,10000000000000000 4,25000000000000000,5000000000000000.000000,10000000000000000 5,25000000000000000,5000000000000000.000000,10000000000000000 6,21,7.000000,6 7,21,7.000000,13 8,21,7.000000,15 9,19,9.500000,9 10,19,9.500000,19'],
@@ -116,6 +130,92 @@ test('sliding variance and standard deviation recover as non-finite values and o
       WINDOW w AS (PARTITION BY p ORDER BY g GROUPS 1 PRECEDING) ORDER BY i`), [
       [0, 0], [0, 0], [NaN, NaN], [NaN, NaN], finite, finite, [NaN, NaN], [0, 0],
     ]);
+  }
+});
+const PAIRS = ['corr', 'covar_pop', 'covar_samp', 'regr_count', 'regr_avgx', 'regr_avgy',
+  'regr_sxx', 'regr_syy', 'regr_sxy', 'regr_slope', 'regr_intercept', 'regr_r2'];
+test('paired statistics recover when either input loses an outlier', async () => {
+  const calls = PAIRS.map(f => `${f}(y,x) OVER w`).join(', ');
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    const rows = await t.rows(`SELECT ${calls} FROM (VALUES
+      (1,'NaN'::double,1), (2,1,3), (3,2,5), (4,3,'Infinity'::double), (5,1,3), (6,2,5),
+      (7,'-Infinity'::double,4), (8,1,3), (9,2,5), (10,1e16,-1e300), (11,1,3), (12,2,5),
+      (13,NULL,3), (14,4,NULL), (15,2,5), (16,2,5)) t(i,x,y)
+      WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`);
+    for (const i of [3, 6, 9, 12]) assert.deepEqual(rows[i - 1], [1, 0.5, 1, 2, 1.5, 4, 0.5, 2, 1, 2, 1, 1]);
+    const single = [null, 0, null, 1, 2, 5, 0, 0, 0, null, null, null];
+    assert.deepEqual(rows.slice(12), [
+      single, [null, null, null, 0, null, null, null, null, null, null, null, null],
+      single, [null, 0, 0, 2, 2, 5, 0, 0, 0, null, null, null],
+    ]);
+  }
+});
+test('rolling variance equals self-covariance and preserves a unit regression intercept at 2^52', async () => {
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    for (const preceding of [1, 3]) {
+      const rows = await t.rows(`SELECT var_samp(x) OVER w, covar_samp(x,x) OVER w,
+        stddev_pop(x) OVER w, regr_intercept(y,x) OVER w
+        FROM (SELECT value AS i, 4503599627370496 + value AS x, 4503599627370497 + value AS y
+              FROM generate_series(0,12))
+        WINDOW w AS (ORDER BY i ROWS ${preceding} PRECEDING) ORDER BY i`);
+      assert.equal(rows.length, 13);
+      for (const [i, row] of rows.entries()) {
+        const n = Math.min(i, preceding) + 1;
+        const sample = n === 1 ? null : n * (n + 1) / 12;
+        assert.deepEqual(row, [sample, sample, Math.sqrt((n * n - 1) / 12), n === 1 ? null : 1]);
+      }
+    }
+  }
+});
+test('paired windows preserve small variations around a large mean', async () => {
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    const rows = await t.rows(`SELECT corr(i,x) OVER w, covar_pop(i,x) OVER w, regr_slope(i,x) OVER w, regr_sxx(i,x) OVER w
+      FROM (SELECT value AS i, 1e16 + 2.0 * value AS x FROM generate_series(0,8))
+      WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`);
+    assert.deepEqual(rows.slice(1), Array(8).fill([1, 0.5, 0.5, 2]));
+    assert.deepEqual(await t.rows(`SELECT regr_avgx(i,x) OVER w, covar_pop(i,x) OVER w FROM
+      (VALUES (0,1e308), (1,-1e308), (2,1e308)) t(i,x) WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`),
+      [[1e308, 0], [0, -5e307], [0, 5e307]]);
+  }
+});
+test('paired windows match fresh two-pass statistics across partitions, peers and batch boundaries', async () => {
+  const data = Array.from({ length: 80 }, (_, i) => ({
+    i, p: Math.floor(i / 40), g: Math.floor(i / 3),
+    x: i % 7 === 2 ? null : i % 13, y: i % 11 === 3 ? null : (i * i) % 31,
+  }));
+  const values = data.map(({ i, p, g, x, y }) => `(${i},${p},${g},${x},${y})`).join(',');
+  const calls = PAIRS.map(f => `${f}(y,x) FILTER (WHERE i % 5 <> 1) OVER w`).join(', ');
+  for (const [order, frame, low, high] of [
+    ['i', 'ROWS BETWEEN 7 PRECEDING AND 2 FOLLOWING', -7, 2],
+    ['g', 'GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW', -2, 0],
+    ['g', 'RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING', 1, 3],
+  ] as const) {
+    const sql = `SELECT ${calls} FROM (VALUES ${values}) t(i,p,g,x,y)
+      WINDOW w AS (PARTITION BY p ORDER BY ${order} ${frame}) ORDER BY i`;
+    for (const settings of SETTINGS) {
+      const rows = await new TestSession(settings).rows(sql);
+      assert.equal(rows.length, data.length);
+      for (const current of data) {
+        const pairs = data.filter(r => r.p === current.p && r[order] >= current[order] + low &&
+          r[order] <= current[order] + high && r.i % 5 !== 1 && r.x !== null && r.y !== null);
+        const n = pairs.length, mx = pairs.reduce((sum, r) => sum + r.x!, 0) / n, my = pairs.reduce((sum, r) => sum + r.y!, 0) / n;
+        const xx = pairs.reduce((sum, r) => sum + (r.x! - mx) ** 2, 0);
+        const yy = pairs.reduce((sum, r) => sum + (r.y! - my) ** 2, 0);
+        const xy = pairs.reduce((sum, r) => sum + (r.x! - mx) * (r.y! - my), 0);
+        const corr = xx && yy ? xy / Math.sqrt(xx * yy) : null;
+        const expected = [corr, n ? xy / n : null, n > 1 ? xy / (n - 1) : null, n,
+          n ? mx : null, n ? my : null, n ? xx : null, n ? yy : null, n ? xy : null,
+          xx ? xy / xx : null, xx ? my - mx * xy / xx : null, corr === null ? null : corr ** 2];
+        expected.forEach((want, k) => {
+          const got = rows[current.i]![k];
+          assert.ok(got === want || (typeof got === 'number' && want !== null && Math.abs(got - want) < 1e-10),
+            `${PAIRS[k]} ${frame} at row ${current.i}: ${got} instead of ${want}`);
+        });
+      }
+    }
   }
 });
 test('sliding count distinct counts compound keys as a single struct', async () => {

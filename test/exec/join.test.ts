@@ -74,7 +74,8 @@ const QUERIES: readonly (readonly [sql: string, rows: string])[] = [
   ['SELECT * FROM l CROSS JOIN none', ''],
   ['SELECT l.id, r.id FROM l, r WHERE l.id = 1 AND r.id = 2', '1,2'],
   ['SELECT a.id, b.id, c.id FROM l a JOIN r b ON a.k = b.k JOIN l c ON b.s = c.s', '2,1,2 2,1,3 2,2,6 3,1,2 3,1,3 3,2,6 5,3,6'],
-  ['SELECT k, l.id, r.id FROM l FULL JOIN r USING (k)', '-,-,4 -,-,5 -,4,- 1,1,6 1,7,6 2,2,1 2,2,2 2,3,1 2,3,2 3,5,3 5,6,-'],
+  // The right-only row with r.id = 5 contributes its own key, 4.
+  ['SELECT k, l.id, r.id FROM l FULL JOIN r USING (k)', '-,-,4 -,4,- 1,1,6 1,7,6 2,2,1 2,2,2 2,3,1 2,3,2 3,5,3 4,-,5 5,6,-'],
   ['SELECT count(*) FROM l NATURAL JOIN r', '0'],
 ];
 
