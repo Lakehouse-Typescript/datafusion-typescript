@@ -11,12 +11,12 @@ export interface TextOptions {
   hasHeader: boolean | null; delimiter: string; quote: string; terminator: string | null; escape: string | null; doubleQuote: boolean | null; quoteStyle: CsvQuoteStyle;
   ignoreLeadingWhitespace: boolean | null; ignoreTrailingWhitespace: boolean | null; newlinesInValues: boolean | null; compression: Compression; compressionLevel: number | null; schemaInferMaxRec: number | null;
   dateFormat: string | null; datetimeFormat: string | null; timestampFormat: string | null; timestampTzFormat: string | null; timeFormat: string | null; nullValue: string | null; nullRegex: string | null;
-  comment: string | null; truncatedRows: boolean | null; checkHeader: boolean; newlineDelimited: boolean; ipcCompression: IpcCompression; alignment: number;
+  comment: string | null; truncatedRows: boolean | null; checkHeader: boolean; newlineDelimited: boolean; wideIntegers: boolean; ipcCompression: IpcCompression; alignment: number;
 }
 export const DEFAULT_OPTIONS: Readonly<TextOptions> = {
   hasHeader: null, delimiter: ',', quote: '"', terminator: null, escape: null, doubleQuote: null, quoteStyle: 'Necessary', ignoreLeadingWhitespace: null, ignoreTrailingWhitespace: null, newlinesInValues: null,
   compression: 'uncompressed', compressionLevel: null, schemaInferMaxRec: null, dateFormat: null, datetimeFormat: null, timestampFormat: null, timestampTzFormat: null, timeFormat: null, nullValue: null, nullRegex: null,
-  comment: null, truncatedRows: null, checkHeader: false, newlineDelimited: true, ipcCompression: 'lz4_frame', alignment: 64,
+  comment: null, truncatedRows: null, checkHeader: false, newlineDelimited: true, wideIntegers: false, ipcCompression: 'lz4_frame', alignment: 64,
 };
 type Parse<T> = (value: string, rest: string) => T;
 type Setter = (o: TextOptions, value: string, rest: string) => void;
@@ -58,7 +58,7 @@ function ipcCompression(s: string): IpcCompression {
   return c;
 }
 const COMPRESSED: Record<string, Setter> = { compression: into('compression', fileCompression), compression_level: into('compressionLevel', (s) => Number(int(s, 'u32'))) };
-const JSON_OPTIONS: Record<string, Setter> = { ...COMPRESSED, schema_infer_max_rec: into('schemaInferMaxRec', size), newline_delimited: into('newlineDelimited', bool) };
+const JSON_OPTIONS: Record<string, Setter> = { ...COMPRESSED, schema_infer_max_rec: into('schemaInferMaxRec', size), newline_delimited: into('newlineDelimited', bool), wide_integers: into('wideIntegers', bool) };
 const CSV_OPTIONS: Record<string, Setter> = {
   ...COMPRESSED, schema_infer_max_rec: into('schemaInferMaxRec', size), has_header: into('hasHeader', bool), delimiter: into('delimiter', char), quote: into('quote', char), terminator: into('terminator', char),
   escape: into('escape', char), double_quote: into('doubleQuote', bool), quote_style: into('quoteStyle', quoteStyle), ignore_leading_whitespace: into('ignoreLeadingWhitespace', bool), ignore_trailing_whitespace: into('ignoreTrailingWhitespace', bool),

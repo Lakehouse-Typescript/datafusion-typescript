@@ -14,6 +14,8 @@ import { firstMatch, hasOuterRef, isColumnOrNull, replaceColumns, splitJoinKeys,
 const TRUE = literal(true), FALSE = literal(false);
 /** The column an expression becomes in a query named `alias`. */
 const columnUnder = (e: Expr, alias: TableRef): ColumnExpr => new ColumnExpr(alias, outputColumn(e).name);
+/** A lifted HAVING reads the aggregate columns of its own joined subquery. */
+const havingUnder = (e: Expr, alias: TableRef): Expr => mapUp(e, (x) => (x.kind === 'column' ? new ColumnExpr(alias, x.name) : x));
 /** The expression behind a plan's first column, or null when the plan does not tell. */
 function firstOutput(p: LogicalPlan): Expr | null {
   switch (p.kind) {
@@ -203,7 +205,7 @@ class Predicates {
     const q = new TableRef(alias), joined = joinOn(left, right, 'Left', on), coercer = new Coercer(joined.schema, null), keep = columnsIn(left.schema);
     let found: Expr = TRUE;
     if (having !== null) {
-      const h = mapUp(having, (x) => (x.kind === 'column' ? new ColumnExpr(q, x.name) : x)), none = coercer.expr(mapUp(h, (x) => (x.kind === 'column' ? (empty.get(x.name) ?? x) : x)));
+      const h = havingUnder(having, q), none = coercer.expr(mapUp(h, (x) => (x.kind === 'column' ? (empty.get(x.name) ?? x) : x)));
       found = coercer.expr(new CaseExpr(null, [[new ColumnExpr(q, UNMATCHED).isNull(), none.isTrue()], [new UnaryExpr('isNotTrue', h), FALSE]], TRUE));
     }
     if (type === 'LeftMark') return project(joined, [...keep, new AliasExpr(found, 'mark', q)]);
@@ -232,12 +234,13 @@ function joinScalars(p: LogicalPlan, exprs: readonly Expr[], wanted: (e: ScalarQ
   }
   return [p, out];
 }
-/** For columns that are not null when the subquery had no rows, an expression that gives the right value. */
+/** Restore empty aggregates and apply lifted HAVING to matched groups, even for aggregates that return null on empty input. */
 function valuesWithoutMatch(up: PullUp, plan: LogicalPlan, q: TableRef, joined: DFSchema, ctx: OptimizeContext): ReadonlyMap<string, Expr> {
   const by = new Map<string, Expr>(), coercer = new Coercer(joined, null);
+  const having: [Expr, Expr][] = up.having === null ? [] : [[new UnaryExpr('isNotTrue', havingUnder(up.having, q)), literal(null)]];
   for (const [name, value] of up.emptyValues(plan) ?? []) {
-    if (isColumnOrNull(value, ctx)) continue;
-    const c = new ColumnExpr(q, name), having: [Expr, Expr][] = up.having === null ? [] : [[not(up.having), literal(null)]];
+    if (up.having === null && isColumnOrNull(value, ctx)) continue;
+    const c = new ColumnExpr(q, name);
     by.set(exprKey(c), coercer.expr(new CaseExpr(null, [[new ColumnExpr(q, UNMATCHED).isNull(), value], ...having], c)));
   }
   return by;

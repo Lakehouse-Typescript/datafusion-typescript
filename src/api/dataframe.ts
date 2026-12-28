@@ -385,7 +385,7 @@ export class DataFrame<T extends object = Row> {
   }
   /** The rows of both queries. Columns are matched by name; those that one side lacks are null there. */
   unionByName<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, JoinedByName<T, RowIn<R>>> { return this.together(other, (o) => this.next(plans.union(this.plan, planOf(o), false, true))) as Together<R, JoinedByName<T, RowIn<R>>>; }
-  /** The rows that the other query has too, equal ones once. `all` keeps duplicates. */
+  /** Returns each shared row once. With `all`, each copy matches one copy in the other query. */
   intersect<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftSemi', all))) as Together<R, T>; }
   /** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates. */
   except<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftAnti', all))) as Together<R, T>; }

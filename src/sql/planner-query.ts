@@ -4,7 +4,7 @@ import { isList, typeToString } from '../arrow/datatype.ts';
 import { typeUnionResolution } from '../arrow/coercion.ts';
 import { WorkTable } from '../catalog/worktable.ts';
 import { AliasExpr, ColumnExpr, type AggregateExpr, type Expr, type SortKey, UnnestExpr, WildcardExpr, type WildcardOptions, type WindowExpr, SubqueryPlan, andAll, conjuncts, exprEquals, exprKey, isVolatile, mapDown, mapUp, some, walk } from '../logical/expr.ts';
-import { aggregate, alias, asofOn, asofUsing, columnAt, crossJoin, distinctOn, filter, inferPlaceholders, intersectOrExcept, joinOn, joinUsing, normalize, normalizeSorts, normalizeWith, project, recursive, scan, sort, union, usingColumns, windowPlan } from '../logical/builder.ts';
+import { aggregate, alias, asofOn, asofUsing, coercePlan, columnAt, crossJoin, distinctOn, filter, inferPlaceholders, intersectOrExcept, joinOn, joinUsing, normalize, normalizeSorts, normalizeWith, project, recursive, scan, sort, union, usingColumns, windowPlan } from '../logical/builder.ts';
 import { Aggregate, Ddl, Distinct, DistinctOn, EmptyRelation, Filter, Limit, MaterializedCte, MaterializedCteScan, Repartition, SubqueryAlias, SubqueryNode, Unnest, type JoinType, type LogicalPlan, type Recursion, type UnnestNulls, mapInputs, noWindowFunctions, planSome, valuesPlan } from '../logical/plan.ts';
 import { DFSchema, TableRef } from '../logical/schema.ts';
 import { fieldOf } from '../logical/types.ts';
@@ -107,6 +107,13 @@ export abstract class QueryPlanner extends ExprPlanner {
   private setOp(op: 'UNION' | 'INTERSECT' | 'EXCEPT' | 'MINUS', q: SetQuantifier, l: LogicalPlan, r: LogicalPlan): LogicalPlan {
     if (op === 'UNION') return union(l, r, !(q === 'all' || q === 'allByName'), q === 'byName' || q === 'allByName' || q === 'distinctByName');
     if (op === 'MINUS' || q === 'byName' || q === 'allByName' || q === 'distinctByName') throw notImpl(`${op} ${q === 'byName' ? 'BY NAME' : q === 'allByName' ? 'ALL BY NAME' : q === 'distinctByName' ? 'DISTINCT BY NAME' : q === 'none' ? '' : q.toUpperCase()} not implemented`);
+    // DuckDB set operators resolve a common output type before matching rows.
+    // For instance, the integer 1 matches '1' and is distinct from '01'.
+    if (this.src.setting('datafusion.sql_parser.dialect')?.toLowerCase() === 'duckdb') {
+      const shared = union(l, r, false).schema;
+      l = coercePlan(l, shared);
+      r = coercePlan(r, shared);
+    }
     return intersectOrExcept(l, r, op === 'INTERSECT' ? 'LeftSemi' : 'LeftAnti', q === 'all');
   }
   private pipe(p: LogicalPlan, op: PipeOp, scope: Scope): LogicalPlan {

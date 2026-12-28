@@ -58,6 +58,15 @@ To focus on a single file, pass its name as a pattern, for example `npm run slt 
 **Order.** Use `ORDER BY` for a defined order in either engine. This implementation preserves input order for ties. Add
 a unique tie-breaker for consistent results across engines.
 
+**Matching duplicates.** `INTERSECT ALL` and `EXCEPT ALL` pair each copy of a row with one copy from the
+other input. The DataFrame methods `intersect` and `except` use the same rule with `{ all: true }`.
+With three copies on the left and two on the right, the intersection contains two copies and the
+difference contains one. Nulls in corresponding columns match. Apache DataFusion 56.0.0 checks
+whether a match exists, giving three copies and zero copies for this example.
+With the DuckDB SQL dialect, set operations use a common output type before matching rows.
+For example, comparing the integer `1` with the text `'01'` uses text and keeps the two values distinct.
+The default dialect uses DataFusion's equality rules and returns columns from the left input.
+
 **Outer joins.** In `a FULL JOIN b USING (id)`, the unqualified `id` takes the first available value from
 `a.id` and `b.id`. This keeps right-only IDs separate in `GROUP BY id`. A right join uses `b.id`, and
 `SELECT *` places each shared key at its first position. The same rules apply to `NATURAL` joins.

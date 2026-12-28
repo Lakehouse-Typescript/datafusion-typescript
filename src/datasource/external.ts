@@ -10,7 +10,9 @@ import { columnsOf } from '../logical/expr.ts';
 import type { CreateExternalTable } from '../logical/plan.ts';
 import type { SessionState } from '../physical/plan.ts';
 import { arrowErr, configErr, execErr, planErr } from '../util/errors.ts';
-import { formatFor, withCompression } from './format.ts';
+import { JsonFormat, formatFor, withCompression } from './format.ts';
+import { mergeJsonNumbers } from './json.ts';
+import { mergeSchemas } from './schema-merge.ts';
 
 const TYPES = new Set(['PARQUET', 'CSV', 'JSON', 'NDJSON', 'AVRO', 'ARROW']);
 export async function createExternalTable(op: CreateExternalTable, state: SessionState): Promise<TableProvider> {
@@ -44,6 +46,11 @@ async function listingTable(op: CreateExternalTable, state: SessionState): Promi
     urls = urls.map((u) => (u.isFolder && u.glob === null ? u.withGlob(`*.${format.fullExtension ?? op.fileType.toLowerCase()}`) : u));
     for (const u of urls) {
       const s = await inferSchema(state, u, options);
+      if (schema !== null && format instanceof JsonFormat && format.options.wideIntegers
+        && schema.fields.length === s.fields.length && schema.fields.every((f, i) => f.name === s.fields[i]!.name)) {
+        schema = mergeSchemas([schema, s], mergeJsonNumbers);
+        continue;
+      }
       if (schema !== null && !sameFields(schema, s)) throw planErr(`All locations of a CREATE EXTERNAL TABLE must have the same schema, but schema inferred from '${u}' differs from schema inferred from '${urls[0]!}'`);
       schema ??= s;
     }

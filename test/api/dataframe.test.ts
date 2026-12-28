@@ -148,7 +148,9 @@ test('set operations', async () => {
   assert.deepEqual((await ids(a.unionDistinct(b), 'x')).sort(), [1, 2, 3]);
   assert.deepEqual(await ids(a.intersect(b), 'x'), [2]);
   assert.deepEqual(await ids(a.except(b), 'x'), [1]);
-  assert.deepEqual(await ids(a.except(b, { all: true }), 'x'), [1]);
+  // Each copy of 2 in b matches one copy in a, leaving one for EXCEPT ALL.
+  assert.deepEqual(await ids(a.except(b, { all: true }).sort('x'), 'x'), [1, 2]);
+  assert.deepEqual(await ids(a.intersect(b, { all: true }), 'x'), [2]);
   const named = typed<{ y: number | null; x: number; z: string | null }>()(ctx.fromRows([{ x: 1, y: 2 }]).unionByName(ctx.fromRows([{ z: 'q', x: 5 }])).select('y', 'x', 'z'), true);
   assert.deepEqual(await named.sort('x').toRows(), [{ y: 2, x: 1, z: null }, { y: null, x: 5, z: 'q' }]);
   fails(() => a.union(orders as never), /UNION queries have different number of columns|must have the same number of columns/);

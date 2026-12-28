@@ -10,13 +10,18 @@ import { nullOnNull, offers, preservedInOn, replaceColumns, splitJoinKeys } from
 /** The join with some parts replaced. It keeps its schema, as in DataFusion: a column that may no longer be null still counts as nullable. */
 const altered = (p: Join, o: Parameters<Join['with']>[0]): LogicalPlan => withSchema(p.with(o), p.schema);
 
+// One physical join uses the same comparison for every key. Other comparisons stay in the filter.
+type Equality = '=' | 'IS NOT DISTINCT FROM';
+const comparison = (p: Join): Equality => p.nullEqualsNull ? 'IS NOT DISTINCT FROM' : '=';
+
 /** Moves the equalities of a join condition into the join's keys, which a hash join can look up. */
 export const extractEquijoinPredicate: OptimizerRule = {
   name: 'extract_equijoin_predicate', order: 'bottomUp',
   rewrite(p) {
     if (p.kind !== 'join' || p.filter === null) return p;
-    const l = p.left.schema, r = p.right.schema, { keys, rest } = splitJoinKeys(p.filter, l, r);
-    if (keys.length > 0) return altered(p, { on: [...p.on, ...keys], filter: rest });
+    const l = p.left.schema, r = p.right.schema, op = p.on.length ? comparison(p) : '=';
+    const { keys, rest } = splitJoinKeys(p.filter, l, r, op);
+    if (keys.length > 0) return altered(p, { on: [...p.on, ...keys], filter: rest, nullEqualsNull: op === 'IS NOT DISTINCT FROM' });
     if (p.on.length === 0) {
       const same = splitJoinKeys(p.filter, l, r, 'IS NOT DISTINCT FROM');
       if (same.keys.length > 0) return altered(p, { on: same.keys, filter: same.rest, nullEqualsNull: true });
@@ -28,6 +33,8 @@ export const extractEquijoinPredicate: OptimizerRule = {
 // ---- cross joins ----
 /** Pairs of expressions that must be equal, without duplicates in either order. */
 class JoinKeys {
+  readonly op: Equality;
+  constructor(op: Equality) { this.op = op; }
   private readonly pairs = new Map<string, JoinPair>();
   private static key(l: Expr, r: Expr): string { return `${exprKey(l)}=${exprKey(r)}`; }
   has(l: Expr, r: Expr): boolean { return this.pairs.has(JoinKeys.key(l, r)) || this.pairs.has(JoinKeys.key(r, l)); }
@@ -36,9 +43,9 @@ class JoinKeys {
   values(): Iterable<JoinPair> { return this.pairs.values(); }
 }
 const isInner = (p: LogicalPlan): p is Join => p.kind === 'join' && p.type === 'Inner';
-/** Lists the inputs of a tree of inner joins, with the conditions and keys found on the way. */
+/** Reorder each group of inner joins with the same key comparison independently. */
 function flatten(p: LogicalPlan, keys: JoinKeys, inputs: LogicalPlan[], filters: Expr[]): void {
-  if (!isInner(p)) { inputs.push(p); return; }
+  if (!isInner(p) || comparison(p) !== keys.op) { inputs.push(p); return; }
   if (p.filter !== null) filters.push(p.filter);
   for (const [l, r] of p.on) keys.add(l, r);
   flatten(p.left, keys, inputs, filters);
@@ -47,10 +54,10 @@ function flatten(p: LogicalPlan, keys: JoinKeys, inputs: LogicalPlan[], filters:
 /** Equalities that hold whenever the predicate does: those of both sides of an AND, or common to both sides of an OR. */
 function impliedKeys(e: Expr, out: JoinKeys): void {
   if (e.kind !== 'binary') return;
-  if (e.op === '=') out.add(e.left, e.right);
+  if (e.op === out.op) out.add(e.left, e.right);
   else if (e.op === 'AND') { impliedKeys(e.left, out); impliedKeys(e.right, out); }
   else if (e.op === 'OR') {
-    const l = new JoinKeys(), r = new JoinKeys();
+    const l = new JoinKeys(out.op), r = new JoinKeys(out.op);
     impliedKeys(e.left, l);
     impliedKeys(e.right, r);
     for (const [a, b] of l.values()) if (r.has(a, b)) out.add(a, b);
@@ -59,14 +66,14 @@ function impliedKeys(e: Expr, out: JoinKeys): void {
 /** The predicate without equalities that became join keys; null when nothing is left. */
 function withoutKeys(e: Expr, keys: JoinKeys): Expr | null {
   if (e.kind !== 'binary') return e;
-  if (e.op === '=') return keys.has(e.left, e.right) ? null : e;
+  if (e.op === keys.op) return keys.has(e.left, e.right) ? null : e;
   if (e.op !== 'AND' && e.op !== 'OR') return e;
   const l = withoutKeys(e.left, keys), r = withoutKeys(e.right, keys);
   if (l !== null && r !== null) return l === e.left && r === e.right ? e : new BinaryExpr(l, e.op, r);
   return e.op === 'AND' ? (l ?? r) : null;
 }
 /** Joins `left` with the first input it shares a key with, or else simply with the first one. Takes that input off the list. */
-function joinNext(left: LogicalPlan, rights: LogicalPlan[], possible: JoinKeys, used: JoinKeys, nullEqualsNull: boolean): Join {
+function joinNext(left: LogicalPlan, rights: LogicalPlan[], possible: JoinKeys, used: JoinKeys): Join {
   for (let i = 0; i < rights.length; i++) {
     const right = rights[i]!, on: JoinPair[] = [];
     for (const [a, b] of possible.values()) {
@@ -76,9 +83,9 @@ function joinNext(left: LogicalPlan, rights: LogicalPlan[], possible: JoinKeys, 
     if (on.length === 0) continue;
     for (const [a, b] of on) used.add(a, b);
     rights.splice(i, 1);
-    return new Join(left, right, { on, nullEqualsNull });
+    return new Join(left, right, { on, nullEqualsNull: possible.op === 'IS NOT DISTINCT FROM' });
   }
-  return new Join(left, rights.shift()!, { nullEqualsNull });
+  return new Join(left, rights.shift()!);
 }
 const inUncorrelated = (p: LogicalPlan, f: (p: LogicalPlan) => LogicalPlan): LogicalPlan => (subqueriesOf(p).length === 0 ? p : mapPlanExprs(p, (e) => mapSubqueries(e, (q) => (q.outerRefs.length === 0 ? q.withPlan(f(q.plan)) : q))));
 
@@ -86,12 +93,12 @@ function reorder(p: LogicalPlan): LogicalPlan {
   if (!planSome(p, (x) => x.kind === 'join')) return p;
   const join = p.kind === 'filter' ? p.input : p;
   if (!isInner(join)) { const q = mapInputs(inUncorrelated(p, reorder), reorder); return q === p ? p : recompute(q); }
-  const possible = new JoinKeys(), used = new JoinKeys(), flat: LogicalPlan[] = [], filters: Expr[] = [];
+  const possible = new JoinKeys(comparison(join)), used = new JoinKeys(possible.op), flat: LogicalPlan[] = [], filters: Expr[] = [];
   flatten(join, possible, flat, filters);
   if (p.kind === 'filter') impliedKeys(p.predicate, possible);
   const inputs = flat.map(reorder);
   let out = inputs.shift()!;
-  while (inputs.length > 0) out = inUncorrelated(joinNext(out, inputs, possible, used, join.nullEqualsNull), reorder);
+  while (inputs.length > 0) out = inUncorrelated(joinNext(out, inputs, possible, used), reorder);
   if (!p.schema.equals(out.schema)) out = new Projection(columnsIn(p.schema), out, p.schema);
   if (filters.length > 0) {
     const [first, ...rest] = filters, last = rest.pop();

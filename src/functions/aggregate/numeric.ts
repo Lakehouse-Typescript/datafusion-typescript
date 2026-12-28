@@ -307,6 +307,14 @@ class AvgFloat implements Accumulator {
   byteSize(): number { return this.of.sum.byteLength * 2; }
 }
 
+/** Dialects may delegate only some types to a built-in. Keep any custom window methods intact. */
+export function floatSumKind(acc: Accumulator): 'sum' | 'avg' | null {
+  const proto = Object.getPrototypeOf(acc);
+  if (proto !== SumFloat.prototype && proto !== AvgFloat.prototype) return null;
+  if (acc.update !== proto.update || acc.retract !== proto.retract || acc.evaluate !== proto.evaluate) return null;
+  return proto === SumFloat.prototype ? 'sum' : 'avg';
+}
+
 /** The type decimals are summed in: thirteen digits more than the input, for up to 10^13 rows. */
 function avgSumType(t: DataType): DataType {
   if (!isDecimal(t)) return t;

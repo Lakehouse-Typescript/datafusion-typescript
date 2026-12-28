@@ -103,7 +103,7 @@ Await it for the `DataFrame`.
 - **`df.union(other)`** The rows of both queries. Columns are matched by position; if both have the same names, these must be in the same order.
 - **`df.unionDistinct(other)`** The rows of both queries, equal ones once.
 - **`df.unionByName(other)`** The rows of both queries. Columns are matched by name; those that one side lacks are null there.
-- **`df.intersect(other, options)`** The rows that the other query has too, equal ones once. `all` keeps duplicates.
+- **`df.intersect(other, options)`** Returns each shared row once. With `all`, each copy matches one copy in the other query.
 - **`df.except(other, options)`** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates.
 
 ### Details
@@ -578,6 +578,7 @@ Spark to SQL.
 **JsonReadOptions**: How JSON files are read.
 
 - **`layout`** `lines` for one object in each line (the default), `array` for one array of objects. Array files support indentation and a UTF-8 byte order mark. A session reads each array in order and can read separate files in parallel. Consume the full result to check the entire file. With `datafusion-typescript/files`, pass `{ newlineDelimited: false, strictArray: true }` to both `inferJsonSchema` and `readJson` for the same checks.
+- **`wideIntegers`** Set `true` to infer plain integers as `Int64` or, for wider columns, `Decimal256(39, 0)` up to the signed 128-bit limits. This includes fields in lists and structs. For example, `await ctx.readJson('orders.json', { wideIntegers: true }).toRows()` returns `18446744073709551615` as the exact decimal string `'18446744073709551615'`. Columns with fractions or exponent notation use `Float64`. The default follows DataFusion’s `Int64` and `Float64` inference. Choose `inferRows` large enough to include a wide value or supply a `DataType.Decimal256(39, 0)` field. The reader reports overflow when a later integer exceeds the sampled type. With `datafusion-typescript/files`, pass `{ wideIntegers: true }` to both `inferJsonSchema` and `readJson`.
 
 **WriteOptions**: What all formats have in common when files are written. `C` are the names of the columns.
 

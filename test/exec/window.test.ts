@@ -109,6 +109,51 @@ test('floating sums and averages recover when non-finite values leave the frame'
     ]);
   }
 });
+test('rolling sums and averages retain finite values as outliers leave or cancel', async () => {
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    assert.deepEqual(await t.rows(`SELECT sum(x) OVER w, avg(x) OVER w
+      FROM (VALUES (1,1e20), (2,1), (3,2), (4,3), (5,4), (6,NULL), (7,NULL),
+                   (8,1e308), (9,1e308), (10,-1e308), (11,2), (12,4)) t(i,x)
+      WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`), [
+      [1e20, 1e20], [1e20, 5e19], [3, 1.5], [5, 2.5], [7, 3.5], [4, 4], [null, null],
+      [1e308, 1e308], [Infinity, 1e308], [0, 0], [-1e308, -5e307], [6, 3],
+    ]);
+    assert.deepEqual(await t.rows(`SELECT sum(x) FILTER (WHERE i <> 3) OVER w, avg(x) FILTER (WHERE i <> 3) OVER w
+      FROM (VALUES (1,1,1,1e20), (2,1,1,1), (3,1,2,1e30), (4,1,2,1e-100),
+                   (5,1,3,-1e20), (6,1,3,-1), (7,2,1,2)) t(i,p,g,x)
+      WINDOW w AS (PARTITION BY p ORDER BY g GROUPS UNBOUNDED PRECEDING) ORDER BY i`), [
+      [1e20, 5e19], [1e20, 5e19], [1e20, 1e20 / 3], [1e20, 1e20 / 3],
+      [1e-100, 1e-100 / 5], [1e-100, 1e-100 / 5], [2, 2],
+    ]);
+  }
+});
+test('dialect overrides retain the sliding implementation when the accumulator is unchanged', async () => {
+  const t = new TestSession(), registry = t.state.functions.aggregate;
+  for (const name of ['sum', 'avg']) {
+    const original = registry.get(name)!;
+    registry.replace(original, { ...original, splitConstant: undefined, create: args => original.create(args) });
+  }
+  assert.deepEqual(await t.rows(`SELECT sum(x) OVER w, avg(x) OVER w, sum(x) OVER (ORDER BY i)
+    FROM (VALUES (1,1e20), (2,1), (3,2), (4,-1e20)) t(i,x)
+    WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`),
+    [[1e20, 1e20, 1e20], [1e20, 5e19, 1e20], [3, 1.5, 1e20], [-1e20, -5e19, 3]]);
+});
+test('a dialect that changes how sum evaluates keeps its own result across partitions', async () => {
+  const t = new TestSession(), registry = t.state.functions.aggregate, original = registry.get('sum')!;
+  registry.replace(original, { ...original, create(args) {
+    const acc = original.create(args), evaluate = acc.evaluate.bind(acc);
+    acc.evaluate = n => {
+      const v = evaluate(n);
+      for (let i = 0; i < n; i++) (v.data as Float64Array)[i]! *= 2;
+      return v;
+    };
+    return acc;
+  } });
+  assert.deepEqual(await t.rows(`SELECT sum(x) OVER w, sum(x) OVER (PARTITION BY p ORDER BY i)
+    FROM (VALUES (1,1,1.0), (2,1,2.0), (3,1,3.0), (4,2,4.0)) t(i,p,x)
+    WINDOW w AS (PARTITION BY p ORDER BY i ROWS 1 PRECEDING) ORDER BY i`), [[2, 2], [6, 6], [10, 12], [8, 8]]);
+});
 test('sliding variance and standard deviation recover as non-finite values and outliers leave', async () => {
   const single = [0, null, 0, null], invalid = [NaN, NaN, NaN, NaN], adjacent = [0.25, 0.5, 0.5, Math.SQRT1_2];
   for (const settings of SETTINGS) {

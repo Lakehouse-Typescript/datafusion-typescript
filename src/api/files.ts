@@ -54,6 +54,13 @@ export interface JsonReadOptions extends TextReadOptions {
    * With `datafusion-typescript/files`, pass `{ newlineDelimited: false, strictArray: true }` to
    * both `inferJsonSchema` and `readJson` for the same checks. */
   readonly layout?: 'lines' | 'array' | undefined;
+  /** Set `true` to infer plain integers as `Int64` or, for wider columns, `Decimal256(39, 0)` up to the signed 128-bit limits.
+   * This includes fields in lists and structs. For example, `await ctx.readJson('orders.json', { wideIntegers: true }).toRows()`
+   * returns `18446744073709551615` as the exact decimal string `'18446744073709551615'`. Columns with fractions or exponent
+   * notation use `Float64`. The default follows DataFusion’s `Int64` and `Float64` inference. Choose `inferRows` large enough to
+   * include a wide value or supply a `DataType.Decimal256(39, 0)` field. The reader reports overflow when a later integer exceeds
+   * the sampled type. With `datafusion-typescript/files`, pass `{ wideIntegers: true }` to both `inferJsonSchema` and `readJson`. */
+  readonly wideIntegers?: boolean | undefined;
 }
 
 /** What all formats have in common when files are written. `C` are the names of the columns. */
@@ -90,7 +97,7 @@ export interface ParquetWriteOptions<C extends string = string> extends WriteOpt
 export interface ArrowWriteOptions<C extends string = string> extends WriteOptions<C> { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' | undefined }
 
 const NAMES: Record<string, string> = {
-  header: 'has_header', inferRows: 'schema_infer_max_rec', nullRegex: 'null_regex', newlinesInValues: 'newlines_in_values', truncatedRows: 'truncated_rows', nullValue: 'null_value', rowGroupRows: 'max_row_group_size',
+  header: 'has_header', wideIntegers: 'wide_integers', inferRows: 'schema_infer_max_rec', nullRegex: 'null_regex', newlinesInValues: 'newlines_in_values', truncatedRows: 'truncated_rows', nullValue: 'null_value', rowGroupRows: 'max_row_group_size',
   compression: 'compression', delimiter: 'delimiter', quote: 'quote', escape: 'escape', comment: 'comment',
 };
 /** Options under the names that SQL has for them. */

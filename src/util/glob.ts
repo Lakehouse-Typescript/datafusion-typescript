@@ -2,7 +2,8 @@
 import { DataFusionError } from './errors.ts';
 
 const bad = (at: number, why: string): DataFusionError => new DataFusionError('EXTERNAL', `Pattern syntax error near position ${at}: ${why}`);
-const literal = (c: string): string => c.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&');
+// A hex escape is a literal hyphen both inside and outside a Unicode character class.
+const literal = (c: string): string => c === '-' ? '\\x2d' : c.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
 
 /** What `[...]` starting at `i` matches, and where the pattern goes on. */
 function charClass(p: readonly string[], i: number): readonly [string, number] {
@@ -12,7 +13,8 @@ function charClass(p: readonly string[], i: number): readonly [string, number] {
   let set = '';
   for (let k = 0; k < cs.length; k++) {
     if (cs[k + 1] !== '-' || k + 2 >= cs.length) { set += literal(cs[k]!); continue; }
-    if (cs[k]! <= cs[k + 2]!) set += `${literal(cs[k]!)}-${literal(cs[k + 2]!)}`;
+    const start = cs[k]!, end = cs[k + 2]!;
+    if (start.codePointAt(0)! <= end.codePointAt(0)!) set += `${literal(start)}-${literal(end)}`;
     k += 2;
   }
   return [set === '' ? (not ? '.' : '(?!)') : `[${not ? '^' : ''}${set}]`, to + 1];

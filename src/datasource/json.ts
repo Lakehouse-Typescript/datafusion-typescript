@@ -20,6 +20,8 @@ export interface JsonOptions {
 export interface JsonInputOptions extends JsonOptions {
   /** Check the array and the syntax of all fields, including across chunks. Session reads enable this for array files. */
   strictArray?: boolean;
+  /** Preserve integer-only fields through the signed 128-bit range. Use the same setting for inference and decoding. */
+  wideIntegers?: boolean;
 }
 /** What to read of a JSON file. */
 export interface JsonReadOptions extends JsonInputOptions {
@@ -30,6 +32,14 @@ export interface JsonReadOptions extends JsonInputOptions {
 
 const JSON_ERROR = 'Json error: ';
 const jsonErr = (m: string): DataFusionError => arrowErr(JSON_ERROR + m);
+const WIDE_INTEGER = D.Decimal256(39, 0);
+const SIGN_BIT = 1n << 127n;
+/** Limit the work of converting arbitrarily long tokens and check the asymmetric signed bounds. */
+function checkedInteger(text: string): bigint {
+  const value = text.length > 40 ? null : BigInt(text);
+  if (value === null || value < -SIGN_BIT || value >= SIGN_BIT) throw jsonErr('Integer outside the signed 128-bit range');
+  return value;
+}
 const isSpace = (c: number): boolean => c === 32 || c === 10 || c === 13 || c === 9;
 
 /** Apache DataFusion's permissive framing for the low-level reader. */
@@ -132,6 +142,7 @@ const LITERAL: Record<number, [Uint8Array, string, number]> = { 110: [Buffer.fro
 
 /** The values of a batch of records in the order of the text. */
 interface Tape {
+  wideIntegers: boolean;
   b: Uint8Array;
   ascii: boolean;
   kind: Uint8Array;
@@ -159,7 +170,8 @@ class Scanner {
   private sideEnd = 0;
   private stack = new Int32Array(64);
   private readonly strict: boolean;
-  constructor(batchSize: number, strict: boolean) { this.rows = new Int32Array(batchSize); this.strict = strict; }
+  private readonly wideIntegers: boolean;
+  constructor(batchSize: number, strict: boolean, wideIntegers: boolean) { this.rows = new Int32Array(batchSize); this.strict = strict; this.wideIntegers = wideIntegers; }
 
   /** Reads records until the batch is full or the text ends. Gives the number of bytes it wants to see, or 0 when it has enough. */
   scan(b: Uint8Array, final: boolean): number {
@@ -215,6 +227,11 @@ class Scanner {
           const token = textAt(b, from, p);
           if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token) || !Number.isFinite(Number(token)))
             throw jsonErr('Invalid JSON array: invalid number');
+        }
+        // The sample may end before this token. Decimal256(39, 0) also admits values outside Int128.
+        if (this.wideIntegers && p - from >= 39) {
+          const token = textAt(b, from, p);
+          if (/^-?\d+$/.test(token)) checkedInteger(token);
         }
         kind[n] = NUMBER;
         s[n] = from;
@@ -337,7 +354,7 @@ class Scanner {
       for (let i = 1; i < n; i++) if (kind[i] === STRING) parts.push(text.subarray(s[i], e[i]));
       throw jsonErr(isUtf8(Buffer.concat(parts)) ? 'Encountered truncated UTF-8 sequence' : 'Encountered non-UTF-8 data');
     }
-    return { b: text, ascii, kind, s, e };
+    return { b: text, ascii, kind, s, e, wideIntegers: this.wideIntegers };
   }
   clear(): void { this.n = 1; this.count = 0; this.pos = 0; this.sideEnd = 0; }
 }
@@ -393,9 +410,11 @@ function primitive(type: DataType): Decoder {
   const parse = cellParser(type)!, name = typeToString(type), float = type.kind.startsWith('Float'), decimal = type.kind.startsWith('Decimal');
   const ints = type.kind === 'Date32' || type.kind === 'Time32' ? D.Int32 : /^U?Int/.test(type.kind) ? type : D.Int64;
   /** A number token as a count of the type's units. */
-  const number = (text: string): number | bigint => {
+  const number = (text: string, wideIntegers: boolean): number | bigint => {
     const x = parseInteger(text);
     if (x !== null && fitsInt(ints, x)) return x;
+    // Going through Float64 can round a negative overflow back to the minimum Int64.
+    if (wideIntegers && x !== null) throw jsonErr(`failed to parse ${text} as ${name}`);
     const v = parseFloatStrict(text), y = v === null ? null : truncated(ints, v);
     if (y !== null) return y;
     throw jsonErr(`failed to parse ${text} as ${name}`);
@@ -408,8 +427,9 @@ function primitive(type: DataType): Decoder {
     };
     if (float) return readFloats(type, c, (text, i) => { const v = parseFloatStrict(text); if (v === null) throw bad(text, i, ''); return v; });
     if (decimal) return parse(c, bad);
-    if ((seen & STRINGS) === 0) return readInts(ints, c, number).withType(type);
-    return parse(c, bad, (seen & NUMBERS) === 0 ? undefined : (i) => (quoted(i) ? null : number));
+    const numeric = (text: string): number | bigint => number(text, t.wideIntegers);
+    if ((seen & STRINGS) === 0) return readInts(ints, c, numeric).withType(type);
+    return parse(c, bad, (seen & NUMBERS) === 0 ? undefined : (i) => (quoted(i) ? null : numeric));
   };
   return read;
 }
@@ -553,7 +573,7 @@ function decoder(type: DataType, nullable: boolean): Decoder {
 export async function* readJson(chunks: Chunks, schema: Schema, options: JsonReadOptions = {}): AsyncGenerator<RecordBatch> {
   const out = options.projection === undefined ? schema : schema.project([...options.projection]), decode = struct({ kind: 'Struct', fields: out.fields }, false);
   const strict = options.newlineDelimited === false && options.strictArray === true;
-  const scan = new Scanner(Math.max(1, options.batchSize ?? 8192), strict), q = new ByteQueue(recordChunks(chunks, options));
+  const scan = new Scanner(Math.max(1, options.batchSize ?? 8192), strict, options.wideIntegers === true), q = new ByteQueue(recordChunks(chunks, options));
   try {
     for (;;) {
       for (;;) {
@@ -577,15 +597,15 @@ export async function* readJson(chunks: Chunks, schema: Schema, options: JsonRea
 
 // ------------------------------------------------------------------------------------------------------------- inference
 
-/** A number of a JSON text; `int` when it is an integer of 64 bits. */
-class Num { readonly v: number; readonly text: string; readonly int: boolean; constructor(v: number, text: string, int: boolean) { this.v = v; this.text = text; this.int = int; } }
+/** Preserve the original digits for diagnostics and infer from the token before converting to floating point. */
+class Num { readonly text: string; readonly type: DataType; constructor(text: string, type: DataType) { this.text = text; this.type = type; } }
 type Value = null | boolean | string | Num | Value[] | Map<string, Value>;
 /** Prints a value as Rust's `{:?}` prints serde_json's. */
 function debugValue(v: Value): string {
   if (v === null) return 'Null';
   if (typeof v === 'boolean') return `Bool(${v})`;
   if (typeof v === 'string') return `String(${debugStr(v)})`;
-  if (v instanceof Num) return `Number(${v.int ? v.text : rustFloatDebug(v.v)})`;
+  if (v instanceof Num) return `Number(${v.type.kind === 'Float64' ? rustFloatDebug(Number(v.text)) : v.text})`;
   if (Array.isArray(v)) return `Array [${v.map(debugValue).join(', ')}]`;
   return `Object {${[...v].map(([k, x]) => `${debugStr(k)}: ${debugValue(x)}`).join(', ')}}`;
 }
@@ -595,7 +615,8 @@ class Parser {
   private readonly b: Uint8Array;
   private p = 0;
   private depth = 128;
-  constructor(b: Uint8Array) { this.b = b; }
+  private readonly wideIntegers: boolean;
+  constructor(b: Uint8Array, wideIntegers: boolean) { this.b = b; this.wideIntegers = wideIntegers; }
   private fail(m: string, column = this.p): never { throw jsonErr(`Not valid JSON: ${m} at line 1 column ${column}`); }
   /** Fails at the next byte. */
   private peekFail(m: string): never { return this.fail(m, Math.min(this.b.length, this.p + 1)); }
@@ -719,9 +740,10 @@ class Parser {
       if (!digit(b[this.p++]!)) this.fail('invalid number');
       digits();
     }
-    const text = textAt(b, from, this.p), v = Number(text);
-    if (!Number.isFinite(v)) this.fail('number out of range');
-    return new Num(v, text, !float && text !== '-0' && fitsInt(D.Int64, BigInt(text)));
+    const text = textAt(b, from, this.p);
+    if (!float && this.wideIntegers) return new Num(text, fitsInt(D.Int64, checkedInteger(text)) ? D.Int64 : WIDE_INTEGER);
+    if (!Number.isFinite(Number(text))) this.fail('number out of range');
+    return new Num(text, !float && text !== '-0' && fitsInt(D.Int64, BigInt(text)) ? D.Int64 : D.Float64);
   }
 }
 
@@ -745,30 +767,30 @@ function merge(a: Inferred, b: Inferred): Inferred {
   if (a.is === 'object' && b.is === 'object') { const fields = new Map(a.fields); for (const [k, v] of b.fields) fields.set(k, merge(fields.get(k) ?? ANY, v)); return { is: 'object', fields }; }
   throw jsonErr(`Incompatible type found during schema inference: ${debugInferred(a)} v.s. ${debugInferred(b)}`);
 }
-const scalarType = (v: string | boolean | Num): DataType => (typeof v === 'string' ? D.Utf8 : typeof v === 'boolean' ? D.Boolean : v.int ? D.Int64 : D.Float64);
-function inferElements(a: readonly Value[]): Inferred {
-  const first = a[0];
+const scalarType = (v: string | boolean | Num): DataType => (typeof v === 'string' ? D.Utf8 : typeof v === 'boolean' ? D.Boolean : v.type);
+function inferElements(a: readonly Value[], wideIntegers: boolean): Inferred {
+  const first = wideIntegers ? a.find(v => v !== null) : a[0];
   if (first === undefined) return ANY;
   if (Array.isArray(first)) {
     let item = ANY;
-    for (const v of a) { if (!Array.isArray(v)) throw jsonErr(`Got non array element in nested array: ${debugValue(v)}`); item = merge(item, inferElements(v)); }
+    for (const v of a) { if (wideIntegers && v === null) continue; if (!Array.isArray(v)) throw jsonErr(`Got non array element in nested array: ${debugValue(v)}`); item = merge(item, inferElements(v, wideIntegers)); }
     return { is: 'array', item };
   }
   if (first instanceof Map) {
     const fields = new Map<string, Inferred>();
-    for (const v of a) { if (!(v instanceof Map)) throw jsonErr(`Expected struct value for struct array, got: ${debugValue(v)}`); inferObject(fields, v); }
+    for (const v of a) { if (wideIntegers && v === null) continue; if (!(v instanceof Map)) throw jsonErr(`Expected struct value for struct array, got: ${debugValue(v)}`); inferObject(fields, v, wideIntegers); }
     return { is: 'object', fields };
   }
   const types = new Set<DataType>();
   for (const v of a) { if (v instanceof Map || Array.isArray(v)) throw jsonErr(`Expected scalar value for scalar array, got: ${debugValue(v)}`); if (v !== null) types.add(scalarType(v)); }
   return { is: 'scalar', types };
 }
-function inferObject(fields: Map<string, Inferred>, object: Map<string, Value>): void {
+function inferObject(fields: Map<string, Inferred>, object: Map<string, Value>, wideIntegers: boolean): void {
   for (const [k, v] of object) {
     const before = fields.get(k) ?? ANY;
     if (v === null) fields.set(k, before);
     else if (Array.isArray(v)) {
-      const item = inferElements(v);
+      const item = inferElements(v, wideIntegers);
       if (before.is === 'object') throw jsonErr(`Expected array json type, found: ${debugInferred(before)}`);
       // A field that was a scalar becomes a list of what it was and the elements.
       fields.set(k, { is: 'array', item: before.is === 'array' ? merge(before.item, item) : before.is === 'scalar' ? merge(before, item) : item });
@@ -776,12 +798,19 @@ function inferObject(fields: Map<string, Inferred>, object: Map<string, Value>):
       if (before.is !== 'any' && before.is !== 'object') throw jsonErr(`Expected object json type, found: ${debugInferred(before)}`);
       const inner = before.is === 'object' ? before.fields : new Map<string, Inferred>();
       fields.set(k, { is: 'object', fields: inner });
-      inferObject(inner, v);
+      inferObject(inner, v, wideIntegers);
     } else {
       if (before.is === 'object') throw jsonErr(`Expected scalar or scalar array JSON type, found: ${debugInferred(before)}`);
       fields.set(k, merge(before, { is: 'scalar', types: new Set([scalarType(v)]) }));
     }
   }
+}
+const jsonNumber = (t: DataType): boolean => t.kind === 'Int64' || t.kind === 'Float64' || (t.kind === 'Decimal256' && t.precision === 39 && t.scale === 0);
+/** Use the same numeric promotion within a file and across independently sampled files. */
+export function mergeJsonNumbers(a: DataType, b: DataType): DataType | undefined {
+  if (!jsonNumber(a) || !jsonNumber(b)) return undefined;
+  if (a.kind === 'Float64' || b.kind === 'Float64') return D.Float64;
+  return a.kind === 'Int64' ? b : a;
 }
 function typeOf(t: Inferred): DataType {
   switch (t.is) {
@@ -791,7 +820,7 @@ function typeOf(t: Inferred): DataType {
     case 'scalar': {
       const [a = D.Utf8, ...rest] = t.types;
       if (rest.length === 0) return a;
-      return [...t.types].every((x) => x.kind === 'Int64' || x.kind === 'Float64') ? D.Float64 : D.Utf8;
+      return rest.reduce<DataType>((type, next) => mergeJsonNumbers(type, next) ?? D.Utf8, a);
     }
   }
 }
@@ -818,9 +847,9 @@ export async function inferJsonSchema(chunks: Chunks, options: JsonInputOptions 
     if (!isUtf8(line)) throw jsonErr('Failed to read JSON record: stream did not contain valid UTF-8');
     const text = asBuffer(line).toString('utf8').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
     if (text === '') continue;
-    const v = new Parser(Buffer.from(text)).document();
+    const v = new Parser(Buffer.from(text), options.wideIntegers === true).document();
     if (!(v instanceof Map)) throw jsonErr(`Expected JSON record to be an object, found ${debugValue(v)}`);
-    inferObject(fields, v);
+    inferObject(fields, v, options.wideIntegers === true);
     if (++rows >= maxRows) break;
   }
   return { schema: new Schema(fieldsOf(fields)), rows };

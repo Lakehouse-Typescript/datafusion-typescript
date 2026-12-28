@@ -1,13 +1,14 @@
 // Ported from Apache DataFusion's logical_plan/builder.rs, expr_rewriter and utils.rs (Apache-2.0).
-import { typeUnionCoercion } from '../arrow/coercion.ts';
+import { binarySignature, typeUnionCoercion } from '../arrow/coercion.ts';
 import { type DataType, type DecimalType, isDecimal, isFloat, isInteger, isNumeric, typeEquals, typeToString } from '../arrow/datatype.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { DataFusionError, planErr, schemaErr } from '../util/errors.ts';
 import { coalesce } from '../functions/core.ts';
+import { rowNumber } from '../functions/window.ts';
 import { determinedBy } from './deps.ts';
 import {
   AliasExpr, type AggregateExpr, BetweenExpr, BinaryExpr, ColumnExpr, type Expr, InListExpr, InSubqueryExpr, LikeExpr, PlaceholderExpr, ScalarFnExpr, SetComparisonExpr, type SortKey, type SubqueryPlan, SortKey as Key,
-  type WildcardExpr, type WindowExpr, type WildcardOptions, columnsOf, conjuncts, exprEquals, exprKey, mapDown, mapUp, some, walk,
+  type WildcardExpr, WindowExpr, type WildcardOptions, columnsOf, conjuncts, exprEquals, exprKey, mapDown, mapUp, some, walk,
 } from './expr.ts';
 import {
   Aggregate, type AsOfMatch, AsOfJoin, Distinct, DistinctOn, Filter, Join, type JoinPair, type JoinType, type LogicalPlan, Projection, RecursiveQuery, Sort, SubqueryAlias, TableScan, Union, Window, passthrough,
@@ -358,8 +359,20 @@ export function requalify(l: LogicalPlan, r: LogicalPlan): [LogicalPlan, Logical
 export function intersectOrExcept(l: LogicalPlan, r: LogicalPlan, type: 'LeftSemi' | 'LeftAnti', all: boolean): LogicalPlan {
   if (l.schema.length !== r.schema.length) throw planErr(`INTERSECT/EXCEPT query must have the same number of columns. Left is ${l.schema.length} and right is ${r.schema.length}.`);
   const [a, b] = requalify(l, r);
-  const keys = a.schema.fields.map((f, i) => [new ColumnExpr(null, f.field.name), new ColumnExpr(null, b.schema.field(i).name)] as const);
-  return joinColumns(all ? a : new Distinct(a), b, type, keys, null, true);
+  const columns = columnsIn(a.schema), keys = columns.map((c, i) => [c, columnAt(b.schema, i)] as const);
+  if (!all) return joinColumns(new Distinct(a), b, type, keys, null, true);
+
+  // Match the nth copy on the left to the nth copy on the right. Number rows
+  // in the join's comparison types so values that become equal share a counter.
+  const types = columns.map((_, i) => binarySignature(a.schema.field(i).type, '=', b.schema.field(i).type).lhs);
+  const numbered = (p: LogicalPlan, name: string): Window => {
+    while (a.schema.has(null, name) || b.schema.has(null, name)) name += '_';
+    const by = columnsIn(p.schema).map((c, i) => castTo(c, types[i]!, p.schema));
+    return window(p, [new WindowExpr({ window: rowNumber }, [], by).alias(name)]);
+  };
+  const left = numbered(a, '__set_left'), right = numbered(b, '__set_right'), n = columns.length;
+  keys.push([columnAt(left.schema, n), columnAt(right.schema, n)]);
+  return new Projection(columns, joinColumns(left, right, type, keys, null, true));
 }
 
 // ---- recursion ----

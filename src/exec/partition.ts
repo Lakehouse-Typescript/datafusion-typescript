@@ -183,8 +183,13 @@ class Exchange {
         const b = l.queue.shift();
         if (b !== undefined) {
           if (l.queue.length === 0) this.release();
-          if (store !== null && b !== null) store.taken();
-          yield b ?? (await store!.disk.take());
+          if (b !== null) { store?.taken(); yield b; continue; }
+          // Query cleanup can remove the file while the read is in flight.
+          let batch: RecordBatch;
+          try { batch = await store!.disk.take(); }
+          catch (e) { if (!l.open && l.failure !== null) throw l.failure.error; throw e; }
+          if (!l.open && l.failure !== null) throw l.failure.error;
+          yield batch;
           continue;
         }
         if (l.failure !== null) throw l.failure.error;

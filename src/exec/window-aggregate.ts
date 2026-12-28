@@ -4,7 +4,7 @@ import { KeyTable } from '../arrow/intern.ts';
 import { DataType as D, type DataType, isDecimal, isFloat, typeToString, valueType } from '../arrow/datatype.ts';
 import { type Raw, Vector, concat, maskToIndices } from '../arrow/vector.ts';
 import { aggregateFunctions, createSliding } from '../functions/aggregate/index.ts';
-import { avg, count, sum } from '../functions/aggregate/numeric.ts';
+import { avg, count, floatSumKind, sum } from '../functions/aggregate/numeric.ts';
 import { max, min } from '../functions/aggregate/minmax.ts';
 import { meanError, pairStatistics, type PairStatistic } from '../functions/aggregate/stats.ts';
 import { constantFraction, interpolate, median, percentileCont } from '../functions/aggregate/collect.ts';
@@ -16,6 +16,7 @@ import { SortedNumbers } from '../util/sorted-numbers.ts';
 import { cmpStr, cmpTotal } from '../arrow/compare.ts';
 import { numbersOf } from './topk.ts';
 import type { AggregateWindow } from './window-expr.ts';
+import { WindowSum } from './window-sum.ts';
 
 /** Bounds of the frames of some rows, all within one partition. Entry 0 belongs to row `base`. */
 interface Bounds { readonly start: Int32Array; readonly end: Int32Array; readonly base: number }
@@ -60,102 +61,50 @@ class MovingCount extends Moving {
   result(): Vector { return new Vector(this.type, this.out.length, this.out); }
 }
 
-/** Adds up a slice the way Arrow does: in four lanes, or two when there are nulls. */
-function sliceSum(d: Float64Array, valid: Uint8Array | null, from: number, to: number): number {
-  if (to - from === 1) return valid === null || valid[from] === 1 ? d[from]! : 0;
-  let nulls = false;
-  if (valid !== null) for (let i = from; i < to && !nulls; i++) nulls = valid[i] === 0;
-  if (nulls) {
-    let a = 0, b = 0;
-    for (let i = from; i < to; i++) if (valid![i] === 1) { if (((i - from) & 1) === 0) a += d[i]!; else b += d[i]!; }
-    return a + b;
-  }
-  const whole = from + ((to - from) & ~3);
-  let a = 0, b = 0, c = 0, e = 0, i = from;
-  for (; i < whole; i += 4) { a += d[i]!; b += d[i + 1]!; c += d[i + 2]!; e += d[i + 3]!; }
-  if (i < to) a += d[i]!;
-  if (i + 1 < to) b += d[i + 1]!;
-  if (i + 2 < to) c += d[i + 2]!;
-  return a + c + (b + e);
-}
-function countValid(valid: Uint8Array | null, from: number, to: number): number {
-  if (valid === null) return to - from;
-  let n = 0;
-  for (let i = from; i < to; i++) n += valid[i]!;
-  return n;
-}
 /** sum and avg of Float64. */
 class MovingFloatSum extends Moving {
   private readonly average: boolean;
   private d: Float64Array = new Float64Array(0);
   private valid: Uint8Array | null = null;
-  private sum = 0;
+  private readonly sum = new WindowSum();
   private count = 0;
   private nans = 0;
   private positiveInfs = 0;
   private negativeInfs = 0;
   private out = new Float64Array(0);
-  private counts = new Float64Array(0);
+  private present: Uint8Array | null = null;
   constructor(average: boolean) { super(); this.average = average; }
-  protected clear(): void { this.sum = this.count = this.nans = this.positiveInfs = this.negativeInfs = 0; }
-  protected load([v]: readonly Vector[], n: number): void { this.d = v!.data as Float64Array; this.valid = v!.validBytes(); this.out = new Float64Array(n); this.counts = new Float64Array(n); }
-  /** Non-finite values cannot be subtracted out of a sum. Count each kind as it enters or leaves. */
-  private contribution(from: number, to: number, by: 1 | -1): number {
-    const { d, valid } = this, total = sliceSum(d, valid, from, to);
-    if (Number.isFinite(total)) return total;
-    // Only revisit the changed slice, never the rest of the frame.
-    let finite = 0;
-    for (let i = from; i < to; i++) if (valid === null || valid[i] === 1) {
-      const x = d[i]!;
-      if (Number.isNaN(x)) this.nans += by;
-      else if (x === Infinity) this.positiveInfs += by;
-      else if (x === -Infinity) this.negativeInfs += by;
-      else finite += x;
-    }
-    return finite;
+  protected clear(): void { this.sum.clear(); this.count = this.nans = this.positiveInfs = this.negativeInfs = 0; }
+  protected load([v]: readonly Vector[], n: number): void {
+    this.d = v!.data as Float64Array; this.valid = v!.validBytes();
+    this.out = new Float64Array(n); this.present = null;
+  }
+  private update(x: number, by: 1 | -1): void {
+    this.count += by;
+    if (Number.isFinite(x)) this.sum.add(x * by);
+    else if (Number.isNaN(x)) this.nans += by;
+    else if (x === Infinity) this.positiveInfs += by;
+    else this.negativeInfs += by;
   }
   run({ start, end, base }: Bounds, from: number, to: number): void {
-    const { d, valid, out, counts } = this;
-    let { sum: x, count: c, from: s, to: e } = this;
-    let i = from;
-    // Dense running and sliding frames usually add one finite row at a time.
-    if (valid === null && !this.nans && !this.positiveInfs && !this.negativeInfs) {
-      for (; i < to; i++) {
-        const a = start[i]!, b = end[i]!;
-        if (b !== e + 1 || a >= b || a > s + 1 || !Number.isFinite(d[e]!)) break;
-        if (a >= e) { x = 0; c = 0; s = a; }
-        x += d[e++]!;
-        c++;
-        if (a > s) { x -= d[s++]!; c--; }
-        out[i - base] = x;
-        counts[i - base] = c;
+    const { d, valid, out } = this;
+    let { from: s, to: e } = this;
+    for (let i = from; i < to; i++) {
+      const b = end[i]!, a = Math.min(start[i]!, b);
+      if (a >= e) { this.clear(); s = e = a; }
+      for (; s < a; s++) if (valid === null || valid[s] === 1) this.update(d[s]!, -1);
+      for (; e < b; e++) if (valid === null || valid[e] === 1) this.update(d[e]!, 1);
+      if (!this.count) {
+        this.present ??= new Uint8Array(out.length).fill(1);
+        this.present[i - base] = 0;
+      } else {
+        out[i - base] = this.nans || (this.positiveInfs && this.negativeInfs) ? NaN
+          : this.positiveInfs ? Infinity : this.negativeInfs ? -Infinity : this.sum.value(this.average ? this.count : 1);
       }
     }
-    for (; i < to; i++) {
-      const a = start[i]!, b = end[i]!;
-      // Start afresh when no non-null value survives, even if the frames share null rows.
-      const leaving = a >= e || a >= b ? c : a > s ? countValid(valid, s, a) : 0;
-      if (leaving === c) {
-        this.clear();
-        x = c = 0;
-        if (a > s) s = a;
-        if (a > e) e = a;
-      }
-      if (b > e) { x += this.contribution(e, b, 1); c += countValid(valid, e, b); }
-      if (a > s) { x -= this.contribution(s, a, -1); c -= leaving; s = a; }
-      e = b;
-      out[i - base] = this.nans || (this.positiveInfs && this.negativeInfs) ? NaN
-        : this.positiveInfs ? Infinity : this.negativeInfs ? -Infinity : x;
-      counts[i - base] = c;
-    }
-    this.sum = x; this.count = c; this.from = s; this.to = e;
+    this.from = s; this.to = e;
   }
-  result(): Vector {
-    const { out, counts } = this, n = out.length, valid = whereNonZero(counts, n);
-    if (valid !== null) for (let i = 0; i < n; i++) if (valid[i] === 0) { out[i] = 0; counts[i] = 1; }
-    if (this.average) for (let i = 0; i < n; i++) out[i]! /= counts[i]!;
-    return new Vector(D.Float64, n, out, valid);
-  }
+  result(): Vector { return new Vector(D.Float64, this.out.length, this.out, this.present); }
 }
 
 const bitsOf = (t: DataType): number => (t.kind === 'Decimal32' ? 32 : t.kind === 'Decimal128' ? 128 : t.kind === 'Decimal256' ? 256 : 64);
@@ -581,14 +530,16 @@ class MovingAny extends Moving {
   private readonly call: AggregateWindow;
   private readonly session: FunctionSession;
   private readonly slides: boolean;
-  private acc: Accumulator | null = null;
+  private acc: Accumulator | null;
   private args: readonly Vector[] = [];
   private results: Vector[] = [];
   private at = new Int32Array(0);
   private last: Vector | null = null;
-  constructor(call: AggregateWindow, session: FunctionSession, slides: boolean) { super(); this.call = call; this.session = session; this.slides = slides; }
+  constructor(call: AggregateWindow, session: FunctionSession, acc: Accumulator) {
+    super(); this.call = call; this.session = session; this.slides = !call.grows; this.acc = acc;
+  }
   private create(): Accumulator { return this.slides ? sliding(this.call, this.session)! : this.call.aggregate.createAccumulator(this.session); }
-  protected clear(): void { this.acc = null; this.last = null; }
+  protected clear(): void { if (this.last !== null) this.acc = null; this.last = null; }
   protected load(args: readonly Vector[], n: number): void { this.args = args; this.results = this.last === null ? [] : [this.last]; this.at = new Int32Array(n); }
   private slice(from: number, to: number): { args: Vector[]; groups: Int32Array } { return { args: this.args.map((v) => v.slice(from, to - from)), groups: new Int32Array(to - from) }; }
   run({ start, end, base }: Bounds, from: number, to: number): void {
@@ -640,13 +591,24 @@ const VARIANCES = new Map(([['var', 1, false], ['var_pop', 0, false], ['stddev',
 const cannotSlide = ({ aggregate: { func, distinct } }: AggregateWindow): boolean => func.rejectsSliding === true || builtIn.has(func) && !func.name.startsWith('regr_') && (!FROM_SCRATCH.has(func.name) || (distinct && ['avg', 'bit_xor', 'stddev', 'stddev_pop', 'var', 'var_pop'].includes(func.name)));
 function sliding(call: AggregateWindow, session: FunctionSession): Accumulator | null { const { aggregate: a } = call; return a.distinct ? null : createSliding(a.func, a.accumulatorArgs(session)); }
 
+function generalWindow(call: AggregateWindow, session: FunctionSession): Moving {
+  const { aggregate: a } = call;
+  const acc = call.grows ? a.createAccumulator(session) : sliding(call, session);
+  if (acc === null) return new EachFrame(call, session);
+  if (!a.distinct && a.returnField.type.kind === 'Float64' && a.argFields.length === 1) {
+    const kind = floatSumKind(acc);
+    if (kind !== null) return new MovingFloatSum(kind === 'avg');
+  }
+  return new MovingAny(call, session, acc);
+}
+
 function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
   const { aggregate: a, grows } = call, { func, distinct } = a, type = a.argFields[0]!.type, to = a.returnField.type, input = valueType(type);
   if (func === count && !distinct) return new MovingCount(to);
   if (func === count) { if (a.argFields.length > 1) throw notImpl('COUNT DISTINCT with multiple arguments'); return new MovingDistinct(type); }
   if ((func === min || func === max) && (numbersOf(Vector.empty(input)) !== null || ['Utf8', 'LargeUtf8', 'Utf8View'].includes(input.kind))) return new MovingExtreme(to, func === max, grows);
   if (func === avg && type.kind === 'Null') a.createAccumulator(session, false); // which refuses
-  if (!distinct && (func === sum || func === avg) && to.kind === 'Float64') return new MovingFloatSum(func === avg);
+  if (!distinct && to.kind === 'Float64' && (func === sum || func === avg)) return new MovingFloatSum(func === avg);
   if (!distinct && func === sum && (isDecimal(to) || to.kind === 'Int64' || to.kind === 'UInt64' || to.kind === 'Duration')) return new MovingSum(to, null);
   if (!distinct && func === avg) {
     const finish = (counts: Vector, sums: Vector): Vector => {
@@ -662,13 +624,13 @@ function stateOf(call: AggregateWindow, session: FunctionSession): Moving {
     const args = a.accumulatorArgs(session), fraction = constantFraction(func, args);
     if (fraction !== null) return new MovingPercentile(input, fraction);
   }
-  if (grows) return new MovingAny(call, session, false);
+  if (grows) return generalWindow(call, session);
   const pair = distinct ? undefined : pairStatistics.find(f => f === func);
   if (pair) return pair.result === null ? new MovingCount(to) : new MovingPairs(pair.x, pair.result);
   if (distinct && func === sum && to.kind !== 'Int64') throw notImpl(`SUM(DISTINCT) over sliding window frames is only supported for Int64, got ${typeToString(type)}`);
   if (cannotSlide(call)) a.createAccumulator(session, false); // it may have more to complain about
   if (cannotSlide(call)) throw notImpl(`Aggregate can not be used as a sliding accumulator because \`retract_batch\` is not implemented: ${a.name}`);
-  return sliding(call, session) === null ? new EachFrame(call, session) : new MovingAny(call, session, true);
+  return generalWindow(call, session);
 }
 
 /** A start that no row has left behind yet. */

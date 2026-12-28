@@ -44,6 +44,16 @@ test('files of a store of your own', async () => {
   await ctx.sql("INSERT INTO t VALUES (4, 'Lima')");
   assert.equal(await ctx.table('t').count(), 4);
 });
+test('Parquet globs select hyphenated objects and skip similarly named files', async () => {
+  const s3 = new Bucket(), ctx = new SessionContext().registerStore('s3://bucket', s3);
+  const path = 's3://bucket/daily/';
+  await ctx.fromRows([{ id: 1 }]).writeParquet(path + 'orders-01.parquet');
+  await ctx.fromRows([{ id: 2 }]).writeParquet(path + 'orders-02.parquet');
+  s3.files.set('daily/orders_03.parquet', new Uint8Array(0));
+  assert.deepEqual((await ctx.readParquet(path + 'orders-*.parquet').toRows()).map(r => r.id).sort(), [1, 2]);
+  assert.deepEqual(await ctx.readParquet(path + 'orders-0[2-9].parquet').toRows(), [{ id: 2 }]);
+  assert.ok(!s3.asked.includes('open daily/orders_03.parquet'));
+});
 test('mistakes with stores', async () => {
   const s3 = new Bucket(), ctx = new SessionContext().registerStore('s3://bucket', s3);
   await assert.rejects(ctx.readParquet('s3://other/a.parquet').toRows(), code('CONFIGURATION', /registerStore\('s3:\/\/other'/));

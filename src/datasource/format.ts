@@ -17,7 +17,7 @@ import { AvroWriter, inferAvroSchema } from './avro.ts';
 import { type Compression, compressedSink, compressionExtension, compressionOfPath, decompress, sourceChunks } from './compression.ts';
 import { CsvWriter, inferCsvSchema } from './csv.ts';
 import { IpcFileReader, IpcStreamReader, IpcWriter, type IpcWriteOptions, isIpcFile } from './ipc.ts';
-import { JsonWriter, inferJsonSchema } from './json.ts';
+import { JsonWriter, inferJsonSchema, mergeJsonNumbers } from './json.ts';
 import { type TextOptions, formatOptions, textOptions } from './options.ts';
 import { CryptoSettings } from './parquet/crypto-options.ts';
 import { uniformDictionaries, withDictionaries } from './parquet/dictionaries.ts';
@@ -96,7 +96,7 @@ abstract class TextFormat extends FileFormat {
       left -= rows;
       if (left <= 0) break;
     }
-    return mergeSchemas(schemas);
+    return mergeSchemas(schemas, this.options.wideIntegers ? mergeJsonNumbers : undefined);
   }
 }
 export class CsvFormat extends TextFormat {
@@ -126,8 +126,8 @@ export class JsonFormat extends TextFormat {
   protected readonly sink = 'JsonSink';
   protected readonly label = 'Json';
   inferSchema(files: readonly FileInfo[], store: FileStore, state: SessionState): Promise<Schema> { return this.inferred(files, store, state, (_, p) => p); }
-  protected infer(chunks: AsyncIterable<Uint8Array>, max: number): Promise<{ readonly schema: Schema; readonly rows: number }> { return inferJsonSchema(chunks, { newlineDelimited: this.options.newlineDelimited, strictArray: true }, max); }
-  source(table: TableSchema): FormatSource { return new JsonSource(table, this.options.newlineDelimited); }
+  protected infer(chunks: AsyncIterable<Uint8Array>, max: number): Promise<{ readonly schema: Schema; readonly rows: number }> { return inferJsonSchema(chunks, { newlineDelimited: this.options.newlineDelimited, strictArray: true, wideIntegers: this.options.wideIntegers }, max); }
+  source(table: TableSchema): FormatSource { return new JsonSource(table, this.options.newlineDelimited, null, this.options.wideIntegers); }
   protected writer(schema: Schema): (sink: ByteSink) => RowWriter { return (sink) => encoding(new JsonWriter(schema), this.compressed(sink)); }
 }
 export class ArrowFormat extends FileFormat {

@@ -95,6 +95,25 @@ test('errors reach every output, and readers do not hang when the query ends', a
     await clean(waiting.left);
   }
 });
+test('ending a query while a spill read is pending takes precedence over its result', async (t) => {
+  const take = SpillQueue.prototype.take;
+  for (const outcome of ['late batch', 'late error', 'live error']) {
+    const { ctx, left } = context({ 'runtime.memory_limit': '1K', 'runtime.temp_directory': folder });
+    const plan = new RepartitionExec(feed(S, [counting(1, 500)]).plan, by(1));
+    const missing = Object.assign(new Error('missing spill'), { code: 'ENOENT' });
+    const read = t.mock.method(SpillQueue.prototype, 'take', async function (this: SpillQueue) {
+      const batch = await take.call(this);
+      if (outcome !== 'live error') ctx.end();
+      if (outcome !== 'late batch') throw missing;
+      return batch;
+    });
+    try {
+      await assert.rejects(plan.execute(0, ctx).next(), outcome === 'live error' ? (e: unknown) => e === missing : /the query is over/);
+      assert.equal(read.mock.callCount(), 1);
+    } finally { read.mock.restore(); ctx.end(); }
+    await clean(left);
+  }
+});
 test('a queue on disk can be read while it grows', async () => {
   for (const most of [1, 3000, 1e9]) {
     const { ctx, left } = context({ 'runtime.temp_directory': folder, 'execution.max_spill_file_size_bytes': most }), q = new SpillQueue(ctx.spiller(feed(S, []).plan, S, 0)), all = [...counting(12, 20)()], got: RecordBatch[] = [];

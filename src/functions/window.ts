@@ -220,9 +220,11 @@ const firstValue = nth('first_value', () => 1, () => lastValue, 'Returns value e
 const lastValue = nth('last_value', () => -1, () => firstValue, 'Returns value evaluated at the row that is the last row of the window frame.', 'last_value(expression)');
 const nthValue: WindowFunction = nth('nth_value', nthPosition, () => nthValue, 'Returns the value evaluated at the nth row of the window frame (counting from 1). Returns NULL if no such row exists.', 'nth_value(expression, n)');
 
+export const rowNumber = ranking('row_number', D.UInt64, 'Number of the current row within its partition, counting from 1.',
+  ({ partStart }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = i - partStart[i]! + 1; });
+
 export const windowFunctions: readonly WindowFunction[] = [
-  ranking('row_number', D.UInt64, 'Number of the current row within its partition, counting from 1.',
-    ({ partStart }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = i - partStart[i]! + 1; }),
+  rowNumber,
   ranking('rank', D.UInt64, 'Returns the rank of the current row within its partition, allowing gaps between ranks. This function provides a ranking similar to `row_number`, but skips ranks for identical values.',
     ({ partStart, peerStart }, from, to, out) => { for (let i = from; i < to; i++) out[i - from] = peerStart[i]! - partStart[i]! + 1; }),
   ranking('dense_rank', D.UInt64, 'Returns the rank of the current row without gaps. This function ranks rows in a dense manner, meaning consecutive ranks are assigned even for identical values.',

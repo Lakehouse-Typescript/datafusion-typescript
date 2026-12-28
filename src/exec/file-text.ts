@@ -75,14 +75,15 @@ export class CsvSource extends PlainSource {
 export class JsonSource extends PlainSource {
   readonly type = 'json';
   private readonly newlineDelimited: boolean;
-  constructor(table: TableSchema, newlineDelimited = true, projection: readonly ProjectionExpr[] | null = null) { super(table, projection); this.newlineDelimited = newlineDelimited; }
+  private readonly wideIntegers: boolean;
+  constructor(table: TableSchema, newlineDelimited = true, projection: readonly ProjectionExpr[] | null = null, wideIntegers = false) { super(table, projection); this.newlineDelimited = newlineDelimited; this.wideIntegers = wideIntegers; }
   override get splits(): boolean { return this.newlineDelimited; }
-  withProjection(ps: readonly ProjectionExpr[]): FormatSource { return new JsonSource(this.table, this.newlineDelimited, ps); }
+  withProjection(ps: readonly ProjectionExpr[]): FormatSource { return new JsonSource(this.table, this.newlineDelimited, ps, this.wideIntegers); }
   protected override sized(b: RecordBatch): void { for (const c of b.columns) sizeRead(c, 'json'); }
   protected batches(source: ByteSource, r: Reading): Batches {
     const { newlineDelimited } = this, { columns: projection, batchSize, file } = r;
     if (!newlineDelimited && file.range !== null) throw notImpl('JSON array format does not support range-based file scanning. Disable repartition_file_scans or use newline-delimited JSON format.');
-    return readJson(textOf(source, r), this.table.file, { newlineDelimited, strictArray: true, projection, batchSize });
+    return readJson(textOf(source, r), this.table.file, { newlineDelimited, strictArray: true, wideIntegers: this.wideIntegers, projection, batchSize });
   }
 }
 

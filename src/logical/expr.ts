@@ -63,7 +63,21 @@ export abstract class ExprBase {
   abstract schemaName(): string;
   private name_: string | null = null;
   /** `schemaName()`, remembered. */
-  get outName(): string { return (this.name_ ??= this.schemaName()); }
+  get outName(): string {
+    if (this.name_ !== null) return this.name_;
+    const e = this.self;
+    if (e.kind !== 'binary' || (e.left.kind !== 'binary' && e.right.kind !== 'binary')) return (this.name_ = this.schemaName());
+    // SQL lists of predicates often form a long chain. Cache child names before
+    // asking their parent for its name, so the chain uses no call stack.
+    const pending = [e];
+    while (pending.length) {
+      const node = pending[pending.length - 1]!;
+      if (node.left.kind === 'binary' && node.left.name_ === null) pending.push(node.left);
+      else if (node.right.kind === 'binary' && node.right.name_ === null) pending.push(node.right);
+      else { node.name_ = node.schemaName(); pending.pop(); }
+    }
+    return e.name_!;
+  }
   private get self(): Expr { return this as unknown as Expr; }
 
   alias(name: string): AliasExpr { return new AliasExpr(this.self, name); }
