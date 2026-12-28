@@ -1,7 +1,7 @@
 // Ported from Apache DataFusion's physical-plan/topk/mod.rs (Apache-2.0).
 /* Finding the first few rows of a sort order without sorting everything. */
 import { RecordBatch, concatBatches } from '../arrow/batch.ts';
-import { cmpRaw, cmpTotal } from '../arrow/compare.ts';
+import { cmpRaw, cmpStrUnits, cmpTotal } from '../arrow/compare.ts';
 import { type DataType, type Schema, isFloat, isNested, valueType } from '../arrow/datatype.ts';
 import { SharedBytes, rowBytes, sizeExact } from '../arrow/size.ts';
 import { type Raw, Scalar, type Vector, storageOf } from '../arrow/vector.ts';
@@ -89,14 +89,8 @@ export class Scanner {
     if (v.codes !== null) {
       const { codes, validity } = v, dict = v.dict!, pass = this.passing(dict, bound, strict, to - from);
       if (pass === null) {
-        if (typeof bound === 'string' && !HIGH.test(bound) && dict.codes === null && dict.validity === null) {
-          // As in strings(), compare the text directly, without decoding the column.
-          const d = dict.data as string[], { descending, nullsFirst } = this;
-          for (let i = from; i < to; i++) {
-            const x = d[codes[i]!]!;
-            if (validity !== null && validity[i] === 0 ? nullsFirst : x === bound ? !strict : descending ? x > bound : x < bound) out[n++] = i;
-          }
-          return n;
+        if (typeof bound === 'string' && dict.codes === null && dict.validity === null) {
+          return this.strings(dict.data as string[], codes, validity, bound, strict, from, to);
         }
         for (let i = from; i < to; i++) if (this.passes(v.get(i), bound, strict)) out[n++] = i;
         return n;
@@ -106,19 +100,29 @@ export class Scanner {
       else for (let i = from; i < to; i++) { out[n] = i; n += validity[i] === 1 ? pass[codes[i]!]! : ofNull; }
       return n;
     }
-    const d = typeof bound === 'number' || typeof bound === 'boolean' ? numbersOf(v) : null, b = Number(bound);
-    if (d !== null && b === b) return this.numbers(d, v.validity, b, strict && b !== 0, from, to);
-    if (typeof bound === 'string' && !HIGH.test(bound)) return this.strings(v.data as string[], v.validity, bound, strict, from, to);
+    if (typeof bound === 'string') return this.strings(v.data as string[], null, v.validity, bound, strict, from, to);
+    if (typeof bound === 'number' || typeof bound === 'boolean') {
+      const d = numbersOf(v), b = Number(bound);
+      if (d !== null && b === b) return this.numbers(d, v.validity, b, strict && b !== 0, from, to);
+    }
     for (let i = from; i < to; i++) if (this.passes(v.get(i), bound, strict)) out[n++] = i;
     return n;
   }
-  /** JavaScript compares strings correctly as long as one of them has no characters from the surrogate range on. */
-  private strings(d: readonly string[], valid: Uint8Array | null, b: string, strict: boolean, from: number, to: number): number {
+  private strings(d: readonly string[], codes: Int32Array | null, valid: Uint8Array | null, b: string, strict: boolean, from: number, to: number): number {
     const { out, descending, nullsFirst } = this;
+    if (b === '' && strict && !descending && (valid === null || !nullsFirst)) return 0;
     let n = 0;
-    for (let i = from; i < to; i++) {
-      const x = d[i]!;
-      if (valid !== null && valid[i] === 0 ? nullsFirst : x === b ? !strict : descending ? x > b : x < b) out[n++] = i;
+    // Only a bound containing high units can disagree with JavaScript string order.
+    if (HIGH.test(b)) {
+      const sign = descending ? -1 : 1, limit = strict ? 0 : 1;
+      for (let i = from; i < to; i++) {
+        if (valid !== null && valid[i] === 0 ? nullsFirst : sign * cmpStrUnits(d[codes === null ? i : codes[i]!]!, b) < limit) out[n++] = i;
+      }
+    } else {
+      for (let i = from; i < to; i++) {
+        const x = d[codes === null ? i : codes[i]!]!;
+        if (valid !== null && valid[i] === 0 ? nullsFirst : descending ? (strict ? x > b : x >= b) : (strict ? x < b : x <= b)) out[n++] = i;
+      }
     }
     return n;
   }

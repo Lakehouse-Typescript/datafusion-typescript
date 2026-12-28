@@ -55,6 +55,32 @@ test('dictionary Top-K agrees with decoded text before and after caching a bound
   }
 });
 
+test('text Top-K compares bounds in UTF-8 byte order across plain and dictionary chunks', () => {
+  const words = ['', 'a', 'a\0', 'a\ud7ff', 'a\ue000', 'a\uffff', 'a𐀀', 'a😀', 'a😃', 'a😀b', 'a\u{10ffff}', 'é', '中', '😀', 'z'];
+  const dict = Vector.from(D.Utf8, words), codes = Int32Array.from(words, (_, i) => (i * 7) % words.length);
+  for (const valid of [null, Uint8Array.from(words, (_, i) => i % 4 === 1 ? 0 : 1)]) {
+    const encoded = Vector.encoded(D.Utf8, codes, dict, valid);
+    for (const key of ['2', '2 desc', '2 first', '2 desc first']) {
+      const k = keysOf(S, key)[0]!, scan = new Scanner(k, D.Utf8);
+      for (const bound of words) for (const strict of [false, true]) {
+        for (const [from, to] of [[1, 9], [0, words.length]] as const) {
+          const expected: number[] = [];
+          for (let i = from; i < to; i++) {
+            const x = encoded.get(i) as string | null;
+            if (x === null) { if (k.nullsFirst) expected.push(i); continue; }
+            const cmp = Buffer.compare(Buffer.from(x), Buffer.from(bound)) * (k.descending ? -1 : 1);
+            if (strict ? cmp < 0 : cmp <= 0) expected.push(i);
+          }
+          for (const v of [encoded, encoded.plain()]) {
+            const count = scan.scan(v, bound, strict, from, to);
+            assert.deepEqual(Array.from(scan.out.subarray(0, count)), expected, JSON.stringify({ key, bound, strict, from, to }));
+          }
+        }
+      }
+    }
+  }
+});
+
 test('a cached dictionary distinguishes positive and negative zero bounds', () => {
   const scan = new Scanner(keysOf(S, '1')[0]!, D.Float64);
   const v = Vector.encoded(D.Float64, Int32Array.of(0, 1), Vector.from(D.Float64, [-0, 0]));

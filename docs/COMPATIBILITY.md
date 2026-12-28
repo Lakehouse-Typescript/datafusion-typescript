@@ -58,6 +58,12 @@ To focus on a single file, pass its name as a pattern, for example `npm run slt 
 **Order.** Use `ORDER BY` for a defined order in either engine. This implementation preserves input order for ties. Add
 a unique tie-breaker for consistent results across engines.
 
+**Distinct pairs in a window.** Pass one expression to `COUNT(DISTINCT ...)` in each frame. Use
+`COUNT(DISTINCT struct(k, v)) OVER (ORDER BY id ROWS 2 PRECEDING)` to count unique pairs across the
+current and previous two rows. The struct keeps both fields in the comparison, including null fields.
+For multiple arguments, TypeScript reports the same unsupported-call error across frame types.
+DataFusion 56.0.0 counts only the first argument in a sliding frame.
+
 **Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
 a batch without rows too, for example above a join that finds nothing, or while it plans an `EXECUTE`, and then the query fails there.
 
@@ -76,6 +82,8 @@ which rows meet first, in both engines. NaN is one value here and sorts last. On
 negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's
 `Math` and differ from Rust's in the last digit for fewer than 1 in 500 arguments (`asin` of a `FLOAT`: 1 in 30). `var` and
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.
+Sliding variance and standard deviation combine summaries of the rows in the current frame. Results recover
+as soon as an outlier, infinity or NaN leaves the frame. The order of operations can affect the last few digits.
 
 **Files.** Each query lists the folder afresh and reads files in path order. A `COPY` or `INSERT` cleans up partial
 files on error. `EXPLAIN ANALYZE` excludes page indexes from `bytes_scanned`. Parquet lists `RLE` for every column,

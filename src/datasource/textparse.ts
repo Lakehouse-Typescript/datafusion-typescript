@@ -171,11 +171,21 @@ export class StringColumn {
     if (this.strings.length > MAX_DICT) this.clear();
     const codes = new Int32Array(n), src = asBuffer(b), first = this.strings.length;
     let { table, hashes, starts, store, strings } = this, mask = table.length - 1;
+    const input = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let saved = new DataView(store.buffer);
     for (let i = 0, at = base; i < n; i++, at += step) {
       if (valid !== null && valid[i] === 0) continue;
       const s = P[at]!, e = P[at + 1]!, len = e - s;
       let h = len;
-      if (len <= 32) for (let p = s; p < e; p++) h = Math.imul(h ^ b[p]!, 0x01000193);
+      // Up to four bytes fit in one word. For five to eight bytes the
+      // overlapping first and last words together cover the full string.
+      if (len <= 4) {
+        const bits = len === 4 ? input.getInt32(s, true) : len === 3 ? input.getUint16(s, true) | (b[s + 2]! << 16)
+          : len === 2 ? input.getUint16(s, true) : len === 1 ? b[s]! : 0;
+        h = Math.imul(bits ^ len, 0x9e3779b1);
+      } else if (len <= 8) {
+        h = Math.imul(input.getInt32(s, true), 0x9e3779b1) ^ Math.imul(input.getInt32(e - 4, true), 0x01000193);
+      } else if (len <= 32) for (let p = s; p < e; p++) h = Math.imul(h ^ b[p]!, 0x01000193);
       else { for (let p = s; p < s + 16; p++) h = Math.imul(h ^ b[p]!, 0x01000193); for (let p = e - 16; p < e; p++) h = Math.imul(h ^ b[p]!, 0x01000193); }
       h ^= h >>> 15;
       let slot = h & mask, code = 0;
@@ -185,9 +195,16 @@ export class StringColumn {
         if (hashes[code] === h) {
           const o = starts[code]!;
           if (starts[code + 1]! - o === len) {
-            let j = 0;
-            while (j < len && store[o + j] === b[s + j]) j++;
-            if (j === len) break;
+            // For a fixed length the odd multiplier and xor-shift preserve
+            // every bit of the packed word. Longer matches need a byte check.
+            if (len <= 4) break;
+            if (len <= 8) {
+              if (input.getInt32(s, true) === saved.getInt32(o, true) && input.getInt32(e - 4, true) === saved.getInt32(o + len - 4, true)) break;
+            } else {
+              let j = 0;
+              while (j < len && store[o + j] === b[s + j]) j++;
+              if (j === len) break;
+            }
           }
         }
         slot = (slot + 1) & mask;
@@ -202,7 +219,12 @@ export class StringColumn {
           starts = this.starts;
         }
         const o = starts[code]!;
-        if (o + len > store.length) { const x = new Uint8Array((o + len) * 2); x.set(store.subarray(0, o)); this.store = store = x; }
+        if (o + len > store.length) {
+          const x = new Uint8Array((o + len) * 2);
+          x.set(store.subarray(0, o));
+          this.store = store = x;
+          saved = new DataView(x.buffer);
+        }
         for (let j = 0; j < len; j++) store[o + j] = b[s + j]!;
         starts[code + 1] = o + len;
         hashes[code] = h;

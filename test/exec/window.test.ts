@@ -9,7 +9,7 @@ import { oracle, python } from '../support/oracle.ts';
 
 const TABLE = "CREATE TABLE t AS SELECT column1 AS id, column2 AS p, column3 AS o, column4 AS x, column5 AS f, column6 AS s FROM (VALUES (1, 'a', 1, 10, 1.5, 'x'), (2, 'a', 1, NULL, 2.5, 'y'), (3, 'a', 2, 30, NULL, NULL), (4, 'a', 4, 5, -1.0, 'x'), (5, 'a', 7, 20, 0.5, 'z'), (6, 'b', 3, 7, 4.0, NULL), (7, 'b', 3, 7, 4.0, 'w'), (8, 'b', NULL, 1, 2.0, 'v'), (9, NULL, 5, NULL, NULL, 'u'), (10, NULL, 2, 8, 9.5, 'x'))";
 /** Window expressions over the table, computed next to `id`. */
-const CASES: [exprs: string, rows: string][] = [
+const CASES: [exprs: string, rows: string, localRows?: string][] = [
   ['row_number() OVER (PARTITION BY p ORDER BY o, id), rank() OVER (PARTITION BY p ORDER BY o), dense_rank() OVER (PARTITION BY p ORDER BY o)', '1,1,1,1 2,2,1,1 3,3,3,2 4,4,4,3 5,5,5,4 6,1,1,1 7,2,1,1 8,3,3,2 9,2,2,2 10,1,1,1'],
   ['percent_rank() OVER (PARTITION BY p ORDER BY o), cume_dist() OVER (PARTITION BY p ORDER BY o), ntile(2) OVER (PARTITION BY p ORDER BY id)', '1,0.0,0.4,1 2,0.0,0.4,1 3,0.5,0.6,1 4,0.75,0.8,2 5,1.0,1.0,2 6,0.0,0.6666666666666666,1 7,0.0,0.6666666666666666,1 8,1.0,1.0,2 9,1.0,1.0,1 10,0.0,0.5,2'],
   ['lag(x) OVER (PARTITION BY p ORDER BY id), lead(x, 2, -1) OVER (PARTITION BY p ORDER BY id), lag(s, 1) IGNORE NULLS OVER (ORDER BY id)', '1,-,30,- 2,10,5,x 3,-,20,y 4,30,-1,y 5,5,-1,x 6,-,1,z 7,7,-1,z 8,7,-1,w 9,-,-1,v 10,-,-1,u'],
@@ -27,7 +27,9 @@ const CASES: [exprs: string, rows: string][] = [
   ['count(DISTINCT s) OVER (ORDER BY id ROWS 3 PRECEDING), count(DISTINCT x) OVER (PARTITION BY p), sum(DISTINCT x) OVER (ORDER BY id)', '1,1,4,10 2,2,4,10 3,2,4,40 4,2,4,45 5,3,4,65 6,2,2,72 7,3,2,72 8,3,2,73 9,3,1,73 10,4,1,81'],
   ["sum(x) FILTER (WHERE id % 2 = 0) OVER (ORDER BY id), count(*) FILTER (WHERE s = 'x') OVER (ORDER BY id ROWS 2 PRECEDING), max(x) FILTER (WHERE x < 20) OVER (PARTITION BY p)", '1,-,1,10 2,-,1,10 3,-,1,10 4,5,1,10 5,5,1,10 6,12,1,7 7,12,0,7 8,13,0,7 9,13,0,8 10,21,1,8'],
   ['median(f) OVER (ORDER BY id ROWS 2 PRECEDING), percentile_cont(f, 0.25) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), median(x) OVER (PARTITION BY p ORDER BY id)', '1,1.5,1.75,10.0 2,2.0,1.75,10.0 3,2.0,0.25,20.0 4,0.75,-0.25,10.0 5,-0.25,-0.25,15.0 6,0.5,0.125,7.0 7,4.0,1.625,7.0 8,4.0,3.0,7.0 9,3.0,3.0,- 10,5.75,3.875,8.0'],
-  ['var_pop(x) OVER (ORDER BY id ROWS 1 PRECEDING), stddev(x) OVER (PARTITION BY p), var_samp(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), stddev_pop(f) OVER (PARTITION BY p ORDER BY id)', '1,0.0,11.086778913041726,312.5,0.0 2,0.0,11.086778913041726,158.33333333333334,0.5 3,0.0,11.086778913041726,66.33333333333334,0.5 4,156.25,11.086778913041726,56.33333333333334,1.4719601443879744 5,56.25,11.086778913041726,12.000000000000014,1.2930100540985752 6,42.25,3.4641016151377544,18.00000000000003,0.0 7,7.105427357601002e-15,3.4641016151377544,24.50000000000003,0.0 8,9.000000000000009,3.4641016151377544,-,0.9428090415820634 9,0.0,-,-,- 10,0.0,-,-,0.0'],
+  // Subtracting moments in the reference engine and merging them here differ in the last few digits.
+  ['var_pop(x) OVER (ORDER BY id ROWS 1 PRECEDING), stddev(x) OVER (PARTITION BY p), var_samp(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), stddev_pop(f) OVER (PARTITION BY p ORDER BY id)', '1,0.0,11.086778913041726,312.5,0.0 2,0.0,11.086778913041726,158.33333333333334,0.5 3,0.0,11.086778913041726,66.33333333333334,0.5 4,156.25,11.086778913041726,56.33333333333334,1.4719601443879744 5,56.25,11.086778913041726,12.000000000000014,1.2930100540985752 6,42.25,3.4641016151377544,18.00000000000003,0.0 7,7.105427357601002e-15,3.4641016151377544,24.50000000000003,0.0 8,9.000000000000009,3.4641016151377544,-,0.9428090415820634 9,0.0,-,-,- 10,0.0,-,-,0.0',
+    '1,0.0,11.086778913041726,312.5,0.0 2,0.0,11.086778913041726,158.33333333333334,0.5 3,0.0,11.086778913041726,66.33333333333333,0.5 4,156.25,11.086778913041726,56.333333333333336,1.4719601443879744 5,56.25,11.086778913041726,12.0,1.2930100540985752 6,42.25,3.4641016151377544,18.0,0.0 7,0.0,3.4641016151377544,24.5,0.0 8,9.0,3.4641016151377544,-,0.9428090415820634 9,0.0,-,-,- 10,0.0,-,-,0.0'],
   ["array_agg(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), string_agg(s, '-') OVER (PARTITION BY p ORDER BY id), bool_or(x > 20) OVER (PARTITION BY p ORDER BY id)", '1,[1, 2],x,false 2,[1, 2, 3],x-y,false 3,[2, 3, 4],x-y,true 4,[3, 4, 5],x-y-x,true 5,[4, 5, 6],x-y-x-z,true 6,[5, 6, 7],-,false 7,[6, 7, 8],w,false 8,[7, 8, 9],w-v,false 9,[8, 9, 10],u,- 10,[9, 10],u-x,false'],
   ['corr(x, f) OVER (PARTITION BY p ORDER BY id), covar_samp(x, id) OVER (ORDER BY id ROWS 3 PRECEDING), bit_xor(x) OVER (ORDER BY id ROWS 1 PRECEDING)', '1,-,-,10 2,-,-,10 3,-,20.0,30 4,1.0,-1.7763568394002505e-15,27 5,0.43355498476206006,-5.000000000000002,17 6,-,-9.000000000000002,19 7,-,-1.1666666666666667,0 8,0.9999999999999999,-9.5,6 9,-,-3.0,1 10,-,1.8333333333333337,8'],
 ];
@@ -71,7 +73,7 @@ test('window functions and frames, whatever the batches', async () => {
   for (const settings of SETTINGS) {
     const t = new TestSession(settings);
     await t.rows(TABLE);
-    for (const [q, want] of [...CASES.map(([e, r]) => [queryOf(e), r] as const), ...QUERIES]) assert.equal(text(await t.batches(q)), want, q);
+    for (const [q, want] of [...CASES.map(([e, r, local]) => [queryOf(e), local ?? r] as const), ...QUERIES]) assert.equal(text(await t.batches(q)), want, q);
   }
 });
 test('floating sums and averages recover when non-finite values leave the frame', async () => {
@@ -92,6 +94,36 @@ test('floating sums and averages recover when non-finite values leave the frame'
       [15, 5], [15, 5], [-Infinity, -Infinity], [2, 2],
     ]);
   }
+});
+test('sliding variance and standard deviation recover as non-finite values and outliers leave', async () => {
+  const single = [0, null, 0, null], invalid = [NaN, NaN, NaN, NaN], adjacent = [0.25, 0.5, 0.5, Math.SQRT1_2];
+  for (const settings of SETTINGS) {
+    const t = new TestSession(settings);
+    assert.deepEqual(await t.rows(`SELECT var_pop(x) OVER w, var_samp(x) OVER w, stddev_pop(x) OVER w, stddev(x) OVER w
+      FROM (VALUES (1,'NaN'::double), (2,1.0), (3,2.0), (4,'Infinity'::double), (5,'-Infinity'::double),
+                   (6,2.0), (7,4.0), (8,NULL), (9,NULL), (10,1e16), (11,1.0), (12,2.0), (13,3.0)) t(i,x)
+      WINDOW w AS (ORDER BY i ROWS 1 PRECEDING) ORDER BY i`), [
+      single, invalid, adjacent, invalid, invalid, invalid, [1, 2, 1, Math.SQRT2], single, [null, null, null, null],
+      single, [2.5e31, 5e31, 5e15, Math.sqrt(5e31)], adjacent, adjacent,
+    ]);
+    assert.deepEqual(await t.rows(`SELECT var_pop(x) OVER (ORDER BY i ROWS 1 PRECEDING)
+      FROM (VALUES (1,1e308), (2,-1e308), (3,1.0), (4,2.0)) t(i,x) ORDER BY i`),
+      [[0], [Infinity], [Infinity], [0.25]]);
+    const finite = [8 / 3, Math.sqrt(8 / 3)];
+    assert.deepEqual(await t.rows(`SELECT var_pop(x) FILTER (WHERE i <> 3) OVER w, stddev_pop(x) FILTER (WHERE i <> 3) OVER w
+      FROM (VALUES (1,1,1,'Infinity'::double), (2,1,1,NULL), (3,1,2,'NaN'::double), (4,1,2,3.0),
+                   (5,1,3,5.0), (6,1,3,7.0), (7,1,4,'-Infinity'::double), (8,2,1,2.0)) t(i,p,g,x)
+      WINDOW w AS (PARTITION BY p ORDER BY g GROUPS 1 PRECEDING) ORDER BY i`), [
+      [0, 0], [0, 0], [NaN, NaN], [NaN, NaN], finite, finite, [NaN, NaN], [0, 0],
+    ]);
+  }
+});
+test('sliding count distinct counts compound keys as a single struct', async () => {
+  const t = new TestSession();
+  const query = (key: string) => t.rows(`SELECT count(DISTINCT ${key}) OVER (ORDER BY id ROWS 2 PRECEDING)
+    FROM (VALUES (1,1,5), (2,1,6), (3,2,6)) t(id,k,v) ORDER BY id`);
+  await assert.rejects(query('k, v'), /COUNT DISTINCT with multiple arguments/);
+  assert.deepEqual(await query('struct(k, v)'), [[1], [2], [3]]);
 });
 test('disjoint float frames do not carry rounding errors from previous rows', async () => {
   for (const settings of SETTINGS) {
@@ -164,6 +196,9 @@ test('large input in many partitions', async () => {
   await t.rows(`CREATE TABLE big AS SELECT value AS id, value % 1000 AS g, value % 13 AS v FROM generate_series(1, ${n})`);
   assert.deepEqual(await t.rows(`SELECT count(*), sum(r), max(r), sum(c) FROM (SELECT row_number() OVER (PARTITION BY g ORDER BY id) AS r, count(*) OVER (PARTITION BY g) AS c FROM big)`), [[n, 465000, 30, 900000]]);
   assert.deepEqual(await t.rows(`SELECT max(s), sum(b) FROM (SELECT sum(v) OVER (ORDER BY id) AS s, count(*) OVER (ORDER BY id ROWS BETWEEN 5000 PRECEDING AND CURRENT ROW) AS b FROM big)`), [[179991, (5001 * 5000) / 2 + 25000 * 5001]]);
+  // Every full frame contains 10,000 consecutive integers, with variance (n² - 1) / 12.
+  const variance = (10000 ** 2 - 1) / 12;
+  assert.deepEqual(await t.rows('SELECT min(v), max(v) FROM (SELECT id, var_pop(id) OVER (ORDER BY id ROWS 9999 PRECEDING) AS v FROM big) WHERE id >= 10000'), [[variance, variance]]);
   const all = await collect(t.engine.stream(await t.plan('SELECT id, lead(id) OVER (ORDER BY id) - id AS d FROM big')));
   assert.equal(all.reduce((s, b) => s + [...b.columns[1]!].filter((x) => x === 1).length, 0), n - 1);
 });

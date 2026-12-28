@@ -78,3 +78,9 @@ python bench/original.py queries.sql orders=orders.parquet,cities=cities.parquet
 ```
 
 Both print the best time and the CPU time of each query, and `bench/run.ts` also the memory of the process.
+
+## Text Top-K
+
+Run `node bench/topk-text.ts` to time the first 50 rows of an ordered text column. It measures the sort operator over
+262,144 rows in memory, with separate cases for ASCII, mixed Unicode and repeated empty strings. The script checks
+every result against a full sort in UTF-8 byte order and reports the median of 17 runs after seven warmups.

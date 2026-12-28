@@ -12,17 +12,19 @@ export type CmpOp = '=' | '!=' | '<' | '<=' | '>' | '>=';
 /** Orders strings by code point (UTF-8 byte order), which differs from JavaScript's `<` only around surrogates. */
 export function cmpStr(a: string, b: string): number {
   if (a === b) return 0;
-  const lt = a < b ? -1 : 1;
-  if (!HIGH.test(a) || !HIGH.test(b)) return lt;
+  if (!HIGH.test(a) || !HIGH.test(b)) return a < b ? -1 : 1;
+  return cmpStrUnits(a, b);
+}
+/** Compare from the first differing UTF-16 unit, with surrogates after the BMP. */
+export function cmpStrUnits(a: string, b: string): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     const x = a.charCodeAt(i), y = b.charCodeAt(i);
     if (x === y) continue;
-    if (x < 0xd800 || y < 0xd800) return lt;
-    const sx = x <= 0xdfff;
-    return sx === y <= 0xdfff ? lt : sx ? 1 : -1;
+    if (x >= 0xd800 && y >= 0xd800 && (x <= 0xdfff) !== (y <= 0xdfff)) return x <= 0xdfff ? 1 : -1;
+    return x < y ? -1 : 1;
   }
-  return lt;
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
 }
 export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
   const n = Math.min(a.length, b.length);
