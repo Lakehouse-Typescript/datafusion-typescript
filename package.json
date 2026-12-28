@@ -18,7 +18,9 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/datafusion-typescript.git"
   },
-  "bugs": "https://github.com/Lakehouse-Typescript/datafusion-typescript/issues",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/datafusion-typescript/issues"
+  },
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -57,6 +59,8 @@
   "files": [
     "dist",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.md",

@@ -2,11 +2,9 @@
 
 Query Parquet, CSV, JSON, Arrow and Avro files with SQL or typed DataFrames. This independent TypeScript port of [Apache DataFusion](https://datafusion.apache.org) streams results and spills to disk under a memory budget.
 
-[`datafusion-typescript` on npm](https://www.npmjs.com/package/datafusion-typescript) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
+Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package/datafusion-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
-
-Use Node.js 22.18+ and install the package.
 
 ```sh
 npm install datafusion-typescript
@@ -168,5 +166,3 @@ await ctx.close();
 [SQL types and performance](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [API](docs/API.md) · [Compatibility](docs/COMPATIBILITY.md) · [Benchmarks](docs/BENCHMARKS.md) · [Third-party licenses](THIRD_PARTY_LICENSES.md)
 
 This project is independent of the Apache Software Foundation. See the notices for Apache DataFusion, Apache Arrow Rust and sqlparser-rs.
-
-[Apache 2.0](LICENSE) · [NOTICE](NOTICE)
