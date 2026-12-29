@@ -181,6 +181,26 @@ test('finite group means and covariances survive an overflowing difference', () 
   }
 });
 
+test('floating partial states preserve low bits, specials, and counts through repeated merges', () => {
+  const x = Vector.from(D.Float64, [1e16, 1, null, 1e308, 1e308, Infinity, -Infinity, NaN, 7, -1e16, -1e308]);
+  const groups = Int32Array.of(0, 0, 1, 2, 2, 3, 3, 3, 3, 0, 2);
+  for (const sql of ['sum(x)', 'avg(x)']) {
+    const c = parse(sql, { x }, groups), partial = c.f.create(c.args), next = c.f.create(c.args), final = c.f.create(c.args);
+    feed(c, partial, 0, 9, groups, 4);
+    const first = partial.state!(4);
+    // Split a state into views with nonzero list offsets, and remap its groups.
+    for (const i of [2, 1, 0, 3]) next.merge!(first.map((v) => v.slice(i, 1)), Int32Array.of(3 - i), 4);
+    final.merge!(next.state!(4), Int32Array.of(3, 2, 1, 0), 4);
+    feed(c, final, 9, 11, groups, 4);
+    const d = sql.startsWith('avg') ? 3 : 1;
+    assert.deepEqual([...final.evaluate(4)], [1 / d, null, 1e308 / d, NaN]);
+    final.retract!([x.slice(5, 3)], groups.slice(5, 8), 4);
+    assert.deepEqual([...final.evaluate(4)], [1 / d, null, 1e308 / d, 7]);
+    final.retract!([x.slice(8, 1)], groups.slice(8, 9), 4);
+    assert.equal(final.evaluate(4).get(3), null);
+  }
+});
+
 test('two phases give the same result as one', () => {
   for (const [sql, , want] of CASES) {
     const c = parse(sql);

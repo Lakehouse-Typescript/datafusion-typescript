@@ -73,6 +73,12 @@ The default dialect uses DataFusion's equality rules and returns columns from th
 DataFusion 56.0.0 uses the left input for an unqualified full join key. Select `a.id` for that behavior
 or `COALESCE(a.id, b.id)` for a merged key in both engines.
 
+**Bounded integer windows.** For scores `120, 125, 127, NULL, NULL` sorted ascending with nulls last,
+`RANGE BETWEEN CURRENT ROW AND 10 FOLLOWING` counts `3, 2, 1, 2, 2` for both Int8 and Int64 keys.
+The numeric range stops at the last numeric key, and the two nulls form a peer group. Apache DataFusion
+56.0.0 counts `5, 4, 3, 2, 2` for Int8 when the offset overflows. Cast the scores to BIGINT in that
+engine to get the same result for this example.
+
 **Distinct pairs in a window.** Pass one expression to `COUNT(DISTINCT ...)` in each frame. Use
 `COUNT(DISTINCT struct(k, v)) OVER (ORDER BY id ROWS 2 PRECEDING)` to count unique pairs across the
 current and previous two rows. The struct keeps both fields in the comparison, including null fields.
@@ -92,8 +98,10 @@ once the column has rows.
 **Dictionaries with small keys.** `Dictionary(Int8, …)` can hold any number of different values while a query runs. DataFusion fails once
 there are more than its keys can count, 128 for `Int8`. Here, only writing them as Arrow data does.
 
-**Floating point.** `+ - * /`, `sum`, `avg` and `round` give the same bits on one partition; with several, the last digits depend on
-which rows meet first, in both engines. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
+**Floating point.** `+ - * /` and `round` give the same bits on one partition. Floating-point `sum` and `avg`
+keep the low bits of each contribution across batches, partitions and spills, then round the final result.
+For example, `sum` of `1e16, 1.0, -1e16` returns `1`. Apache DataFusion can round intermediate totals
+according to batch boundaries and input order. NaN is one value here and sorts last. On x86 processors, DataFusion's arithmetic makes
 negative NaNs, which sort first. `sin`, `exp`, `ln` and the like come from JavaScript's
 `Math` and differ from Rust's in the last digit for fewer than 1 in 500 arguments (`asin` of a `FLOAT`: 1 in 30). `var` and
 `stddev` with `DISTINCT` can differ in the last digit, because the values are added in another order.

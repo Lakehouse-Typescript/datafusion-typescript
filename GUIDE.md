@@ -22,6 +22,9 @@ once: `ctx.readCsv<Order>('orders.csv').filter((o) => o.price.gt(5)).toRows()`. 
 
 ### Value aggregates
 
+- Floating-point `sum` and `avg` keep small contributions through grouping, partition merges and disk spills.
+  For example, `SELECT sum(x), avg(x) FROM (VALUES (1e16), (1.0), (-1e16)) t(x)` returns
+  `1` and `0.3333333333333333`. Window functions use the same arithmetic.
 - `f.argMin(value, key)` and `f.argMax(value, key)` return the value at the smallest or largest key.
   Both skip pairs containing a null. The first row wins a tie. Use `.orderBy(...)` to choose a tie-breaker,
   as in `f.argMax(o.city, o.price).orderBy(o.city.asc())`. SQL uses `arg_max(city, price ORDER BY city)`.

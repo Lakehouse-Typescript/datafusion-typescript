@@ -177,7 +177,8 @@ function typeFor(g: Guess): DataType {
 /** Finds the type of a column from its values. */
 export const inferType = (values: ArrayLike<unknown> & Iterable<unknown>, name: string): DataType => {
   let g: Guess = NOTHING;
-  for (let i = 0; i < values.length; i++) g = guess(values[i], g, `Column ${quoted(name)}`);
+  const path = `Column ${quoted(name)}`;
+  for (let i = 0; i < values.length; i++) g = guess(values[i], g, path);
   return typeFor(g);
 };
 
@@ -285,30 +286,106 @@ export function encode(t: DataType, values: ArrayLike<unknown>, path: string, nu
     default: throw schemaErr(`${path} cannot be made from JavaScript values: ${typeToString(t)}`);
   }
 }
+/** Keep projected values while a producer reuses its objects and buffers. */
+function capture(v: unknown, type?: DataType): unknown {
+  if (v === null || typeof v !== 'object') return v;
+  if (v instanceof Date) return new Date(v.getTime());
+  if (v instanceof Uint8Array) return new Uint8Array(v);
+  if (v instanceof ArrayBuffer) return v.slice(0);
+  const t = type && valueType(type);
+  if (t && !('item' in t) && t.kind !== 'Struct' && t.kind !== 'Map') return v;
+  if (isArray(v)) {
+    const item = t && 'item' in t ? t.item.type : undefined, out = new Array<unknown>(v.length);
+    for (let i = 0; i < out.length; i++) out[i] = capture(v[i], item);
+    return out;
+  }
+  if (v instanceof Map || t?.kind === 'Map') {
+    const [key, value] = t?.kind === 'Map' ? (t.entries.type as StructType).fields : [], out = new Map();
+    if (v instanceof Map) for (const [k, w] of v) out.set(capture(k, key?.type), capture(w, value?.type));
+    else for (const k of Object.keys(v)) out.set(k, capture((v as Row)[k], value?.type));
+    return out;
+  }
+  const out: Row = {};
+  if (t?.kind === 'Struct') {
+    for (const f of t.fields) put(out, f.name, capture(member(v as Row, f.name), f.type));
+  } else {
+    for (const k of Object.keys(v)) put(out, k, capture((v as Row)[k]));
+  }
+  return out;
+}
+
+type Row = Record<string, unknown>;
+function member(r: Row | null | undefined, name: string, inherited = name in Object.prototype): unknown {
+  return r == null || (inherited && !Object.hasOwn(r, name)) ? null : r[name];
+}
 /** The values of one member of all rows. */
 function column(rows: ArrayLike<unknown>, name: string): unknown[] {
   const n = rows.length, out = new Array<unknown>(n), inherited = name in Object.prototype;
-  for (let i = 0; i < n; i++) { const r = rows[i] as Record<string, unknown> | null | undefined; out[i] = r === null || r === undefined || (inherited && !Object.hasOwn(r, name)) ? null : r[name]; }
+  for (let i = 0; i < n; i++) out[i] = member(rows[i] as Row, name, inherited);
   return out;
 }
 const CHUNK = 8192;
 const chunked = (n: number, make: (from: number, to: number) => RecordBatch): RecordBatch[] => Array.from({ length: Math.ceil(n / CHUNK) }, (_, i) => make(i * CHUNK, Math.min(n, (i + 1) * CHUNK)));
 
+/** Collect projected rows directly into one bounded set of columns. Counts rows even for COUNT(*). */
+export function rowBuffer(schema: Schema, batchSize: number) {
+  const columns = schema.fields.map(({ name, type, nullable }) => ({
+    name, type, nullable, inherited: name in Object.prototype, path: `Column ${quoted(name)}`, values: [] as unknown[],
+  }));
+  let length = 0;
+  return {
+    capacity: Math.min(CHUNK, batchSize),
+    get length() { return length; },
+    push(row: object): void {
+      for (const c of columns) c.values.push(capture(member(row as Row, c.name, c.inherited), c.type));
+      length++;
+    },
+    take(): RecordBatch {
+      const vectors = columns.map((c) => encode(c.type, c.values, c.path, c.nullable));
+      const batch = new RecordBatch(schema, vectors, length);
+      for (const c of columns) c.values.length = 0;
+      length = 0;
+      return batch;
+    },
+  };
+}
+
 /** Makes batches of rows given as objects. Without a schema, the columns are all names in any row, with the types their values have. */
 export function rowsToBatches(rows: readonly object[], schema: Schema | null): { readonly schema: Schema; readonly batches: RecordBatch[] } {
-  let s = schema;
-  if (s === null) {
-    const names = new Set<string>();
-    let last: readonly string[] = [];
-    for (const r of rows) {
-      if (r === null || typeof r !== 'object' || Array.isArray(r)) throw schemaErr(`Rows must be objects, but one is ${r === null ? 'null' : Array.isArray(r) ? 'an array' : `a ${typeof r}`}`);
-      const keys = Object.keys(r);
-      if (keys.length !== last.length || keys.some((k, i) => k !== last[i])) { for (const k of keys) names.add(k); last = keys; }
-    }
-    s = new Schema([...names].map((n) => new Field(n, inferType(column(rows, n), n))));
+  if (schema !== null) {
+    const buffer = rowBuffer(schema, CHUNK);
+    return { schema, batches: chunked(rows.length, (from, to) => {
+      for (let i = from; i < to; i++) buffer.push(rows[i]!);
+      return buffer.take();
+    }) };
   }
-  const { fields } = s, at = s;
-  return { schema: s, batches: chunked(rows.length, (from, to) => { const part = rows.slice(from, to); return new RecordBatch(at, fields.map((f) => encode(f.type, column(part, f.name), `Column ${quoted(f.name)}`, f.nullable)), to - from); }) };
+  // An indexed getter can refill the same row for every slot. Read all its fields before advancing.
+  const n = rows.length, columns = new Map<string, unknown[]>();
+  let last: string[] = [], targets: unknown[][] = [];
+  for (let i = 0; i < n; i++) {
+    const r = rows[i] as Row;
+    if (r === null || typeof r !== 'object' || Array.isArray(r)) throw schemaErr(`Rows must be objects, but one is ${r === null ? 'null' : Array.isArray(r) ? 'an array' : `a ${typeof r}`}`);
+    const keys = Object.keys(r);
+    if (keys.length !== last.length || keys.some((k, j) => k !== last[j])) {
+      targets = keys.map((name) => {
+        let values = columns.get(name);
+        if (!values) columns.set(name, values = new Array<unknown>(n));
+        return values;
+      });
+      last = keys;
+    }
+    for (let j = 0; j < keys.length; j++) targets[j]![i] = capture(r[keys[j]!]);
+  }
+  // Infer across batch boundaries. Release each staged column as soon as it is encoded.
+  const parts = Array.from({ length: Math.ceil(n / CHUNK) }, (): Vector[] => []);
+  const fields = Array.from(columns, ([name, values]) => {
+    const type = inferType(values, name), path = `Column ${quoted(name)}`;
+    parts.forEach((part, i) => part.push(encode(type, parts.length === 1 ? values : values.slice(i * CHUNK, (i + 1) * CHUNK), path)));
+    columns.delete(name);
+    return new Field(name, type);
+  });
+  const s = new Schema(fields);
+  return { schema: s, batches: parts.map((part, i) => new RecordBatch(s, part, Math.min(CHUNK, n - i * CHUNK))) };
 }
 
 /** Arrays that already are what a column holds. */
@@ -329,11 +406,14 @@ function wrapped(v: ArrayLike<unknown>): Vector | null {
 export type ColumnValues = ArrayLike<unknown> & Iterable<unknown>;
 /** Makes batches of columns given as arrays. */
 export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>, schema: Schema | null): { readonly schema: Schema; readonly batches: RecordBatch[] } {
-  const names = schema?.names() ?? Object.keys(columns), n = names.length === 0 ? 0 : columns[names[0]!]?.length ?? 0;
+  const names = schema?.names() ?? Object.keys(columns);
+  let n = 0;
   const vectors = names.map((name, i) => {
     const values = columns[name];
     if (values === undefined || !Object.hasOwn(columns, name)) throw schemaErr(`Column ${quoted(name)} is missing`);
-    if (values.length !== n) throw schemaErr(`Column ${quoted(name)} has ${values.length} values, but ${quoted(names[0]!)} has ${n}`);
+    const size = values.length;
+    if (i === 0) n = size;
+    if (size !== n) throw schemaErr(`Column ${quoted(name)} has ${size} values, but ${quoted(names[0]!)} has ${n}`);
     const f = schema?.fields[i];
     if (f) {
       // Use the same validation and decimal rounding as ordinary arrays.
@@ -344,7 +424,9 @@ export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>
     }
     const own = wrapped(values);
     if (own !== null) return f === undefined ? own : castVector(own, f.type);
-    return encode(f?.type ?? inferType(values, name), values, `Column ${quoted(name)}`, f?.nullable ?? true);
+    const cells = new Array<unknown>(size);
+    for (let j = 0; j < size; j++) cells[j] = capture(values[j], f?.type);
+    return encode(f?.type ?? inferType(cells, name), cells, `Column ${quoted(name)}`, f?.nullable ?? true);
   });
   const s = schema ?? new Schema(names.map((name, i) => new Field(name, vectors[i]!.type))), whole = new RecordBatch(s, vectors, n);
   return { schema: s, batches: chunked(n, (from, to) => whole.slice(from, to - from)) };

@@ -56,7 +56,10 @@ function singleDistinct(p: Aggregate, { count, sum }: Rollup): readonly Aggregat
     calls.push(e);
     if (e.distinct) for (const a of e.args) keys.add(exprKey(a));
     else if (sum !== undefined && e.func === count) counts = true;
-    else if (e.func.name !== 'sum' && !COMBINES.has(e.func.name.toLowerCase())) return null;
+    else if (e.func.name === 'sum') {
+      // A SQL subtotal would round the expansion before the outer sum.
+      if (typeOf(e, p.input.schema).kind === 'Float64') return null;
+    } else if (!COMBINES.has(e.func.name.toLowerCase())) return null;
   }
   return keys.size !== 1 || (counts && !calls.some((e) => e.distinct && slowDistinct(e, p, count))) ? null : calls;
 }

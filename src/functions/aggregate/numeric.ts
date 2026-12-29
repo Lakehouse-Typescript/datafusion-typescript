@@ -1,5 +1,5 @@
 /* count, sum and avg. Ported from Apache DataFusion (Apache-2.0). */
-import { DataType as D, type DataType, type DecimalType, DECIMAL_MAX, Field, isDecimal, isFloat, isInteger, typeToString } from '../../arrow/datatype.ts';
+import { DataType as D, type DataType, type DecimalType, DECIMAL_MAX, Field, isDecimal, isInteger, typeToString } from '../../arrow/datatype.ts';
 import { Scalar, Vector, type Raw, type WideData } from '../../arrow/vector.ts';
 import { decimalLimit } from '../../arrow/arith.ts';
 import { AggregateExpr } from '../../logical/expr.ts';
@@ -9,7 +9,8 @@ import { execErr, notImpl } from '../../util/errors.ts';
 import { MAX_SAFE, norm, pow10 } from '../../util/num.ts';
 import { cls, perKey } from '../../util/specialize.ts';
 import { IntervalValue } from '../../util/time.ts';
-import { allValid, counts, doc, doubles, fit, whereNonZero } from './state.ts';
+import { FloatSum } from './float-sum.ts';
+import { allValid, counts, doc, fit, whereNonZero } from './state.ts';
 
 const NONE = new Float64Array(0);
 
@@ -55,55 +56,92 @@ export const count: AggregateFunction = {
 
 // ---------------------------------------------------------------------------------------------------------------- sum
 
-const addF64 = perKey((d: ArrayLike<number>, valid: Uint8Array | null, groups: Int32Array, n: number, one: boolean, by: number, sum: Float64Array, cnt: Float64Array): void => {
-  if (one) {
-    let s = sum[0]!, c = 0;
-    if (valid === null) { if (by === 1) for (let i = 0; i < n; i++) s += d[i]!; else for (let i = 0; i < n; i++) s -= d[i]!; c = n; }
-    else for (let i = 0; i < n; i++) if (valid[i] === 1) { s += by * d[i]!; c++; }
-    sum[0] = s;
-    cnt[0]! += by * c;
-  } else if (valid === null) for (let i = 0; i < n; i++) { const g = groups[i]!; sum[g]! += by * d[i]!; cnt[g]! += by; }
-  else for (let i = 0; i < n; i++) if (valid[i] === 1) { const g = groups[i]!; sum[g]! += by * d[i]!; cnt[g]! += by; }
-});
-/** The sum of a batch added up in the order of Arrow's kernel: in four interleaved sums, or two if there are nulls. */
-function batchSum(d: ArrayLike<number>, valid: Uint8Array | null, n: number): number {
-  let a = 0, b = 0, c = 0, e = 0, i = 0;
-  if (valid !== null) {
-    for (; i < n; i++) if (valid[i] === 1) if ((i & 1) === 0) a += d[i]!; else b += d[i]!;
-    return a + b;
+/** A group keeps a single double until an addition rounds or encounters a
+ * non-finite value. NaN in the dense array marks a group with an expansion. */
+class FloatAggregate implements Accumulator {
+  readonly kind: 'sum' | 'avg';
+  private total = NONE;
+  private cnt = NONE;
+  private readonly expanded = new Map<number, FloatSum>();
+  private slots = 0;
+  constructor(kind: 'sum' | 'avg') { this.kind = kind; }
+  private resize(n: number): void { this.total = fit(this.total, n); this.cnt = fit(this.cnt, n); }
+  private expand(g: number): FloatSum {
+    let sum = this.expanded.get(g);
+    if (!sum) {
+      sum = new FloatSum();
+      sum.add(this.total[g]!);
+      this.total[g] = NaN;
+      this.expanded.set(g, sum);
+      this.slots += sum.stateSize;
+    }
+    return sum;
   }
-  for (const end = n - (n & 3); i < end; i += 4) { a += d[i]!; b += d[i + 1]!; c += d[i + 2]!; e += d[i + 3]!; }
-  if (i < n) a += d[i]!;
-  if (i + 1 < n) b += d[i + 1]!;
-  if (i + 2 < n) c += d[i + 2]!;
-  return a + c + (b + e);
-}
-/** Sums and counts of doubles. Without GROUP BY every batch is summed on its own first, which rounds differently. */
-class Doubles {
-  private readonly grouped: boolean;
-  sum = NONE;
-  cnt = NONE;
-  constructor(grouped: boolean) { this.grouped = grouped; }
-  resize(n: number): void { this.sum = fit(this.sum, n); this.cnt = fit(this.cnt, n); }
-  /** Adds or, with `by` = -1, takes away values. Their number goes to `cnt`. */
-  add(v: Vector, groups: Int32Array, numGroups: number, by: number, cnt: Float64Array | null = null): void {
-    const p = v.plain(), d = p.data as Float64Array, valid = p.nullCount === 0 ? null : p.validity;
-    this.resize(numGroups);
-    cnt ??= this.cnt;
-    if (this.grouped || numGroups !== 1) { addF64(cls(d))(d, valid, groups, p.length, numGroups === 1, by, this.sum, cnt); return; }
-    this.sum[0]! += by * batchSum(d, valid, p.length);
-    cnt[0]! += by * (p.length - p.nullCount);
+  private add(g: number, value: number, by: 1 | -1): void {
+    const a = this.total[g]!, b = by * value, next = a + b;
+    // FastTwoSum recovers the smaller operand exactly iff the sum was exact.
+    if (Number.isFinite(next) && (Math.abs(a) >= Math.abs(b) ? next - a === b : next - b === a)) {
+      this.total[g] = next;
+      return;
+    }
+    const sum = this.expand(g), before = sum.stateSize;
+    sum.add(value, by);
+    this.slots += sum.stateSize - before;
   }
-}
-class SumFloat implements Accumulator {
-  private readonly of: Doubles;
-  constructor(grouped: boolean) { this.of = new Doubles(grouped); }
-  update(args: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(args[0]!, groups, numGroups, 1); }
-  retract(args: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(args[0]!, groups, numGroups, -1); }
-  merge(state: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(state[0]!, groups, numGroups, 1); }
-  evaluate(numGroups: number): Vector { const { of } = this; of.resize(numGroups); return doubles(of.sum, numGroups).withValidity(whereNonZero(of.cnt, numGroups)); }
-  state(numGroups: number): Vector[] { return [this.evaluate(numGroups)]; }
-  byteSize(): number { return this.of.sum.byteLength; }
+  private apply(v: Vector, groups: Int32Array, n: number, by: 1 | -1): void {
+    this.resize(n);
+    const p = v.plain(), data = p.data as Float64Array, valid = p.validity;
+    for (let i = 0; i < p.length; i++) {
+      if (valid !== null && !valid[i]) continue;
+      const g = n === 1 ? 0 : groups[i]!;
+      this.cnt[g]! += by;
+      this.add(g, data[i]!, by);
+    }
+  }
+  update(args: readonly Vector[], groups: Int32Array, n: number): void { this.apply(args[0]!, groups, n, 1); }
+  retract(args: readonly Vector[], groups: Int32Array, n: number): void { this.apply(args[0]!, groups, n, -1); }
+  evaluate(n: number): Vector {
+    this.resize(n);
+    const out = this.total.slice(0, n);
+    for (let g = 0; g < n; g++) {
+      if (!this.cnt[g]) continue;
+      const divisor = this.kind === 'avg' ? this.cnt[g]! : 1;
+      out[g] = Number.isNaN(out[g]) ? this.expanded.get(g)!.value(divisor) : out[g]! / divisor;
+    }
+    return new Vector(D.Float64, n, out, whereNonZero(this.cnt, n));
+  }
+  state(n: number): Vector[] {
+    this.resize(n);
+    const offsets = new Int32Array(n + 1), valid = whereNonZero(this.cnt, n);
+    for (let g = 0; g < n; g++) {
+      const width = this.cnt[g] === 0 ? 0 : Number.isNaN(this.total[g]) ? this.expanded.get(g)!.stateSize : 1;
+      offsets[g + 1] = offsets[g]! + width;
+    }
+    const data = new Float64Array(offsets[n]!);
+    for (let g = 0; g < n; g++) {
+      if (!this.cnt[g]) continue;
+      if (Number.isNaN(this.total[g])) this.expanded.get(g)!.write(data, offsets[g]!);
+      else data[offsets[g]!] = this.total[g]!;
+    }
+    const values = new Vector(D.Float64, data.length, data);
+    return [counts(this.cnt, n), Vector.list(D.List(D.Float64), offsets, values, valid)];
+  }
+  merge([count, sums]: readonly Vector[], groups: Int32Array, n: number): void {
+    this.resize(n);
+    const c = count!.plain(), lists = sums!.plain(), offsets = lists.offsets!, data = lists.children[0]!.plain().data as Float64Array;
+    for (let i = 0; i < lists.length; i++) {
+      if (lists.isNull(i)) continue;
+      const g = n === 1 ? 0 : groups[i]!, at = offsets[i]!, end = offsets[i + 1]!;
+      this.cnt[g]! += Number(c.get(i));
+      if (end === at + 1) this.add(g, data[at]!, 1);
+      else {
+        const sum = this.expand(g), before = sum.stateSize;
+        sum.merge(data, at, end);
+        this.slots += sum.stateSize - before;
+      }
+    }
+  }
+  byteSize(): number { return this.total.byteLength + this.cnt.byteLength + 8 * this.slots + 80 * this.expanded.size; }
 }
 
 /** Adds rows from `from` on until a sum would no longer be exact, and returns the row it stopped at. */
@@ -267,52 +305,28 @@ export const sum: AggregateFunction = {
   },
   create(a) {
     const t = a.returnField.type;
-    if (t.kind === 'Float64') return new SumFloat(a.grouped === true);
+    if (t.kind === 'Float64') return new FloatAggregate('sum');
     if (t.kind === 'Interval') return new SumInterval(t);
     if (isDecimal(t) || t.kind === 'Int64' || t.kind === 'UInt64' || t.kind === 'Duration') return new SumWide(t);
     throw notImpl(`Sum not supported for ${a.returnField.name}: ${typeToString(t)}`);
   },
-  stateTypes: (a) => [a.returnField.type],
-  /** `sum(x + 1)` is `sum(x) + 1 * count(x)`. */
+  stateTypes: (a) => a.returnField.type.kind === 'Float64' ? [D.UInt64, D.List(D.Float64)] : [a.returnField.type],
+  /** For integers, `sum(x + 1)` is `sum(x) + 1 * count(x)`. Each float addition rounds separately. */
   splitConstant(e, arg, op, constant) {
     const t = constant.value.type;
-    return op !== '+' || !(isInteger(t) || isFloat(t)) ? null : e.with({ args: [arg] }).add(constant.mul(new AggregateExpr(count, [arg]).cast(t)));
+    return op !== '+' || !isInteger(t) ? null : e.with({ args: [arg] }).add(constant.mul(new AggregateExpr(count, [arg]).cast(t)));
   },
   doc: doc('General', 'Returns the sum of all values in the specified column.', 'sum(expression)'),
 };
 
 // ---------------------------------------------------------------------------------------------------------------- avg
 
-class AvgFloat implements Accumulator {
-  private readonly of: Doubles;
-  private spare = NONE;
-  constructor(grouped: boolean) { this.of = new Doubles(grouped); }
-  update(args: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(args[0]!, groups, numGroups, 1); }
-  retract(args: readonly Vector[], groups: Int32Array, numGroups: number): void { this.of.add(args[0]!, groups, numGroups, -1); }
-  evaluate(numGroups: number): Vector {
-    this.of.resize(numGroups);
-    const out = new Float64Array(numGroups), { sum: s, cnt: c } = this.of;
-    for (let i = 0; i < numGroups; i++) out[i] = c[i] === 0 ? 0 : s[i]! / c[i]!;
-    return new Vector(D.Float64, numGroups, out, whereNonZero(c, numGroups));
-  }
-  state(numGroups: number): Vector[] {
-    this.of.resize(numGroups);
-    const { sum, cnt } = this.of, valid = whereNonZero(cnt, numGroups);
-    return [counts(cnt, numGroups).withValidity(valid), doubles(sum, numGroups).withValidity(valid)];
-  }
-  merge([c, s]: readonly Vector[], groups: Int32Array, numGroups: number): void {
-    this.of.add(s!, groups, numGroups, 1, (this.spare = fit(this.spare, numGroups)));
-    addDoubles(c!.plain().data as Float64Array, c!.validBytes(), groups, c!.length, this.of.cnt);
-  }
-  byteSize(): number { return this.of.sum.byteLength * 2; }
-}
-
 /** Dialects may delegate only some types to a built-in. Keep any custom window methods intact. */
 export function floatSumKind(acc: Accumulator): 'sum' | 'avg' | null {
   const proto = Object.getPrototypeOf(acc);
-  if (proto !== SumFloat.prototype && proto !== AvgFloat.prototype) return null;
+  if (proto !== FloatAggregate.prototype) return null;
   if (acc.update !== proto.update || acc.retract !== proto.retract || acc.evaluate !== proto.evaluate) return null;
-  return proto === SumFloat.prototype ? 'sum' : 'avg';
+  return (acc as FloatAggregate).kind;
 }
 
 /** The type decimals are summed in: thirteen digits more than the input, for up to 10^13 rows. */
@@ -382,8 +396,8 @@ export const avg: AggregateFunction = {
     const t = a.argTypes[0]!, r = a.returnField.type;
     if (t.kind === 'Null') { const types = `(${typeToString(t)} --> ${typeToString(r)})`; throw a.grouped === true && !a.distinct ? notImpl(`AvgGroupsAccumulator for ${types}`) : execErr(`AvgAccumulator for ${types}`); }
     if (a.distinct && t.kind === 'Duration') throw execErr(`AVG(DISTINCT) for (${typeToString(t)} --> ${typeToString(r)}) not supported`);
-    return r.kind === 'Float64' ? new AvgFloat(a.grouped === true) : new AvgWide(t, r);
+    return r.kind === 'Float64' ? new FloatAggregate('avg') : new AvgWide(t, r);
   },
-  stateTypes: (a: AggregateArgs) => [D.UInt64, a.returnField.type.kind === 'Float64' ? D.Float64 : avgSumType(a.argTypes[0]!)],
+  stateTypes: (a: AggregateArgs) => [D.UInt64, a.returnField.type.kind === 'Float64' ? D.List(D.Float64) : avgSumType(a.argTypes[0]!)],
   doc: doc('General', 'Returns the average of numeric values in the specified column.', 'avg(expression)'),
 };

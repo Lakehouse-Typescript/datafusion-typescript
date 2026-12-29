@@ -54,7 +54,7 @@ class Stored {
 /** Types under which distinct values are kept: those of the arguments, or of the sums they go into. */
 function distinctTypes(fn: AggregateFunction, a: AggregateArgs): DataType[] {
   if (fn === sum) return [a.returnField.type];
-  if (fn === avg) return [fn.stateTypes!(a)[1]!];
+  if (fn === avg) return [a.returnField.type.kind === 'Float64' ? D.Float64 : fn.stateTypes!(a)[1]!];
   return varying(a).map((i) => (fn === count ? valueType(a.argTypes[i]!) : a.argTypes[i]!));
 }
 /** Percentiles tell their fraction next to the values. */

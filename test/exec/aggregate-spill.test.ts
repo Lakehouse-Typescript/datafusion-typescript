@@ -51,6 +51,16 @@ test('spilled value aggregates preserve tie-breakers and exact counts', async ()
   assert.deepEqual(await limited(settings, sql), expected);
   assert.match((await limited(settings, `EXPLAIN ANALYZE ${sql}`)).join(' '), /spill_count=[1-9]/);
 });
+test('spilled floating sums keep the small addend until large terms cancel', async () => {
+  // Each group sees 1e16 and 1 together. The opposite term arrives after the spill.
+  const sql = `SELECT h, sum(x), avg(x) FROM (
+    SELECT CASE WHEN value < 10006 THEN value / 2 ELSE value - 10006 END AS h,
+      CASE WHEN value >= 10006 THEN -1e16 WHEN value % 2 = 0 THEN 1e16 ELSE 1.0 END AS x
+    FROM generate_series(0, 15008)) t GROUP BY h`;
+  const settings = { 'execution.target_partitions': 2, 'execution.batch_size': 100, 'runtime.memory_limit': '1200K', 'runtime.max_spill_merge_fan_in': 2 };
+  assert.deepEqual(await limited(settings, sql), sorted(Array.from({ length: 5003 }, (_, i) => [i, 1, 1 / 3])));
+  assert.match((await limited(settings, `EXPLAIN ANALYZE ${sql}`)).join(' '), /spill_count=[1-9]/);
+});
 test('each kind of step writes rows to disk or passes them on early', async () => {
   const of = async (settings: Settings, sql: string): Promise<string> => { const t = new TestSession({ 'runtime.temp_directory': folder, 'execution.batch_size': 128, ...settings }), r = await t.rows(`EXPLAIN ANALYZE ${sql}`); assert.equal(t.state.memory.reserved, 0); return String(r[0]![1]); };
   for (const [settings, sql, want] of [

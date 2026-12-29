@@ -16,7 +16,7 @@ abstract class Source extends ExecutionPlan {
   withChildren(): ExecutionPlan { return this; }
 }
 /** One partition of a `StreamingTableExec`. */
-export interface PartitionStream { readonly schema: Schema; open(ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> }
+export interface PartitionStream { readonly schema: Schema; open(ctx: TaskContext, fetch?: number | null): AsyncGenerator<RecordBatch, void, undefined> }
 /** What is known about the rows of a `StreamingTableExec`. */
 export interface StreamingOptions {
   readonly projection?: readonly number[] | null;
@@ -75,7 +75,7 @@ export class StreamingTableExec extends Source {
   protected run(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> { return limited(this.projected(partition, ctx), 0, this.fetch); }
   private async *projected(partition: number, ctx: TaskContext): AsyncGenerator<RecordBatch, void, undefined> {
     const { projection } = this;
-    for await (const b of this.partitions[partition]!.open(ctx)) yield projection === null ? b : b.project(projection);
+    for await (const b of this.partitions[partition]!.open(ctx, this.fetch)) yield projection === null ? b : b.project(projection);
   }
 }
 

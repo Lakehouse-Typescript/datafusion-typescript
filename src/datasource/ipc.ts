@@ -1,7 +1,7 @@
 /* Arrow IPC streams and files (https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc). */
 import { isAscii, isUtf8 } from 'node:buffer';
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { DataType as D, Field, NO_META, Schema, UNITS, typeToString, type DataType, type IntervalUnit, type Metadata, type UnionType } from '../arrow/datatype.ts';
+import { DataType as D, Field, NO_META, Schema, UNITS, isFloat, typeToString, type DataType, type IntervalUnit, type Metadata, type UnionType } from '../arrow/datatype.ts';
 import { NO_DATA, Vector, allocBig, concat, isBig, storageOf, take, type NumData } from '../arrow/vector.ts';
 import { RecordBatch } from '../arrow/batch.ts';
 import { f16FromBits, f16ToBits } from '../util/num.ts';
@@ -741,6 +741,9 @@ function wideBytes(v: Vector, width: number): Uint8Array {
 /** What has been written of one dictionary. */
 interface DictState { last: Vector | null; size: number; codes: Map<unknown, number> | null; keys: Int32Array | null }
 
+// Map merges the two signs of zero. A floating dictionary preserves them on the wire.
+const MINUS_ZERO = Symbol('IPC negative zero');
+
 class BodyWriter {
   readonly nodes: number[] = [];
   readonly buffers: number[] = [];
@@ -926,7 +929,8 @@ export class IpcWriter {
     this.push(bytes);
   }
   private push(b: Uint8Array): void { this.out.push(b); this.written += b.length; }
-  private flush(): Uint8Array { const b = joinBytes(this.out); this.out = []; return b; }
+  /** @internal A streaming consumer can take the schema before the first batch is ready. */
+  flush(): Uint8Array { const b = joinBytes(this.out); this.out = []; return b; }
 
   /** Compresses a buffer as asked, with its size in front. */
   pack(raw: Uint8Array): Uint8Array {
@@ -952,10 +956,18 @@ export class IpcWriter {
     else {
       keys = new Int32Array(dict.length);
       if (simple) {
-        if (s.codes === null) { s.codes = new Map(); for (let i = 0; i < s.last!.length; i++) if (!s.codes.has(s.last!.get(i))) s.codes.set(s.last!.get(i), i); }
+        const floating = isFloat(layout.type);
+        const codeKey = (x: unknown): unknown => floating && Object.is(x, -0) ? MINUS_ZERO : x;
+        if (s.codes === null) {
+          s.codes = new Map();
+          for (let i = 0; i < s.last!.length; i++) {
+            const x = codeKey(s.last!.get(i));
+            if (!s.codes.has(x)) s.codes.set(x, i);
+          }
+        }
         const add: number[] = [];
         for (let i = 0; i < keys.length; i++) {
-          const x = dict.get(i);
+          const x = codeKey(dict.get(i));
           let c = s.codes.get(x);
           if (c === undefined) { c = s.size + add.length; add.push(i); s.codes.set(x, c); }
           keys[i] = c;
@@ -979,7 +991,8 @@ export class IpcWriter {
     let header = fb.table([0, i64(rows)], [1, ref(nodes)], [2, ref(buffers)], [3, ref(codec)], [4, ref(variadic)]);
     if (kind === HEADER_DICTIONARY) header = fb.table([0, i64(dictId)], [1, ref(header)], [2, i8(delta ? 1 : 0)]);
     const meta = frame(fb.finish(fb.table([0, i16(V5)], [1, i8(kind)], [3, i64(w.size)], [2, ref(header)])), this.alignment);
-    (kind === HEADER_BATCH ? this.blocks : this.dictBlocks).push(this.written, meta.length, w.size);
+    // Only files need block offsets for a footer. A stream can run indefinitely.
+    if (this.file) (kind === HEADER_BATCH ? this.blocks : this.dictBlocks).push(this.written, meta.length, w.size);
     this.push(meta);
     for (const p of w.parts) this.push(p);
   }

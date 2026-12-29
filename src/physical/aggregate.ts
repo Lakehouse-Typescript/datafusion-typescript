@@ -213,6 +213,7 @@ export class AggregateFunctionExpr {
     const ordered = this.func.orderSensitive === true && this.orderBy.length > 0;
     if (ordered) { const list = this.func === builtIn('string_agg') ? 'array_agg' : this.func.name; return [new Field(of(list), types[0]!, list !== 'nth_value'), new Field(of(`${list}_orderings`), types[1]!, false)]; }
     let names = t.state ?? types.map((_, i) => (types.length === 1 ? 'value' : `value_${i}`));
+    if (this.func === builtIn('sum') && this.returnField.type.kind === 'Float64') names = ['count', 'sum'];
     if (t.anyOrder === true) names = [names[0]!, ...this.orderNames.map((_, i) => `ordering_${i}`), names[1]!];
     if (names[0] === 'hll_registers' && types[0]!.kind !== 'Binary') names = [this.func.name];
     if (types[0]!.kind === 'Null' && t.required !== undefined) return [new Field(of(this.func.name), types[0]!, true)];
@@ -290,7 +291,8 @@ function boundFrom(e: AggregateFunctionExpr, s: Statistics, which: 'min' | 'max'
 }
 function sumFrom(e: AggregateFunctionExpr, s: Statistics): Scalar | null {
   const arg = e.args[0]!, to = e.returnField.type, inner = arg.kind === 'cast' ? arg.expr : arg;
-  if (e.distinct || e.args.length !== 1) return null;
+  // A scalar statistic may already have rounded a sum of partition totals.
+  if (e.distinct || e.args.length !== 1 || to.kind === 'Float64') return null;
   const sum = toSumType(statisticsOfColumn(inner, s)?.sum ?? null);
   if (sum === null || !sum.exact || sum.value.isNull) return null;
   if (arg.kind === 'cast') return typeEquals(arg.to, to) && typeEquals(sum.value.type, to) ? sum.value : null;

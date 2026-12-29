@@ -204,16 +204,21 @@ class RangeFrames extends Frames {
     let ready = n, at = rows.continues(from) ? Math.max(before, 0) : from, part = -1, stop = n;
     for (let i = from; i < n; i++) {
       if (i > from && partStart[i] === i) at = i;
-      const limit = partEnd[i]!;
+      const limit = partEnd[i]!, overflow = over !== null && over[i - from] === 1;
       if (valid !== null && valid[i] === 0) at = isEnd ? peerEnd[i]! : Math.max(at, peerStart[i]!);
-      else if (over !== null && over[i - from] === 1) { if (!preceding) at = limit; }
       else {
         if (valid !== null && nullsBefore) while (at < limit && valid[at] === 0) at++;
         if (part !== limit) { part = limit; stop = valid === null || nullsBefore ? limit : firstNull(valid, i, limit); }
-        at = skip.rows(i - from, at, stop, isEnd);
+        // A finite offset past the key type still ends at the edge of the non-null keys.
+        if (overflow) { if (!preceding) at = stop; }
+        else at = skip.rows(i - from, at, stop, isEnd);
       }
       out[i] = at;
-      if (at === n && ready === n && rows.closed < n && limit === n && !(skip.seen !== null && skip.seen(i - from))) ready = i;
+      if (at === n && ready === n && rows.closed < n && limit === n) {
+        // A key in another partition can pass the current value but never an overflowing target.
+        const passed = overflow ? !nullsBefore && next?.isNull(0) : skip.seen?.(i - from);
+        if (!passed) ready = i;
+      }
     }
     return ready;
   }

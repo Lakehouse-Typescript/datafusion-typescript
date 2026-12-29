@@ -61,6 +61,34 @@ for (const settings of WAYS) {
     for (const [q, want] of RESULTS) assert.equal(await t.batches(q).then(text, (e: Error) => e.message), want, q);
   });
 }
+test('floating sums and means agree across groups, windows, and batch boundaries', async () => {
+  for (const settings of [WAYS[0]!, WAYS[2]!, WAYS[4]!]) {
+    const t = new TestSession(settings);
+    const source = `(VALUES (1,1e16),(2,1e308),(1,1.0),(2,1e308),(1,-1e16),(2,-1e308),
+      (3,NULL),(4,1e308),(4,1e308),(5,'Infinity'::double),(5,'-Infinity'::double),
+      (6,'-Infinity'::double),(6,1.0),(7,'NaN'::double),(8,5e-324),(8,5e-324)) t(g,x)`;
+    const expected = [[1, 1, 1 / 3], [2, 1e308, 1e308 / 3], [3, null, null], [4, Infinity, 1e308],
+      [5, NaN, NaN], [6, -Infinity, -Infinity], [7, NaN, NaN], [8, 1e-323, 5e-324]];
+    assert.deepEqual(await t.rows(`SELECT g, sum(x), avg(x) FROM ${source} GROUP BY g ORDER BY g`), expected);
+    assert.deepEqual(await t.rows(`SELECT DISTINCT g, sum(x) OVER (PARTITION BY g), avg(x) OVER (PARTITION BY g) FROM ${source} ORDER BY g`), expected);
+    assert.deepEqual(await t.rows(`SELECT sum(x), avg(x) FROM ${source} WHERE g = 1`), [[1, 1 / 3]]);
+    assert.deepEqual(await t.rows(`SELECT sum(x), avg(x) FROM ${source} WHERE g = 4`), [[Infinity, 1e308]]);
+    assert.deepEqual(await t.rows(`SELECT sum(x), avg(x) FROM ${source} WHERE false`), [[null, null]]);
+  }
+});
+test('float aggregation keeps row and final rounding in their original positions', async () => {
+  const t = new TestSession({ 'execution.target_partitions': 3, 'execution.batch_size': 1 });
+  const rows = '(VALUES (1,1e16),(1,1.0),(2,-1e16),(3,1.0),(4,NULL)) t(k,x)';
+  assert.deepEqual(await t.rows(`SELECT count(DISTINCT k), sum(x) FROM ${rows}`), [[4, 2]]);
+  assert.deepEqual(await t.rows(`SELECT sum(DISTINCT x), avg(DISTINCT x), sum(x), avg(x) FROM ${rows}`), [[1, 1 / 3, 2, 0.5]]);
+  assert.deepEqual(await t.rows(`SELECT sum(x + 1.0), sum(x + 2.0) FROM ${rows} WHERE abs(x) > 1`), [[0, 4]]);
+  // 0.1 + 0.2 is exactly halfway between two doubles. The tiny negative term decides the tie.
+  const tie = '(VALUES (1,0.1),(2,0.2),(3,-1e-100),(4,1125899906842624.0),(5,-1125899906842624.0)) t(i,x)';
+  assert.deepEqual(await t.rows(`SELECT sum(x) FROM ${tie}`), [[0.3]]);
+  assert.deepEqual(await t.rows(`SELECT sum(x) OVER (ORDER BY i) FROM ${tie} ORDER BY i DESC LIMIT 1`), [[0.3]]);
+  assert.deepEqual(await t.rows('SELECT sum(x) FROM (SELECT 1e16 AS x UNION ALL SELECT 1.0 UNION ALL SELECT -1e16) s'), [[1]]);
+});
+
 test('the expected results are those of the real engine', { skip: python === '' }, () => {
   oracle([TABLE, ...RESULTS.map(([q]) => q)]).slice(1).forEach((r, i) => { assert.equal(oracleText(r), RESULTS[i]![1], RESULTS[i]![0]); });
 });

@@ -120,6 +120,7 @@ Await it for the `DataFrame`.
 - **`df.first(options?)`** Runs the query and gives the first row, or undefined if there is none.
 - **`df.toColumns(options?)`** Runs the query and gives the values of every column.
 - **`df.collect(options?)`** Runs the query and gives all rows in Arrow batches.
+- **`df.arrowStream(options?)`** Gives Arrow IPC stream bytes. The schema comes first, then each batch with its dictionaries, then the end marker. Leaving the loop stops the query.
 - **`df.toArrow(options?)`** Runs the query and gives the rows in Arrow's own format, for other programs and libraries: a stream, or a file with `{ format: 'file' }`.
 - **`df.count(options?)`** Runs the query and gives the number of rows.
 - **`df.toText(limit?, options?)`** Runs the query and gives the first rows as a table of text.

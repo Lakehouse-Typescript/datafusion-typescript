@@ -1,6 +1,6 @@
-# DataFusion TypeScript — SQL and typed DataFrames for Node.js
+# DataFusion TypeScript
 
-Query Parquet, CSV, JSON, Arrow and Avro files with SQL or typed DataFrames. This independent TypeScript port of [Apache DataFusion](https://datafusion.apache.org) streams results and spills to disk under a memory budget.
+Query Parquet, CSV, JSON, Arrow and Avro files with SQL or typed DataFrames in Node.js. This independent TypeScript port of [Apache DataFusion](https://datafusion.apache.org) streams results as they’re ready. With a memory limit set, sorts, joins and aggregations can use temporary files.
 
 Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package/datafusion-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
@@ -10,9 +10,7 @@ Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package
 npm install datafusion-typescript
 ```
 
-Save the example as `orders.mts` and run `node orders.mts`. The DataFrame
-keeps orders above 10, giving Paris 20.50 and Oslo 12. The SQL query uses
-all Paris orders, so the running total advances from 20.50 to 27.75.
+Save this as `orders.mts` and run `node orders.mts`. The same three orders feed two reports. A DataFrame groups sales by city, and a SQL query tracks the running total for Paris.
 
 ```ts
 import { SessionContext, f } from 'datafusion-typescript';
@@ -38,14 +36,19 @@ const city = 'Paris';
 await ctx.sql`SELECT day, sum(price) OVER (ORDER BY day) AS so_far FROM orders WHERE city = ${city}`.show();
 ```
 
-TypeScript checks column names and comparisons at compile time. The SQL query binds `city` as a parameter. Use [the guide](docs/GUIDE.md) to try joins, file scans and custom expressions.
+The Paris totals differ because the two reports use different filters.
+
+- The DataFrame keeps orders above `10`. That leaves `20.5` for Paris and `12` for Oslo.
+- The SQL query includes both Paris orders. The `7.25` order takes the running total from `20.5` to `27.75`.
+
+TypeScript checks column names and comparisons at compile time. The SQL query binds `city` as a parameter. [The guide](docs/GUIDE.md) walks through joins, file scans and custom expressions.
 
 <details>
 <summary>More runnable examples for files, DataFrames, Arrow and worker threads</summary>
 
 ### Files
 
-Run in a fresh directory with a `data` subdirectory. The example writes Parquet and CSV files there.
+Start in a fresh directory and create a `data` folder. The query writes 1,000 rows to Parquet, copies the rows with IDs 1–100 to CSV and counts three distinct names.
 
 ```ts
 import { DataType, SessionContext } from 'datafusion-typescript';
@@ -62,6 +65,8 @@ console.log(await ctx.sql('SELECT count(DISTINCT name) AS names FROM first').fir
 ```
 
 ### DataFrames
+
+Join people to their scores, total the points for each person and rank them within each team. The left join keeps Bo in the result with zero points.
 
 ```ts
 import { SessionContext, f, when } from 'datafusion-typescript';
@@ -85,6 +90,8 @@ console.log(await table.toText());
 
 ### Stream rows
 
+Read rows until the sum passes one million, then stop the query. The second query counts rows with a 60-second timeout.
+
 ```ts
 import { SessionContext } from 'datafusion-typescript';
 
@@ -103,6 +110,8 @@ console.log(count);
 
 ### Values
 
+Round two prices to two decimal places and read them back from Arrow as exact decimal strings.
+
 ```ts
 import { DataType, SessionContext } from 'datafusion-typescript';
 
@@ -118,6 +127,8 @@ await ctx.close();
 ```
 
 ### Your own functions and tables
+
+Register a function for initials, an aggregate for multiplication and a table that supplies its rows from code.
 
 ```ts
 import { DataType, SessionContext, defineTable, udaf, udf } from 'datafusion-typescript';
@@ -137,6 +148,8 @@ console.log(await ctx.sql('SELECT product(factor) AS p, min(initials(name)) AS f
 
 ### Settings, memory and errors
 
+Set a time zone and memory budget. Try a misspelled column to see how the `SCHEMA` diagnostic suggests the correct name.
+
 ```ts
 import { DataFusionError, SessionContext } from 'datafusion-typescript';
 
@@ -151,6 +164,8 @@ try {
 ```
 
 ### Threads
+
+Use four workers to count the 100 pairs in a cross join. Call `ctx.close()` to release the workers.
 
 ```ts
 import { SessionContext } from 'datafusion-typescript';

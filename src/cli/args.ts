@@ -44,7 +44,7 @@ const OPTIONS: readonly Option[] = [
 ];
 export function usage(program = 'datafusion'): string {
   const names = OPTIONS.map((o) => `  ${o.short === undefined ? '    ' : `-${o.short}, `}--${o.long}${o.value === undefined ? '' : ` <${o.value}>${o.many ? '...' : ''}`}`), width = Math.max(...names.map((n) => n.length));
-  return `SQL on CSV, JSON, Parquet, Arrow and Avro files.\n\nUsage: ${program} [OPTIONS]\n\nWithout -c or -f it reads statements from the terminal or from standard input.\n\nOptions:\n${names.map((n, i) => `${n.padEnd(width)}  ${OPTIONS[i]!.help}`).join('\n')}\n`;
+  return `SQL on CSV, JSON, Parquet, Arrow and Avro files.\n\nUsage: ${program} [OPTIONS]\n\nWithout -c or -f it reads statements from the terminal or from standard input.\n\nOptions:\n${names.map((n, i) => `${n.padEnd(width)}  ${OPTIONS[i]!.help}`).join('\n')}\n\nExample:\n  ${program} -q --format json -c "SELECT 1 AS id"\n`;
 }
 
 const UNITS: Readonly<Record<string, number>> = { '': 0, b: 0, k: 1, kb: 1, m: 2, mb: 2, g: 3, gb: 3, t: 4, tb: 4 };

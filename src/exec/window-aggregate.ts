@@ -16,7 +16,7 @@ import { SortedNumbers } from '../util/sorted-numbers.ts';
 import { cmpStr, cmpTotal } from '../arrow/compare.ts';
 import { numbersOf } from './topk.ts';
 import type { AggregateWindow } from './window-expr.ts';
-import { WindowSum } from './window-sum.ts';
+import { FloatSum } from '../functions/aggregate/float-sum.ts';
 
 /** Bounds of the frames of some rows, all within one partition. Entry 0 belongs to row `base`. */
 interface Bounds { readonly start: Int32Array; readonly end: Int32Array; readonly base: number }
@@ -66,25 +66,19 @@ class MovingFloatSum extends Moving {
   private readonly average: boolean;
   private d: Float64Array = new Float64Array(0);
   private valid: Uint8Array | null = null;
-  private readonly sum = new WindowSum();
+  private readonly sum = new FloatSum();
   private count = 0;
-  private nans = 0;
-  private positiveInfs = 0;
-  private negativeInfs = 0;
   private out = new Float64Array(0);
   private present: Uint8Array | null = null;
   constructor(average: boolean) { super(); this.average = average; }
-  protected clear(): void { this.sum.clear(); this.count = this.nans = this.positiveInfs = this.negativeInfs = 0; }
+  protected clear(): void { this.sum.clear(); this.count = 0; }
   protected load([v]: readonly Vector[], n: number): void {
     this.d = v!.data as Float64Array; this.valid = v!.validBytes();
     this.out = new Float64Array(n); this.present = null;
   }
   private update(x: number, by: 1 | -1): void {
     this.count += by;
-    if (Number.isFinite(x)) this.sum.add(x * by);
-    else if (Number.isNaN(x)) this.nans += by;
-    else if (x === Infinity) this.positiveInfs += by;
-    else this.negativeInfs += by;
+    this.sum.add(x, by);
   }
   run({ start, end, base }: Bounds, from: number, to: number): void {
     const { d, valid, out } = this;
@@ -98,8 +92,7 @@ class MovingFloatSum extends Moving {
         this.present ??= new Uint8Array(out.length).fill(1);
         this.present[i - base] = 0;
       } else {
-        out[i - base] = this.nans || (this.positiveInfs && this.negativeInfs) ? NaN
-          : this.positiveInfs ? Infinity : this.negativeInfs ? -Infinity : this.sum.value(this.average ? this.count : 1);
+        out[i - base] = this.sum.value(this.average ? this.count : 1);
       }
     }
     this.from = s; this.to = e;

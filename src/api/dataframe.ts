@@ -439,11 +439,27 @@ export class DataFrame<T extends object = Row> {
   }
   /** Runs the query and gives all rows in Arrow batches. */
   async collect(options: RunOptions = {}): Promise<RecordBatch[]> { const out: RecordBatch[] = []; for await (const b of this.batches(options)) if (b.numRows > 0) out.push(b); return out; }
+  private async *arrowChunks(format: 'stream' | 'file', options: RunOptions): AsyncGenerator<Uint8Array, void, undefined> {
+    const signal = this.signal(options);
+    signal.throwIfAborted();
+    const writer = new IpcWriter(this.schema, { format });
+    if (format === 'stream') {
+      yield writer.flush();
+      signal.throwIfAborted();
+    }
+    for await (const batch of this.batches(options)) {
+      signal.throwIfAborted();
+      if (batch.numRows > 0) yield writer.encode(batch);
+    }
+    signal.throwIfAborted();
+    yield writer.finish();
+  }
+  /** Gives Arrow IPC stream bytes. The schema comes first, then each batch with its dictionaries, then the end marker. Leaving the loop stops the query. */
+  arrowStream(options: RunOptions = {}): AsyncGenerator<Uint8Array, void, undefined> { return this.arrowChunks('stream', options); }
   /** Runs the query and gives the rows in Arrow's own format, for other programs and libraries: a stream, or a file with `{ format: 'file' }`. */
   async toArrow(options: RunOptions & { readonly format?: 'stream' | 'file' | undefined } = {}): Promise<Uint8Array> {
-    const w = new IpcWriter(this.schema, { format: options.format ?? 'stream', compression: 'uncompressed', alignment: 64 }), parts: Uint8Array[] = [];
-    for await (const b of this.batches(options)) if (b.numRows > 0) parts.push(w.encode(b));
-    parts.push(w.finish());
+    const parts: Uint8Array[] = [];
+    for await (const chunk of this.arrowChunks(options.format ?? 'stream', options)) parts.push(chunk);
     return Buffer.concat(parts);
   }
   /** Runs the query and gives the number of rows. */

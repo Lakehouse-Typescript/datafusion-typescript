@@ -1,6 +1,7 @@
 /* Queries whose tables still have to be found. */
 import type { RecordBatch } from '../arrow/batch.ts';
 import type { Typed } from '../arrow/datatype.ts';
+import { unlessAborted } from '../util/turns.ts';
 import type { Added, AsOfOptions, Chosen, Columns, CrossOptions, DataFrame, Either, ExplainOptions, Grouped, Joined, JoinedByName, JoinedOn, JoinKind, JoinOn, JoinOptions, JoinResult, ListName, Name, NeedsSuffix, Other, Renamed, RowIn, RunOptions, Selected, Selection, SortKeys, Unnested, WithoutNulls } from './dataframe.ts';
 import { type Expr, type SortExpr, inspect } from './expr.ts';
 import type { ArrowWriteOptions, CsvWriteOptions, JsonWriteOptions, ParquetWriteOptions } from './files.ts';
@@ -95,6 +96,14 @@ export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> 
   async toColumns<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> { return (await this.get()).toColumns(options); }
   /** Runs the query and gives all rows in Arrow batches. */
   async collect(options?: RunOptions): Promise<RecordBatch[]> { return (await this.get()).collect(options); }
+  /** Gives Arrow IPC stream bytes, starting with the schema. Leaving the loop stops the query. */
+  async *arrowStream(options?: RunOptions): AsyncGenerator<Uint8Array, void, undefined> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    // Other readers can still use the same plan after this reader leaves.
+    const plan = this.get();
+    yield* (await (signal ? unlessAborted(plan, signal) : plan)).arrowStream(options);
+  }
   /** Runs the query and gives the rows in Arrow's own format. */
   async toArrow(options?: RunOptions & { readonly format?: 'stream' | 'file' | undefined }): Promise<Uint8Array> { return (await this.get()).toArrow(options); }
   /** Runs the query and gives the number of rows. */

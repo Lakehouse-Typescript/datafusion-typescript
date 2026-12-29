@@ -389,6 +389,13 @@ const ctx = new SessionContext();
 console.log(await ctx.fromTable(tickets).filter((t) => t.id.gt(1)).select('id').toRows()); // [ { id: 2 }, { id: 3 } ]
 ```
 
+The engine captures the requested fields of each row before asking for the next one. A scan can refill the same
+row object, date, list, map or byte buffer on each yield. For a page of rows, keep its values stable until the scan
+resumes. Arrow record batches pass through directly, so keep their buffers stable for the query.
+
+A numeric `limit` includes any offset. The engine stops after that many rows, even partway through a page.
+When a filter still needs checking, `limit` is `null` and the engine applies the filter before counting matches.
+
 Rows move in batches of several thousand. A slow scan flushes available rows after 5 ms. Later operators such as filters
 can continue to gather rows. For a continuous stream, set `unbounded: true` so every stage forwards available rows
 immediately.
@@ -412,6 +419,23 @@ console.log(vectorOf(DataType.Date32, [new Date('2026-01-02')]).get(0)); // 2045
 const bytes = await df.toArrow();
 console.log((await ctx.fromArrow(bytes)).schema.names()); // [ 'x', 'name' ]
 ```
+
+Use `arrowStream()` on a query or a frame to send Arrow IPC bytes as batches arrive. The first chunk contains
+just the framed schema. Asking for the next chunk starts the scan. Each batch travels with its dictionary updates,
+and a final chunk marks the end, even for an empty result. Concatenating the chunks gives the same bytes as
+`toArrow()` for the same batches.
+
+```ts
+import { SessionContext } from 'datafusion-typescript';
+
+const ctx = new SessionContext();
+const rows = ctx.sql('SELECT 1 AS id UNION ALL SELECT 2 AS id');
+const copy = await ctx.fromArrow(rows.arrowStream());
+console.log(await copy.count()); // 2
+```
+
+For a network response, await each write in a `for await` loop over `rows.arrowStream({ signal })`.
+Breaking out of the loop closes the query. Aborting the signal also stops a pending read.
 
 ## Files without a session
 
