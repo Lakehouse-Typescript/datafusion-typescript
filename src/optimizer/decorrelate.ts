@@ -2,7 +2,7 @@
 import { type DataType, isFloat, isList } from '../arrow/datatype.ts';
 import { Scalar } from '../arrow/vector.ts';
 import { aggregate, alias, compareColumns, filter, project } from '../logical/builder.ts';
-import { AliasExpr, CaseExpr, ColumnExpr, type Expr, LiteralExpr, type OuterRefExpr, andAll, columnsOf, conjuncts, exprEquals, exprKey, isVolatile, literal, mapUp, unalias, walk } from '../logical/expr.ts';
+import { AliasExpr, CaseExpr, ColumnExpr, type Expr, LiteralExpr, type OuterRefExpr, type SubqueryPlan, andAll, columnsOf, conjuncts, exprEquals, exprKey, isVolatile, literal, mapUp, unalias, walk } from '../logical/expr.ts';
 import { type Aggregate, EmptyRelation, type Filter, GROUPING_ID, type LogicalPlan, MaterializedCte, type Projection, type Unnest, Window, mapInputs, recompute } from '../logical/plan.ts';
 import { type DFSchema, TableRef } from '../logical/schema.ts';
 import { typeOf } from '../logical/types.ts';
@@ -15,6 +15,14 @@ import { hasOuterRef, offers, preservedInputs, replaceColumns, stripOuterRefs } 
 export const UNMATCHED = '__always_true';
 /** Values that output columns have when no row reaches the aggregate below them. */
 export type EmptyValues = ReadonlyMap<string, Expr>;
+
+/** A global aggregate returns one row even without a match. HAVING, grouping and limits can remove that row. */
+export function singleAggregateValue(query: SubqueryPlan): boolean {
+  let p = query.plan;
+  if (query.outerRefs.length === 0 || p.schema.length !== 1) return false;
+  while (p.kind === 'projection' || p.kind === 'subqueryAlias') p = p.input;
+  return p.kind === 'aggregate' && p.group.length === 0;
+}
 
 /** Columns without duplicates, listed in a fixed order. */
 export class ColumnSet {
@@ -49,6 +57,15 @@ export const mentionsOuter = (p: LogicalPlan): boolean => p.expressions().some(h
 const holdsOuter = (p: LogicalPlan): boolean => p.kind !== 'subquery' && (mentionsOuter(p) || p.inputs().some(holdsOuter));
 const correlatedFilterColumns = (p: LogicalPlan): ColumnExpr[] => (p.kind === 'subquery' ? [] : [
   ...(p.kind === 'filter' ? columnsOf(conjuncts(p.predicate).filter(hasOuterRef)) : []), ...p.inputs().flatMap(correlatedFilterColumns)]);
+
+/** A scalar output is read by position. Free its alias if lifting a correlation key would introduce the same name. */
+export function withoutKeyCollision(query: SubqueryPlan): SubqueryPlan {
+  const p = query.plan;
+  if (p.kind !== 'projection' || !singleAggregateValue(query)) return query;
+  const output = p.exprs[0]!;
+  if (output.kind !== 'alias' || !correlatedFilterColumns(p.input).some((c) => c.name === output.name)) return query;
+  return query.withPlan(project(p.input, [output.expr]));
+}
 
 function holdsFloat(t: DataType): boolean {
   if (isList(t)) return holdsFloat(t.item.type);

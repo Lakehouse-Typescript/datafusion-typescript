@@ -1,9 +1,25 @@
-import { testRule } from '../support/optimize.ts';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { planAfter, sessionWith, testRule } from '../support/optimize.ts';
 
 const TABLES = [
   'CREATE TABLE t (a BIGINT, b BIGINT, c VARCHAR)', 'CREATE TABLE u (a BIGINT, b BIGINT, c VARCHAR)', 'CREATE TABLE v (a BIGINT, b BIGINT, d DOUBLE)',
   'CREATE TABLE n (a BIGINT NOT NULL, b BIGINT NOT NULL)', 'CREATE TABLE m (a BIGINT NOT NULL, b BIGINT NOT NULL)',
 ];
+
+test('lifting an outer expression requires one deterministic aggregate row', async () => {
+  const state = await sessionWith(TABLES);
+  for (const inner of [
+    't.a + count(*) FROM u WHERE u.b = t.b GROUP BY u.b',
+    't.a + count(*) FROM u WHERE u.b = t.b HAVING count(*) > 0',
+    't.a + count(*) + sum(u.a) FROM u WHERE u.b = t.b',
+    'sum(u.a + t.a) FROM u WHERE u.b = t.b',
+    't.a + count(*) + random() FROM u WHERE u.b = t.b',
+  ]) {
+    const sql = `SELECT (SELECT ${inner}) AS v FROM t`;
+    assert.equal(await planAfter(state, 'scalar_subquery_to_join', sql), '(same)', sql);
+  }
+});
 
 testRule('decorrelate_predicate_subquery', TABLES, `
 select a from t where a in (select a from u)

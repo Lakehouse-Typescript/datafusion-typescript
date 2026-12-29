@@ -1,6 +1,6 @@
 // Ported from Apache DataFusion's physical-expr/aggregate.rs (Apache-2.0).
 /* A call of an aggregate function within a physical plan. */
-import { type DataType, Field, type Metadata, type Schema, isUnsigned, typeEquals } from '../arrow/datatype.ts';
+import { type DataType, Field, type Metadata, type Schema, typeEquals } from '../arrow/datatype.ts';
 import { cast } from '../arrow/cast.ts';
 import { Scalar, Vector } from '../arrow/vector.ts';
 import { aggregateFunctions } from '../functions/aggregate/index.ts';
@@ -39,7 +39,8 @@ const regression = ['count', 'mean_x', 'mean_y', 'm2_x', 'm2_y', 'algo_const'], 
 const edge = (name: string, reverse?: string): Traits => ({ reverse, state: [name, `${name}_is_set`], anyOrder: true });
 const TRAITS: Readonly<Record<string, Traits>> = {
   count: { order: 'insensitive', reverse: 'same', state: ['count'], required: 1, distinct: ['count distinct', false], trend: () => 'rises', fromStatistics: countFrom },
-  sum: { order: 'insensitive', reverse: 'same', state: ['sum'], distinct: ['sum distinct', false], trend: (t) => (isUnsigned(t) ? 'rises' : null), fromStatistics: sumFrom },
+  // Even unsigned sums can wrap at the result type's upper bound.
+  sum: { order: 'insensitive', reverse: 'same', state: ['sum'], distinct: ['sum distinct', false], fromStatistics: sumFrom },
   avg: { order: 'insensitive', reverse: 'same', state: ['count', 'sum'], distinct: ['avg distinct', false] },
   min: { order: 'insensitive', reverse: 'same', trend: () => 'falls', fromStatistics: (e, s) => boundFrom(e, s, 'min') },
   max: { order: 'insensitive', reverse: 'same', trend: () => 'rises', fromStatistics: (e, s) => boundFrom(e, s, 'max') },
@@ -189,8 +190,9 @@ export class AggregateFunctionExpr {
   get descending(): boolean | null { return this.func === builtIn('max') ? true : this.func === builtIn('min') ? false : null; }
   /** The order in which results of growing windows come out, for the result at column `index`. */
   resultOrdering(index: number): PhysicalSortKey | null {
-    const t = this.traits.trend?.(this.returnField.type) ?? null;
-    return t === null ? null : new PhysicalSortKey(new Column(this.name, index), t === 'falls', false);
+    const t = this.trend;
+    // Empty and all-null prefixes precede the first non-null result.
+    return t === null ? null : new PhysicalSortKey(new Column(this.name, index), t === 'falls', true);
   }
   /** Whether the result only rises (or falls) as rows are added. */
   get trend(): 'rises' | 'falls' | null { return this.traits.trend?.(this.returnField.type) ?? null; }

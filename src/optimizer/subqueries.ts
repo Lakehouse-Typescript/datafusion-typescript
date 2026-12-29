@@ -1,15 +1,15 @@
 // Ported from Apache DataFusion's decorrelate_predicate_subquery.rs and scalar_subquery_to_join.rs (Apache-2.0).
 import { Scalar } from '../arrow/vector.ts';
-import { alias as aliased, columnsIn, filter, joinOn, project } from '../logical/builder.ts';
-import { AliasExpr, BinaryExpr, CaseExpr, ColumnExpr, ExistsExpr, type Expr, InSubqueryExpr, SubqueryPlan, UnaryExpr, andAll, columnsOf, conjuncts, exprEquals, exprKey, literal, mapUp, some } from '../logical/expr.ts';
+import { alias as aliased, columnAt, columnsIn, filter, joinOn, project } from '../logical/builder.ts';
+import { AliasExpr, BinaryExpr, CaseExpr, ColumnExpr, ExistsExpr, type Expr, InSubqueryExpr, SubqueryPlan, UnaryExpr, andAll, columnsOf, conjuncts, exprEquals, exprKey, literal, mapUp, some, unalias } from '../logical/expr.ts';
 import { Filter, type Join, type LogicalPlan, mapPlanExprs, mapSubqueries, planDown, subqueriesOf, withSubquery } from '../logical/plan.ts';
 import { type DFSchema, TableRef } from '../logical/schema.ts';
 import { nullableOf, outputColumn, tupleValues } from '../logical/types.ts';
 import { notImpl, planErr } from '../util/errors.ts';
-import { type EmptyValues, PullUp, UNMATCHED, outerRefsOf } from './decorrelate.ts';
+import { type EmptyValues, PullUp, UNMATCHED, outerRefsOf, singleAggregateValue } from './decorrelate.ts';
 import type { OptimizeContext, OptimizerRule } from './rule.ts';
 import { Coercer } from './type-coercion.ts';
-import { firstMatch, hasOuterRef, isColumnOrNull, replaceColumns, splitJoinKeys, stripOuterRefs } from './utils.ts';
+import { firstMatch, hasOuterRef, isColumnOrNull, isRepeatable, offers, replaceColumns, splitJoinKeys, stripOuterRefs } from './utils.ts';
 
 const TRUE = literal(true), FALSE = literal(false);
 /** The column an expression becomes in a query named `alias`. */
@@ -216,18 +216,32 @@ class Predicates {
 export const decorrelatePredicateSubquery: OptimizerRule = { name: 'decorrelate_predicate_subquery', order: 'topDown', rewrite: (p, ctx) => new Predicates(ctx).node(p) };
 
 // ---- scalar subqueries ----
-type ScalarQuery = Extract<Expr, { kind: 'scalarSubquery' }>;
+type ScalarQuery = Extract<Expr, { kind: 'scalarSubquery' | 'inSubquery' }>;
+/** Evaluate outer-row arithmetic after restoring the aggregate's empty-input value, once per outer row. */
+function scalarOutput(plan: LogicalPlan, alias: TableRef, outer: DFSchema): { plan: LogicalPlan; value: Expr } {
+  const original = { plan, value: columnUnder(requireOutput(plan), alias) };
+  if (plan.kind !== 'projection' || plan.exprs.length !== 1 || plan.input.kind !== 'aggregate' ||
+      plan.input.group.length !== 0 || plan.input.aggs.length !== 1) return original;
+  const expr = unalias(plan.exprs[0]!), agg = plan.input.aggs[0]!;
+  if (!hasOuterRef(expr) || !isRepeatable(expr) || hasOuterRef(agg) || !isRepeatable(agg) ||
+      some(expr, (x) => x.kind === 'outerRef' && !offers(outer, x.column))) return original;
+  const result = columnAt(plan.input.schema, 0), inputs = columnsOf(expr);
+  if (inputs.length !== 1 || !exprEquals(inputs[0]!, result)) return original;
+  const joined = columnUnder(result, alias);
+  const value = mapUp(expr, (x) => x.kind === 'outerRef' ? x.column : x.kind === 'column' ? joined : x);
+  return { plan: project(plan.input, [result]), value };
+}
 /** Joins each scalar subquery to the plan and puts the joined column in its place in the expressions. Null when one cannot be taken apart. */
-function joinScalars(p: LogicalPlan, exprs: readonly Expr[], wanted: (e: ScalarQuery) => boolean, ctx: OptimizeContext): [LogicalPlan, Expr[]] | null {
-  const found: { query: ScalarQuery; alias: string; at: number }[] = [];
+function joinScalars(p: LogicalPlan, exprs: readonly Expr[], wanted: (e: Expr) => e is ScalarQuery, ctx: OptimizeContext): [LogicalPlan, Expr[]] | null {
+  const found: { query: LogicalPlan; alias: string; at: number }[] = [];
   const out = exprs.map((e, at) => mapUp(e, (x) => {
-    if (x.kind !== 'scalarSubquery' || !wanted(x)) return x;
-    const output = requireOutput(x.subquery.plan), alias = ctx.alias('__scalar_sq');
-    found.push({ query: x, alias, at });
-    return columnUnder(output, new TableRef(alias));
+    if (!wanted(x)) return x;
+    const alias = ctx.alias('__scalar_sq'), { plan, value } = scalarOutput(x.subquery.plan, new TableRef(alias), p.schema);
+    found.push({ query: plan, alias, at });
+    return x.kind === 'inSubquery' ? new BinaryExpr(x.expr, x.negated ? '!=' : '=', value) : value;
   }));
   for (const { query, alias, at } of found) {
-    const up = new PullUp(ctx, { trackEmpty: true }), plan = up.run(query.subquery.plan);
+    const up = new PullUp(ctx, { trackEmpty: true }), plan = up.run(query);
     if (!up.possible) return null;
     p = joinOn(p, aliased(plan, alias), 'Left', up.joinFilter(alias) ?? TRUE);
     out[at] = replaceColumns(out[at]!, valuesWithoutMatch(up, plan, new TableRef(alias), p.schema, ctx));
@@ -250,9 +264,12 @@ export const scalarSubqueryToJoin: OptimizerRule = {
   name: 'scalar_subquery_to_join', order: 'topDown',
   rewrite(p, ctx) {
     if (p.kind !== 'filter' && p.kind !== 'projection') return p;
-    const keepOthers = ctx.config.bool('optimizer.enable_physical_uncorrelated_scalar_subquery'), wanted = (e: ScalarQuery): boolean => !keepOthers || e.subquery.outerRefs.length > 0;
+    const keepOthers = ctx.config.bool('optimizer.enable_physical_uncorrelated_scalar_subquery');
+    // IN can reach this rule when a semi or mark join would lose the aggregate row for an empty input.
+    const wanted = (e: Expr): e is ScalarQuery => e.kind === 'inSubquery' ? singleAggregateValue(e.subquery)
+      : e.kind === 'scalarSubquery' && (!keepOthers || e.subquery.outerRefs.length > 0);
     const before = p.expressions();
-    if (!before.some((e) => some(e, (x) => x.kind === 'scalarSubquery' && wanted(x)))) return p;
+    if (!before.some((e) => some(e, wanted))) return p;
     const r = joinScalars(p.input, before, wanted, ctx);
     if (r === null) return p;
     const [plan, after] = r;

@@ -5,7 +5,7 @@ import type { Scalar } from '../arrow/vector.ts';
 import type { WindowArgs, WindowEvaluator, WindowFunction } from '../functions/types.ts';
 import { type Bound, WindowFrame } from '../logical/expr.ts';
 import { AggregateFunctionExpr } from '../physical/aggregate.ts';
-import { EquivalenceProperties, type Ordering, type OrderingRequirements, type SortRequirement, ordering, requirement } from '../physical/equivalence.ts';
+import { EquivalenceProperties, type Ordering, type OrderingRequirements, type SortRequirement, requirement } from '../physical/equivalence.ts';
 import { Column, type PhysicalExpr, PhysicalSortKey } from '../physical/expr.ts';
 
 export const isUnbounded = (b: Bound): boolean => b.kind !== 'current' && b.value.isNull;
@@ -105,43 +105,25 @@ export function windowRequirements(partitionBy: readonly PhysicalExpr[], orderBy
 
 const ascLast = (e: PhysicalExpr): PhysicalSortKey => new PhysicalSortKey(e, false, false), descFirst = (e: PhysicalExpr): PhysicalSortKey => new PhysicalSortKey(e, true, true);
 const allWays = (e: PhysicalExpr): PhysicalSortKey[] => [ascLast(e), new PhysicalSortKey(e, false, true), new PhysicalSortKey(e, true, false), descFirst(e)];
-/** Extends an order with each expression in turn, one of the given ways. Stops at the first that is not ordered. */
-function orderFollowing(exprs: readonly PhysicalExpr[], ways: (e: PhysicalExpr) => PhysicalSortKey[], eq: EquivalenceProperties): PhysicalSortKey[] {
-  const out: PhysicalSortKey[] = [];
-  for (const e of exprs) {
-    const k = ways(e).find((w) => eq.satisfies(ordering([...out, w])!));
-    if (k === undefined) break;
-    out.push(k);
-  }
-  return out;
-}
-function addWithinPartitions(eq: EquivalenceProperties, partitionBy: readonly PhysicalExpr[], key: PhysicalSortKey): void {
-  const { ordering: o } = eq.longestPermutation(partitionBy);
-  if (o.length === partitionBy.length) eq.addOrdering([...o, key]);
-}
-/** What moving frames tell about the order of a result that only rises or falls as rows are added. */
-function addSlidingOrder(eq: EquivalenceProperties, call: AggregateWindow, trend: 'rises' | 'falls', result: Column, partitions: Ordering): void {
-  const single = call.partitionBy.length === 0;
-  if (isUnbounded(call.frame.end)) { eq.addOrdering([...partitions, new PhysicalSortKey(result, trend === 'rises', true)]); return; }
-  if (!isCausal(call.frame)) return;
-  const { args } = call, sorted = orderFollowing(args, allWays, eq);
-  if (args.length === 0 || sorted.length !== args.length) return;
-  const asc = !sorted[0]!.descending;
-  if (trend === 'rises' ? asc || single : !asc || single) eq.addOrdering([new PhysicalSortKey(result, trend === 'falls', false)]);
-}
+
 /** Orders and constants of the output: those of the input, and what the window functions add to them. */
 export function windowEquivalence(schema: Schema, input: EquivalenceProperties, calls: readonly WindowCallExpr[]): EquivalenceProperties {
   const eq = new EquivalenceProperties(schema), first = schema.fields.length - calls.length;
   eq.extend(input);
   for (const [i, call] of calls.entries()) {
     const { partitionBy } = call, result = new Column(call.name, first + i);
-    const partitions = orderFollowing(partitionBy, (e) => [ascLast(e), descFirst(e)], eq);
-    if (partitions.length < partitionBy.length) return eq;
-    if (call instanceof FunctionWindow) { if (call.func.rises === true) addWithinPartitions(eq, partitionBy, ascLast(result)); }
-    else if (!call.grows) { const { trend } = call.aggregate; if (trend !== null) addSlidingOrder(eq, call, trend, result, partitions); }
-    else if (!isUnbounded(call.frame.end)) { const k = call.aggregate.resultOrdering(first + i); if (k !== null) addWithinPartitions(eq, partitionBy, k); }
-    else if (partitionBy.length === 0) eq.addConstants([{ expr: result, constant: 'perPartition' }]);
-    else eq.addOrderings(allWays(result).map((k) => [...partitions, k]));
+    const { ordering: partitions } = input.longestPermutation(partitionBy);
+    if (partitions.length < partitionBy.length) continue;
+    if (call instanceof FunctionWindow) {
+      if (call.func.rises === true) eq.addOrdering([...partitions, ascLast(result)]);
+    } else if (call.constant) {
+      if (partitionBy.length === 0) eq.addConstants([{ expr: result, constant: 'perPartition' }]);
+      else eq.addOrderings(allWays(result).map((k) => [...partitions, k]));
+    } else if (call.grows || isUnbounded(call.frame.end)) {
+      // A suffix shrinks in reverse prefix order. A bounded frame can lose rows as it gains others.
+      const key = call.aggregate.resultOrdering(first + i);
+      if (key !== null) eq.addOrdering([...partitions, call.grows ? key : key.reversed()]);
+    }
   }
   return eq;
 }
