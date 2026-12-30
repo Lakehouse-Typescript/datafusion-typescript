@@ -40,7 +40,7 @@ Everything here has types and the same comments in your editor. For how things f
 - **`ctx.fromColumns(columns, schema)`** A table of columns, which can be typed arrays: `ctx.fromColumns({ x: new Float64Array(1000) })`.
 - **`ctx.fromTable(table)`** A table of your own as a query: `ctx.fromTable(defineTable({ … }))`. To give it a name in SQL, use `register`.
 - **`ctx.fromBatches(batches, schema?)`** A table of Arrow batches, which must have the same schema. The schema is needed when there are none.
-- **`ctx.fromArrow(data)`** A table in Arrow's own format, a stream or a file, as other libraries write it: `tableToIPC(table)` of apache-arrow, for example.
+- **`ctx.fromArrow(data, options?)`** Reads an Arrow IPC file or stream. Seekable sources stay open for the caller.
 
 ### Files
 

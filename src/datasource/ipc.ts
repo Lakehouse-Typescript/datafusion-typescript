@@ -536,6 +536,45 @@ function columnStarts(h: Head, layouts: readonly Layout[]): Counters[] {
   return layouts.map((l) => { const start = { ...at }; skip(l, at, h); return start; });
 }
 
+/** Nearby buffers share a read, even when the output reorders or repeats columns. */
+async function projectedBuffers(source: ByteSource, offset: number, size: number, h: Head, layouts: readonly Layout[], projection: readonly number[]): Promise<(i: number) => Uint8Array> {
+  const starts = guard(() => columnStarts(h, layouts)), count = h.buffers.length / 2;
+  const selected: number[] = [], parts = new Map<number, Uint8Array>();
+  const empty = new Uint8Array(0);
+  for (const c of new Set(projection)) {
+    const end = starts[c + 1]?.buffer ?? count;
+    for (let k = starts[c]!.buffer; k < end; ++k) {
+      if (k >= count) throw ipcErr('a batch has too few buffers');
+      const lo = h.buffers[k * 2]!, length = h.buffers[k * 2 + 1]!;
+      if (lo < 0 || length < 0 || lo + length > size) throw ipcErr('a buffer is out of range');
+      if (length === 0) parts.set(k, empty);
+      else selected.push(k);
+    }
+  }
+  const at = (k: number): number => h.buffers[k * 2]!;
+  selected.sort((a, b) => at(a) - at(b));
+  // A short gap usually costs less to transfer than another range request.
+  const gap = Math.min(64 * 1024, size / 16);
+  for (let i = 0; i < selected.length;) {
+    const begin = i, lo = at(selected[i]!);
+    let hi = lo;
+    do {
+      const k = selected[i++]!;
+      hi = Math.max(hi, at(k) + h.buffers[k * 2 + 1]!);
+    } while (i < selected.length && at(selected[i]!) - hi <= gap);
+    const bytes = plainBytes(await source.read(offset + lo, hi - lo));
+    for (let j = begin; j < i; ++j) {
+      const k = selected[j]!, pos = at(k) - lo;
+      parts.set(k, bytes.subarray(pos, pos + h.buffers[k * 2 + 1]!));
+    }
+  }
+  return (k) => {
+    const bytes = parts.get(k);
+    if (bytes === undefined) throw ipcErr('a batch has too few buffers');
+    return bytes;
+  };
+}
+
 /** What to read of data in Arrow's IPC format. */
 export interface IpcReadOptions {
   /** Columns to read, as positions in the schema. */
@@ -548,8 +587,8 @@ export class IpcStreamReader {
   private readonly layouts: Layout[];
   private readonly q: ByteQueue;
   private constructor(q: ByteQueue, schema: Schema, layouts: Layout[]) { this.q = q; this.schema = schema; this.layouts = layouts; }
-  static async open(chunks: Chunks): Promise<IpcStreamReader> {
-    const q = new ByteQueue(chunks);
+  static async open(chunks: Chunks | ByteQueue): Promise<IpcStreamReader> {
+    const q = chunks instanceof ByteQueue ? chunks : new ByteQueue(chunks);
     try {
       const m = await nextMessage(q);
       if (m === null) throw ipcErr('the stream is empty');
@@ -597,7 +636,14 @@ async function nextMessage(q: ByteQueue): Promise<Uint8Array | null> {
 }
 
 const MAGIC = Buffer.from('ARROW1');
-export const isIpcFile = async (source: ByteSource): Promise<boolean> => source.size >= 6 && MAGIC.equals(await source.read(0, 6));
+/** Peek at the marker while leaving the stream header in the queue. */
+export async function isIpcFile(source: ByteSource | ByteQueue): Promise<boolean> {
+  if (source instanceof ByteQueue) {
+    return await source.need(1) && source.buf[source.pos] === MAGIC[0] && await source.need(MAGIC.length)
+      && MAGIC.equals(source.buf.subarray(source.pos, source.pos + MAGIC.length));
+  }
+  return source.size >= MAGIC.length && MAGIC.equals(await source.read(0, MAGIC.length));
+}
 
 /** Reads the file format, which gives access to batches in any order. */
 export class IpcFileReader {
@@ -660,21 +706,8 @@ export class IpcFileReader {
     const dicts = await (this.dicts ??= this.readDictionaries()), m = await this.message(block, HEADER_BATCH), out = projection === undefined ? schema : schema.project([...projection]);
     const h = guard(() => readHead(m.header, m.version));
     if (projection !== undefined) {
-      // Read only the columns that are wanted when they are a small part of the batch.
-      const starts = guard(() => [...columnStarts(h, layouts), { node: 0, buffer: h.buffers.length / 2, variadic: 0 }]), ranges = projection.map((c) => {
-        const from = starts[c]!.buffer, to = Math.min(starts[c + 1]!.buffer, h.buffers.length / 2);
-        let lo = Infinity, hi = 0;
-        for (let k = from; k < to; k++) { const o = h.buffers[k * 2]!, n = h.buffers[k * 2 + 1]!; if (n !== 0) { lo = Math.min(lo, o); hi = Math.max(hi, o + n); } }
-        return { from, to, lo: Math.min(lo, hi), hi };
-      });
-      if (ranges.every((r) => r.lo >= 0 && r.hi <= m.size) && ranges.reduce((a, r) => a + r.hi - r.lo, 0) < m.size / 2) {
-        const parts = new Map<number, Uint8Array>();
-        for (const r of ranges) {
-          const part = plainBytes(await source.read(m.start + r.lo, r.hi - r.lo));
-          for (let k = r.from; k < r.to; k++) { const o = h.buffers[k * 2]! - r.lo, n = h.buffers[k * 2 + 1]!; parts.set(k, n === 0 ? part.subarray(0, 0) : part.subarray(o, o + n)); }
-        }
-        return guard(() => readBatch(h, schema, layouts, projection, out, (k) => { const b = parts.get(k); if (b === undefined) throw ipcErr('a batch has too few buffers'); return b; }, dicts));
-      }
+      const fetch = await projectedBuffers(source, m.start, m.size, h, layouts, projection);
+      return guard(() => readBatch(h, schema, layouts, projection, out, fetch, dicts));
     }
     const body = plainBytes(await source.read(m.start, m.size));
     return guard(() => readBatch(h, schema, layouts, projection, out, bodySlice(body, h.buffers), dicts));

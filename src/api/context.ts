@@ -7,8 +7,9 @@ import { MemTable } from '../catalog/memory.ts';
 import type { TableProvider } from '../catalog/provider.ts';
 import { locate } from '../catalog/url.ts';
 import { ViewTable } from '../catalog/view.ts';
-import { IpcFileReader, IpcStreamReader } from '../datasource/ipc.ts';
-import { MemorySource } from '../datasource/source.ts';
+import { sourceChunks } from '../datasource/compression.ts';
+import { IpcFileReader, IpcStreamReader, isIpcFile } from '../datasource/ipc.ts';
+import { type ByteSource, MemorySource } from '../datasource/source.ts';
 import type { FileStore } from '../datasource/store.ts';
 import type { MemoryPool } from '../exec/memory.ts';
 import { MOST_THREADS, Pool } from '../exec/parallel/pool.ts';
@@ -21,6 +22,7 @@ import { Config, type SettingKey } from '../session/config.ts';
 import { Engine } from '../session/engine.ts';
 import { SessionState } from '../session/state.ts';
 import type { Statement } from '../sql/ast.ts';
+import { ByteQueue } from '../util/bytequeue.ts';
 import { DataFusionError, execErr, planErr } from '../util/errors.ts';
 import { DataFrame, type FrameHost } from './dataframe.ts';
 import { type Literal, literalNode, planOf } from './expr.ts';
@@ -31,6 +33,12 @@ import { inZoneOf } from './resolve.ts';
 import type { Table } from './tables.ts';
 import { type InputRow, type Row, type RowOf, type SchemaLike, type Stored, type StoredRow, toSchema } from './types.ts';
 import type { AnyFunction } from './udf.ts';
+
+/** What to keep when reading an Arrow IPC file or stream into memory. */
+export interface ArrowReadOptions {
+  /** Exact field names, in output order. An empty list keeps just the row count. */
+  readonly columns?: readonly string[];
+}
 
 /** What a session can be made with. */
 export interface SessionOptions {
@@ -211,9 +219,10 @@ export class SessionContext implements AsyncDisposable {
     for (const b of batches) if (!b.schema.equals(s)) throw planErr(`The batches have different schemas: ${b.schema} and ${s}`); else b.checked();
     return this.memory<T>(s, batches);
   }
-  /** A table in Arrow's own format, a stream or a file, as other libraries write it: `tableToIPC(table)` of apache-arrow, for example. */
-  async fromArrow<T extends object = Row>(data: Uint8Array | AsyncIterable<Uint8Array>): Promise<DataFrame<T>> {
-    const batches: RecordBatch[] = [], source = await arrowBatches(data, batches);
+  /** Reads an Arrow IPC file or stream. Seekable sources stay open for the caller. */
+  async fromArrow<T extends object = Row>(data: Uint8Array | AsyncIterable<Uint8Array> | ByteSource, options: ArrowReadOptions = {}): Promise<DataFrame<T>> {
+    this.open();
+    const batches: RecordBatch[] = [], source = await arrowBatches(data, batches, options.columns);
     return this.memory<T>(source, batches);
   }
 
@@ -290,14 +299,43 @@ export class SessionContext implements AsyncDisposable {
 }
 /** What a frame is registered as: its table, if it is nothing but one, or a view. */
 const tableOf = (p: LogicalPlan): TableProvider => (p.kind === 'tableScan' && p.projection === null && p.filters.length === 0 && p.fetch === null ? p.source : new ViewTable(p));
-async function arrowBatches(data: Uint8Array | AsyncIterable<Uint8Array>, out: RecordBatch[]): Promise<Schema> {
-  const once = async function* (b: Uint8Array): AsyncGenerator<Uint8Array> { yield b; };
-  if (data instanceof Uint8Array && Buffer.from(data.buffer, data.byteOffset, Math.min(6, data.length)).toString('latin1') === 'ARROW1') {
-    const file = await IpcFileReader.open(new MemorySource(data));
-    for await (const b of file.batches()) out.push(b);
-    return file.schema;
+function arrowProjection(schema: Schema, columns: readonly string[]): number[] {
+  const indices = new Map<string, number>(), seen = new Set<string>();
+  schema.fields.forEach(({ name }, index) => indices.set(name, indices.has(name) ? -1 : index));
+  return columns.map((name) => {
+    const index = indices.get(name);
+    if (index === undefined) throw planErr(`No Arrow field named ${name}`);
+    if (index < 0) throw planErr(`Ambiguous Arrow field ${name}`);
+    if (seen.has(name)) throw planErr(`Repeated Arrow field ${name}`);
+    seen.add(name);
+    return index;
+  });
+}
+
+async function arrowBatches(data: Uint8Array | AsyncIterable<Uint8Array> | ByteSource, out: RecordBatch[], columns?: readonly string[]): Promise<Schema> {
+  const read = async (reader: IpcFileReader | IpcStreamReader): Promise<Schema> => {
+    const projection = columns === undefined ? undefined : arrowProjection(reader.schema, columns);
+    for await (const b of reader.batches(projection ? { projection } : {})) out.push(b);
+    return projection ? reader.schema.project(projection) : reader.schema;
+  };
+  const seekable = data instanceof Uint8Array || ('size' in data && 'read' in data);
+  let q: ByteQueue;
+  if (seekable) {
+    const source = data instanceof Uint8Array ? new MemorySource(data) : data;
+    if (await isIpcFile(source)) return read(await IpcFileReader.open(source));
+    q = new ByteQueue(data instanceof Uint8Array ? [data] : sourceChunks(source));
+  } else {
+    q = new ByteQueue(data);
   }
-  const r = await IpcStreamReader.open(data instanceof Uint8Array ? once(data) : data);
-  for await (const b of r.batches()) out.push(b);
-  return r.schema;
+  try {
+    // A file stores its schema and block offsets at the end. Only files need buffering.
+    if (!seekable && await isIpcFile(q)) {
+      while (await q.more()) { /* collect the footer */ }
+      return read(await IpcFileReader.open(new MemorySource(q.buf.subarray(q.pos, q.end))));
+    }
+    return await read(await IpcStreamReader.open(q));
+  } catch (error) {
+    await q.close().catch(() => {});
+    throw error;
+  }
 }

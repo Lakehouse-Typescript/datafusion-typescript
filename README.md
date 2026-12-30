@@ -126,6 +126,11 @@ console.log(await copy.toColumns()); // { amount: ['1.01', '2.68'] }
 await ctx.close();
 ```
 
+`fromArrow` accepts bytes, async chunks and seekable `ByteSource` inputs.
+Use `await ctx.fromArrow(source, { columns: ['city', 'amount'] })` to load fields by exact name in that order.
+A seekable IPC file lets the reader skip large unselected columns. The caller owns the source and can close it after the call.
+For a network feed, IPC streams decode as batches arrive. Chunked IPC files buffer through the footer.
+
 ### Your own functions and tables
 
 Register a function for initials, an aggregate for multiplication and a table that supplies its rows from code.
