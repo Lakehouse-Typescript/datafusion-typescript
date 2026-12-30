@@ -2,7 +2,7 @@
 
 Query Parquet, CSV, JSON, Arrow and Avro files with SQL or typed DataFrames in Node.js. This independent TypeScript port of [Apache DataFusion](https://datafusion.apache.org) streams results as they’re ready. With a memory limit set, sorts, joins and aggregations can use temporary files.
 
-Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package/datafusion-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package/datafusion-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -186,3 +186,9 @@ await ctx.close();
 [SQL types and performance](https://github.com/Lakehouse-Typescript/datafusion-typescript/blob/main/GUIDE.md) · [API](docs/API.md) · [Compatibility](docs/COMPATIBILITY.md) · [Benchmarks](docs/BENCHMARKS.md) · [Third-party licenses](THIRD_PARTY_LICENSES.md)
 
 This project is independent of the Apache Software Foundation. See the notices for Apache DataFusion, Apache Arrow Rust and sqlparser-rs.
+
+## Command line
+
+Use `npx datafusion --help` for options and `npx datafusion --version` to check the installed version.
+
+Try `npx datafusion -q --format json -c "SELECT 42 AS answer"` for a one-row JSON result. To compare two execution engines, run the [same query plan in Velox and DataFusion](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/portable-orders.md).
