@@ -125,6 +125,8 @@ export class Config {
     for (const [k, v] of Object.entries(settings)) if (v !== undefined) this.set(k.startsWith('datafusion.') ? k : `datafusion.${k}`, String(v));
   }
   clone(): Config { return new Config({}, this); }
+  /** Whether the caller has set a value for this option. */
+  isSet(key: SettingName): boolean { return this.values.has(key); }
   /** Value as text; null when the setting has none. Unknown names give null. */
   get(key: SettingKey | (string & {})): string | null {
     const k = key.startsWith('datafusion.') ? key.slice(11) : key;

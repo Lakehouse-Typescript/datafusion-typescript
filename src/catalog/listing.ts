@@ -137,11 +137,13 @@ export const PARTITION_TYPE = D.Dictionary(D.UInt16, D.Utf8);
 
 // ---- statistics ----
 interface KeptFacts extends FileFacts { readonly size: number; readonly modified: number; readonly schema: Schema }
-const caches = new WeakMap<SessionState, Map<string, KeptFacts>>();
+const caches = new WeakMap<SessionState, WeakMap<FileStore, Map<string, KeptFacts>>>();
 /** What is known of a file. A session remembers it until the file changes. */
 async function factsOf(state: SessionState, store: FileStore, f: FileInfo, format: FileFormat, schema: Schema): Promise<FileFacts> {
-  let cache = caches.get(state);
-  if (cache === undefined) caches.set(state, (cache = new Map()));
+  let stores = caches.get(state);
+  if (stores === undefined) { caches.set(state, (stores = new WeakMap())); }
+  let cache = stores.get(store);
+  if (cache === undefined) { stores.set(store, (cache = new Map())); }
   const key = `${format.extension}:${f.path}`, k = cache.get(key);
   if (k !== undefined && k.size === f.size && k.modified === f.modified && k.schema.equals(schema)) return k;
   const facts = await format.facts(f, store, schema, state);

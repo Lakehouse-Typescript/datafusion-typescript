@@ -1,5 +1,5 @@
 /* What `import ... from 'datafusion-typescript'` gives. */
-export { type AnyFrame, type ArrowReadOptions, type Parameters, SessionContext, type SessionOptions } from './api/context.ts';
+export { type AnyFrame, type ArrowReadOptions, type Parameters, type ParquetInput, SessionContext, type SessionOptions } from './api/context.ts';
 export { type Piped, Query } from './api/query.ts';
 export { type Added, type AsOfOptions, type Chosen, type Columns, type CrossOptions, DataFrame, type Either, type ExplainOptions, type Grouped, type Joined, type JoinedByName, type JoinedOn, type JoinKind, type JoinOn, type JoinOptions, type JoinResult, type NeedsSuffix, type Other, type Renamed, type RowIn, type RunOptions, type Selected, type Selection, type SortKeys, type Together, type Unnested, type WithoutNulls } from './api/dataframe.ts';
 export { CaseBuilder, type Computed, type Conditions, Expr, type LikeOptions, type Literal, type Operand, SortExpr, type SortOptions, type ValueIn, type WindowOptions, and, col, exists, following, interval, lit, or, preceding, scalarSubquery, when } from './api/expr.ts';
@@ -14,7 +14,7 @@ export { IntervalValue } from './util/time.ts';
 export type { CatalogProvider, SchemaProvider } from './catalog/catalog.ts';
 export type { TableProvider } from './catalog/provider.ts';
 export type { FileInfo, FileStore } from './datasource/store.ts';
-export type { ByteSink, ByteSource } from './datasource/source.ts';
+export type { ByteSink, ByteSource, RangeSource } from './datasource/source.ts';
 export { FairSpillPool, GreedyMemoryPool, type MemoryPool } from './exec/memory.ts';
 export type { LogicalPlan } from './logical/plan.ts';
 export type { ExecutionPlan } from './physical/plan.ts';

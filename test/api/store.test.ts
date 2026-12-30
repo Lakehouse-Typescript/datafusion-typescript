@@ -65,3 +65,20 @@ test('mistakes with stores', async () => {
   s3.open = () => Promise.reject(new Error('403 Forbidden'));
   await assert.rejects(ctx.readCsv('s3://bucket/bad.csv').toRows(), /403 Forbidden/);
 });
+
+test('equal file names, sizes and modification times in different stores keep independent statistics and footers', async (t) => {
+  for (const limit of ['50M', '0']) {
+    const a = new Bucket(), b = new Bucket();
+    const ctx = new SessionContext({ settings: { 'runtime.metadata_cache_limit': limit } });
+    t.after(() => ctx.close());
+    ctx.registerStore('mem://a', a).registerStore('mem://b', b);
+    await ctx.fromRows([{ id: 11 }, { id: 11 }]).writeParquet('mem://a/same.parquet');
+    await ctx.fromRows([{ id: 22 }, { id: 22 }]).writeParquet('mem://b/same.parquet');
+    assert.deepEqual(await a.info('same.parquet'), await b.info('same.parquet'));
+    await ctx.registerParquet('first_table', 'mem://a/same.parquet');
+    await ctx.registerParquet('second_table', 'mem://b/same.parquet');
+    assert.deepEqual(await ctx.sql('SELECT min(id) AS m FROM second_table').toRows(), [{ m: 22 }]);
+    assert.deepEqual(await ctx.sql('SELECT id FROM second_table WHERE id = 22 LIMIT 1').toRows(), [{ id: 22 }]);
+    assert.deepEqual(await ctx.sql('SELECT min(id) AS m FROM first_table').toRows(), [{ m: 11 }]);
+  }
+});

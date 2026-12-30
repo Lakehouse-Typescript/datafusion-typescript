@@ -24,23 +24,31 @@ const GROWTH = 8;
 /** Metadata of the files last read, as much as the session's setting allows. */
 class MetadataCache {
   private readonly files = new Map<string, Kept>();
+  // Keep one LRU budget for the session without retaining stores or their open sources.
+  private readonly ids = new WeakMap<FileStore, number>();
+  private nextId = 0;
   private used = 0;
-  get({ path, size, modified }: FileInfo): Kept | null {
-    const k = this.files.get(path);
+  private key(store: FileStore, path: string): string {
+    let id = this.ids.get(store);
+    if (id === undefined) { this.ids.set(store, (id = this.nextId++)); }
+    return `${id}:${path}`;
+  }
+  get(store: FileStore, { path, size, modified }: FileInfo): Kept | null {
+    const key = this.key(store, path), k = this.files.get(key);
     if (k === undefined || k.size !== size || k.modified !== modified) return null;
-    this.files.delete(path);
-    this.files.set(path, k);
+    this.files.delete(key);
+    this.files.set(key, k);
     return k;
   }
-  put({ path, size, modified }: FileInfo, meta: FileMeta, length: number, limit: number): void {
-    const bytes = length * GROWTH;
-    this.drop(path);
+  put(store: FileStore, { path, size, modified }: FileInfo, meta: FileMeta, length: number, limit: number): void {
+    const key = this.key(store, path), bytes = length * GROWTH;
+    this.drop(key);
     if (bytes > limit) return;
-    this.files.set(path, { size, modified, meta, bytes });
+    this.files.set(key, { size, modified, meta, bytes });
     this.used += bytes;
     for (const p of this.files.keys()) { if (this.used <= limit) break; this.drop(p); }
   }
-  private drop(path: string): void { const k = this.files.get(path); if (k !== undefined) { this.used -= k.bytes; this.files.delete(path); } }
+  private drop(key: string): void { const k = this.files.get(key); if (k !== undefined) { this.used -= k.bytes; this.files.delete(key); } }
 }
 const caches = new WeakMap<SessionState, MetadataCache>();
 function cacheOf(state: SessionState): MetadataCache { let c = caches.get(state); if (c === undefined) caches.set(state, (c = new MetadataCache())); return c; }
@@ -50,14 +58,14 @@ export function readerOptions(o: Config, table: Schema | null): SchemaOptions {
   return { forceViewTypes: false, binaryAsString: false, coerceInt96: o.get('execution.parquet.coerce_int96') as SchemaOptions['coerceInt96'] & string | null, coerceInt96Tz: o.get('execution.parquet.coerce_int96_tz'), skipMetadata: false, table };
 }
 /** Opens a file with metadata the session may have already, unless it takes keys to read. The caller closes it. */
-export async function openTableFile(state: SessionState, store: FileStore, file: FileInfo, options: Config, table: Schema | null, keys: FileDecryption | null = null): Promise<ParquetFile> {
-  const source: ByteSource = await store.open(file.path), cache = cacheOf(state);
+export async function openTableFile(state: SessionState, store: FileStore, file: FileInfo, options: Config, table: Schema | null, keys: FileDecryption | null = null, signal?: AbortSignal | null): Promise<ParquetFile> {
+  const source: ByteSource = await store.open(file.path, signal ?? undefined), cache = cacheOf(state);
   try {
-    let meta = keys === null ? cache.get(file)?.meta : undefined;
+    let meta = keys === null ? cache.get(store, file)?.meta : undefined;
     if (meta === undefined) {
       const hint = options.get('execution.parquet.metadata_size_hint'), read = await readMetadata(source, hint === null ? undefined : Number(hint), keys), limit = state.config.get('runtime.metadata_cache_limit');
       meta = read.meta;
-      if (keys === null) cache.put(file, meta, read.length, limit === null ? Infinity : parseSize('runtime.metadata_cache_limit', limit));
+      if (keys === null) { cache.put(store, file, meta, read.length, limit === null ? Infinity : parseSize('runtime.metadata_cache_limit', limit)); }
     }
     return new ParquetFile(source, meta, readerOptions(options, table));
   } catch (e) {

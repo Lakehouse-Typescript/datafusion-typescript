@@ -344,6 +344,33 @@ console.log(await open.sql(`SELECT max(id) AS id FROM 'events.csv.gz'`).first())
 
 ## Files that are elsewhere
 
+For a single Parquet object, pass a stable `{ size, readRange }` source directly to `ctx.readParquet` or
+`ctx.registerParquet`. This works with OpenDAL's `openRangeSource` and `openSnapshot`. The query reads the footer
+and uses its statistics to choose row groups. Adjacent column buffers share requests. The source stays open
+for later queries, so keep it available until the last scan finishes.
+
+```ts
+import { SessionContext, type RangeSource } from 'datafusion-typescript';
+import { MemorySink, writeParquet } from 'datafusion-typescript/files';
+
+const ctx = new SessionContext();
+const orders = ctx.fromRows([{ id: 1, city: 'Oslo' }, { id: 2, city: 'Lima' }]);
+const sink = new MemorySink();
+await writeParquet(sink, orders.schema, await orders.collect());
+const bytes = sink.bytes();
+const file: RangeSource = {
+  size: bytes.length,
+  readRange(offset, length) { return bytes.subarray(offset, offset + length); },
+};
+await ctx.registerParquet('orders', file);
+console.log(await ctx.sql("SELECT id FROM orders WHERE city = 'Lima' LIMIT 1").first()); // { id: 2 }
+await ctx.close();
+```
+
+Return exactly `length` immutable bytes from `offset`. Forward the optional third argument, an `AbortSignal`,
+to your storage client. A range source starts with the eight-byte trailer. Set `options.metadata_size_hint`
+to request a larger initial range. For bytes already in memory, pass the `Uint8Array` or `ArrayBuffer` directly.
+
 `ctx.registerStore` says who reads and writes the files of a kind of URL. A store has four methods, and `read` is asked only for the
 bytes that a query needs: for a Parquet file, its end and the columns of the query.
 

@@ -5,12 +5,13 @@ import { Schema } from '../arrow/datatype.ts';
 import type { CatalogProvider } from '../catalog/catalog.ts';
 import { MemTable } from '../catalog/memory.ts';
 import type { TableProvider } from '../catalog/provider.ts';
-import { locate } from '../catalog/url.ts';
+import { TableUrl, locate } from '../catalog/url.ts';
 import { ViewTable } from '../catalog/view.ts';
 import { sourceChunks } from '../datasource/compression.ts';
 import { IpcFileReader, IpcStreamReader, isIpcFile } from '../datasource/ipc.ts';
-import { type ByteSource, MemorySource } from '../datasource/source.ts';
-import type { FileStore } from '../datasource/store.ts';
+import { type ByteSource, type RangeSource, MemorySource } from '../datasource/source.ts';
+import { type FileStore, borrowedParquetFile } from '../datasource/store.ts';
+import { listingTable } from '../datasource/external.ts';
 import type { MemoryPool } from '../exec/memory.ts';
 import { MOST_THREADS, Pool } from '../exec/parallel/pool.ts';
 import { scan } from '../logical/builder.ts';
@@ -33,6 +34,10 @@ import { inZoneOf } from './resolve.ts';
 import type { Table } from './tables.ts';
 import { type InputRow, type Row, type RowOf, type SchemaLike, type Stored, type StoredRow, toSchema } from './types.ts';
 import type { AnyFunction } from './udf.ts';
+
+/** Locations, or one stable file borrowed for the lifetime of the query. */
+export type ParquetInput = string | readonly string[] | ByteSource | RangeSource | Uint8Array | ArrayBuffer;
+const isLocation = (input: ParquetInput): input is string | readonly string[] => typeof input === 'string' || Array.isArray(input);
 
 /** What to keep when reading an Arrow IPC file or stream into memory. */
 export interface ArrowReadOptions {
@@ -248,10 +253,22 @@ export class SessionContext implements AsyncDisposable {
   readJson<const S extends SchemaLike>(paths: string | readonly string[], options: JsonReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   readJson<T extends object = Row>(paths: string | readonly string[], options?: JsonReadOptions): Query<T>;
   readJson(paths: string | readonly string[], options: JsonReadOptions = {}): Query<any> { return this.files('JSON', paths, options); }
-  /** Reads Parquet files: a file, a folder, a pattern such as `events/*.parquet`, or a list of these. */
-  readParquet<const S extends SchemaLike>(paths: string | readonly string[], options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
-  readParquet<T extends object = Row>(paths: string | readonly string[], options?: ReadOptions): Query<T>;
-  readParquet(paths: string | readonly string[], options: ReadOptions = {}): Query<any> { return this.files('PARQUET', paths, options); }
+  /** Reads Parquet paths, bytes or a random-access source. Keep the source open until the last query finishes. */
+  readParquet<const S extends SchemaLike>(input: ParquetInput, options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
+  readParquet<T extends object = Row>(input: ParquetInput, options?: ReadOptions): Query<T>;
+  readParquet(input: ParquetInput, options: ReadOptions = {}): Query<any> {
+    if (isLocation(input)) { return this.files('PARQUET', input, options); }
+    return new Query(async () => {
+      this.open();
+      const ref = new TableRef(PATHLESS), path = 'source.parquet';
+      const url = new TableUrl(`range://file/${path}`, null, borrowedParquetFile(path, input, this.abort.signal));
+      // Start with just the trailer on a remote source. Explicit session and per-file hints take precedence.
+      const settings = 'readRange' in input && !this.state.config.isSet('execution.parquet.metadata_size_hint')
+        ? { ...options, options: { metadata_size_hint: 8, ...options.options } } : options;
+      const op = externalTable(ref, url.href, 'PARQUET', settings);
+      return this.frame(scan(ref, await listingTable(op, this.state, [url])));
+    });
+  }
   /** Reads files in Arrow's own format, also called Feather. */
   readArrow<const S extends SchemaLike>(paths: string | readonly string[], options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   readArrow<T extends object = Row>(paths: string | readonly string[], options?: ReadOptions): Query<T>;
@@ -270,9 +287,9 @@ export class SessionContext implements AsyncDisposable {
   registerJson<T extends object = Row>(name: string, paths: string | readonly string[], options?: JsonReadOptions): Query<T>;
   registerJson(name: string, paths: string | readonly string[], options?: JsonReadOptions): Query<any> { return this.named(name, this.readJson<any>(paths, options)); }
   /** Makes Parquet files a table with a name in SQL. */
-  registerParquet<const S extends SchemaLike>(name: string, paths: string | readonly string[], options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
-  registerParquet<T extends object = Row>(name: string, paths: string | readonly string[], options?: ReadOptions): Query<T>;
-  registerParquet(name: string, paths: string | readonly string[], options?: ReadOptions): Query<any> { return this.named(name, this.readParquet<any>(paths, options)); }
+  registerParquet<const S extends SchemaLike>(name: string, input: ParquetInput, options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
+  registerParquet<T extends object = Row>(name: string, input: ParquetInput, options?: ReadOptions): Query<T>;
+  registerParquet(name: string, input: ParquetInput, options?: ReadOptions): Query<any> { return this.named(name, this.readParquet<any>(input, options)); }
   /** Makes Arrow files a table with a name in SQL. */
   registerArrow<const S extends SchemaLike>(name: string, paths: string | readonly string[], options: ReadOptions & { readonly schema: S }): Query<RowOf<S>>;
   registerArrow<T extends object = Row>(name: string, paths: string | readonly string[], options?: ReadOptions): Query<T>;

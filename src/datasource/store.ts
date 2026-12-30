@@ -2,7 +2,7 @@
 import type { Dirent } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { DataFusionError } from '../util/errors.ts';
-import { type ByteSink, type ByteSource, FileSource, StagedFileSink, isStaged } from './source.ts';
+import { type ByteSink, type ByteSource, type RangeSource, FileSource, MemorySource, StagedFileSink, isStaged } from './source.ts';
 
 /** A file. Paths are absolute, without the leading slash. */
 export interface FileInfo { readonly path: string; readonly size: number; /** Last change, in milliseconds since the epoch. */ readonly modified: number }
@@ -12,9 +12,56 @@ export interface FileStore {
   info(path: string): Promise<FileInfo | null>;
   /** All files below a directory, at any depth. */
   list(directory: string): Promise<FileInfo[]>;
-  open(path: string): Promise<ByteSource>;
+  open(path: string, signal?: AbortSignal): Promise<ByteSource>;
   /** Writes a file, which appears, in place of one of that name, when the sink is closed. */
   create(path: string): ByteSink;
+}
+
+/** One caller-owned file. Each scan borrows it independently and leaves its lifetime to the caller. */
+export function borrowedParquetFile(path: string, input: ByteSource | RangeSource | Uint8Array | ArrayBuffer, session: AbortSignal): FileStore {
+  const source: ByteSource | RangeSource = input instanceof Uint8Array || input instanceof ArrayBuffer ? new MemorySource(input) : input;
+  const size = source?.size;
+  if (!Number.isSafeInteger(size) || size < 0) { throw new DataFusionError('IO', 'Expected a nonnegative safe integer for the source size'); }
+  // Directory listings skip empty objects. A single file must carry a Parquet footer.
+  if (size < 8) { throw new DataFusionError('PARQUET', 'Parquet source is shorter than its 8-byte trailer'); }
+  const ranged = 'readRange' in source;
+  if (typeof (ranged ? source.readRange : source.read) !== 'function') { throw new DataFusionError('IO', 'Expected a readRange or read method'); }
+  const file = { path, size, modified: 0 };
+  return {
+    async info(name) { return name === path ? file : null; },
+    async list() { return []; },
+    async open(name, parent = session) {
+      if (name !== path) { throw new DataFusionError('IO', `Unknown file ${name}`); }
+      // Concurrent reads belong to this scan. One failed range can otherwise leave its siblings waiting.
+      const stop = new AbortController(), signal = AbortSignal.any([parent, stop.signal]);
+      let pending = 0;
+      return {
+        size,
+        maxReadGap: ranged ? 0 : source.maxReadGap,
+        async read(offset, length) {
+          signal.throwIfAborted();
+          if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || length > size - offset) {
+            throw new DataFusionError('IO', `Invalid range of ${length} bytes at offset ${offset} in ${size} bytes`);
+          }
+          if (length === 0) { return new Uint8Array(); }
+          pending++;
+          try {
+            const bytes = await (ranged ? source.readRange(offset, length, signal) : source.read(offset, length));
+            signal.throwIfAborted();
+            if (!(bytes instanceof Uint8Array) || bytes.byteLength !== length) {
+              throw new DataFusionError('IO', `Expected exactly ${length} bytes at offset ${offset} from the source`);
+            }
+            return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          } catch (error) {
+            stop.abort(error);
+            throw error;
+          } finally { pending--; }
+        },
+        async close() { if (pending > 0) { stop.abort(); } },
+      };
+    },
+    create() { throw new DataFusionError('IO', 'A borrowed file is read-only'); },
+  };
 }
 
 const MISSING = new Set(['ENOENT', 'ENOTDIR']);

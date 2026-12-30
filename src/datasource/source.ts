@@ -6,9 +6,16 @@ import { DataFusionError } from '../util/errors.ts';
 /** Random access to a file's bytes. */
 export interface ByteSource {
   readonly size: number;
+  /** Set to zero to merge only adjacent reads when projecting Parquet columns. */
+  readonly maxReadGap?: number;
   /** Reads `length` bytes from `offset`. Fails when the range is not inside the source. The bytes must not be modified. */
   read(offset: number, length: number): Promise<Uint8Array>;
   close?(): Promise<void>;
+}
+/** A stable object such as an OpenDAL snapshot. Keep returned bytes immutable. */
+export interface RangeSource {
+  readonly size: number;
+  readRange(offset: number, length: number, signal?: AbortSignal): Uint8Array | Promise<Uint8Array>;
 }
 /** Takes a file's bytes in order. A chunk belongs to the sink once written. */
 export interface ByteSink {

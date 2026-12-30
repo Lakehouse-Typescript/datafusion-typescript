@@ -72,7 +72,7 @@ async function* readFile(source: ParquetSource, run: FileRun, file: PartitionedF
 }
 async function open(source: ParquetSource, { scan, ctx }: FileRun, file: PartitionedFile, m: ParquetMetrics): Promise<ParquetFile> {
   const stop = m.metadataTime.time();
-  try { return await openTableFile(ctx.state, scan.store, file, source.options, source.table.file, source.crypto?.decryption() ?? null); }
+  try { return await openTableFile(ctx.state, scan.store, file, source.options, source.table.file, source.crypto?.decryption() ?? null, ctx.signal); }
   catch (e) { throw e instanceof DataFusionError ? parquetErr(`Failed to fetch metadata for file ${file.path}: ${e.message}`) : e; }
   finally { stop(); }
 }

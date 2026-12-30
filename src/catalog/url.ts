@@ -27,7 +27,10 @@ export class TableUrl {
   readonly prefix: string;
   readonly glob: string | null;
   private readonly pattern: RegExp | null;
-  constructor(href: string, glob: string | null = null) {
+  /** A borrowed file stays with the plan, outside the session's named stores. */
+  readonly boundStore: FileStore | null;
+  constructor(href: string, glob: string | null = null, boundStore: FileStore | null = null) {
+    this.boundStore = boundStore;
     const { pathname } = new URL(href);
     this.href = href; this.glob = glob; this.prefix = decoded(pathname);
     this.pattern = glob === null ? null : globRegExp(glob);
@@ -43,7 +46,7 @@ export class TableUrl {
     const [path, glob] = splitGlob(s), full = resolve(path);
     return new TableUrl(pathToFileURL(isDirectory(path) && full !== '/' ? `${full}/` : full).href, glob);
   }
-  withGlob(glob: string): TableUrl { return new TableUrl(this.href, glob); }
+  withGlob(glob: string): TableUrl { return new TableUrl(this.href, glob, this.boundStore); }
   get isCollection(): boolean { return new URL(this.href).pathname.endsWith('/'); }
   /** Whether this is a directory of the local disk. */
   get isFolder(): boolean { return this.isCollection && this.href.startsWith('file:'); }
@@ -88,7 +91,7 @@ export async function locate(path: string, state: SessionState): Promise<string>
   return path;
 }
 export function storeOf(state: SessionState, url: TableUrl): FileStore {
-  const s = state.stores.get(url.origin);
+  const s = url.boundStore ?? state.stores.get(url.origin);
   if (s === undefined) throw configErr(`Nothing is known about where files of ${url.origin} are. Register a store for them: ctx.registerStore('${url.origin}', store)`);
   return s;
 }

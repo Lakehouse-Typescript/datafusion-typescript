@@ -46,12 +46,12 @@ Everything here has types and the same comments in your editor. For how things f
 
 - **`ctx.readCsv(paths, options)`** Reads CSV files: a file, a folder, a pattern such as `logs/*.csv`, or a list of these. Columns and types are found in the files, or given by `schema`.
 - **`ctx.readJson(paths, options)`** Reads JSON files that have one object in each line, or one array of objects with `{ layout: 'array' }`.
-- **`ctx.readParquet(paths, options)`** Reads Parquet files: a file, a folder, a pattern such as `events/*.parquet`, or a list of these.
+- **`ctx.readParquet(input, options)`** Reads Parquet paths, bytes or a random-access source. Keep the source open until the last query finishes.
 - **`ctx.readArrow(paths, options)`** Reads files in Arrow's own format, also called Feather.
 - **`ctx.readAvro(paths, options)`** Reads Avro files.
 - **`ctx.registerCsv(name, paths, options)`** Makes CSV files a table with a name in SQL. The options are those of `readCsv`.
 - **`ctx.registerJson(name, paths, options)`** Makes JSON files a table with a name in SQL. The options are those of `readJson`.
-- **`ctx.registerParquet(name, paths, options)`** Makes Parquet files a table with a name in SQL.
+- **`ctx.registerParquet(name, input, options)`** Makes Parquet files a table with a name in SQL.
 - **`ctx.registerArrow(name, paths, options)`** Makes Arrow files a table with a name in SQL.
 - **`ctx.registerAvro(name, paths, options)`** Makes Avro files a table with a name in SQL.
 
@@ -842,7 +842,7 @@ Types: `ArithOp`, `CastOptions`, `CmpOp`, `Data`, `DataType`, `Datum`, `FormatOp
 - **`toParquetSchema(s, name?)`** The Parquet schema that columns of an Arrow schema are written with.
 - **`writeParquet(sink, schema, batches, options?)`** Writes batches as a whole Parquet file and closes the sink.
 
-Types: `AvroCodec`, `AvroReadOptions`, `AvroWriteOptions`, `ByteSink`, `ByteSource`, `Codec`, `ColumnChunkMeta`, `ColumnStatistics`, `ColumnWriteOptions`, `Compression`, `CsvInferOptions`, `CsvOptions`, `CsvQuoteStyle`, `CsvReadOptions`, `CsvWriteOptions`, `Encoding`, `EncryptionKey`, `FileDecryption`, `FileEncryption`, `FileInfo`, `FileMeta`, `FileStore`, `IpcCompression`, `IpcReadOptions`, `IpcWriteOptions`, `JsonInputOptions`, `JsonOptions`, `JsonReadOptions`, `JsonWriteOptions`, `LeafColumn`, `LogicalType`, `OpenOptions`, `PageStatistics`, `ParquetWriteOptions`, `PhysicalType`, `RowGroupMeta`, `RowRange`, `SchemaNode`.
+Types: `AvroCodec`, `AvroReadOptions`, `AvroWriteOptions`, `ByteSink`, `ByteSource`, `Codec`, `ColumnChunkMeta`, `ColumnStatistics`, `ColumnWriteOptions`, `Compression`, `CsvInferOptions`, `CsvOptions`, `CsvQuoteStyle`, `CsvReadOptions`, `CsvWriteOptions`, `Encoding`, `EncryptionKey`, `FileDecryption`, `FileEncryption`, `FileInfo`, `FileMeta`, `FileStore`, `IpcCompression`, `IpcReadOptions`, `IpcWriteOptions`, `JsonInputOptions`, `JsonOptions`, `JsonReadOptions`, `JsonWriteOptions`, `LeafColumn`, `LogicalType`, `OpenOptions`, `PageStatistics`, `ParquetWriteOptions`, `PhysicalType`, `RangeSource`, `RowGroupMeta`, `RowRange`, `SchemaNode`.
 
 ## datafusion-typescript/engine
 

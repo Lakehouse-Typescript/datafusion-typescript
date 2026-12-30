@@ -47,11 +47,12 @@ const FOOTER = 8, GAP = 1 << 20;
 interface Request { readonly start: number; readonly end: number }
 /** Reads byte ranges, joining those that are close together. */
 function fetchRanges(src: ByteSource, ranges: readonly Request[]): Promise<Uint8Array>[] {
+  const gap = src.maxReadGap ?? GAP;
   const order = ranges.map((_, i) => i).sort((a, b) => ranges[a]!.start - ranges[b]!.start), out = new Array<Promise<Uint8Array>>(ranges.length);
   for (let i = 0; i < order.length; ) {
     const start = ranges[order[i]!]!.start;
     let end = ranges[order[i]!]!.end, j = i + 1;
-    while (j < order.length && ranges[order[j]!]!.start <= end + GAP) { end = Math.max(end, ranges[order[j]!]!.end); j++; }
+    while (j < order.length && ranges[order[j]!]!.start <= end + gap) { end = Math.max(end, ranges[order[j]!]!.end); j++; }
     const whole = src.read(start, end - start);
     for (; i < j; i++) {
       const k = order[i]!, r = ranges[k]!, p = whole.then((b) => b.subarray(r.start - start, r.end - start));
@@ -94,6 +95,7 @@ export class ParquetFile {
   private readonly types = new Map<number, DT>();
   private readonly blooms = new Map<string, Promise<BloomFilter | null>>();
   private readonly offsetIndexes = new Map<string, Promise<OffsetIndex | null>>();
+  private readonly pageStats = new Map<string, Promise<PageStatistics | null>>();
 
   constructor(source: ByteSource, metadata: FileMeta, options: OpenOptions) {
     this.source = source;
@@ -217,7 +219,10 @@ export class ParquetFile {
   /** First row of each data page of a leaf column. Empty when the file has no index of them. */
   async pageStarts(rowGroup: number, leaf: number): Promise<readonly number[]> { return this.rowGroups[rowGroup]?.meta.columns[leaf] === undefined ? [] : ((await this.offsetIndex(rowGroup, leaf))?.pages.map((p) => p.firstRow) ?? []); }
   /** Min, max and null count of each page of a leaf column. Null when the file has no page index for it. */
-  async pageStatistics(rowGroup: number, leaf: number): Promise<PageStatistics | null> {
+  pageStatistics(rowGroup: number, leaf: number): Promise<PageStatistics | null> {
+    return cached(this.pageStats, `${rowGroup}/${leaf}`, () => this.readPageStatistics(rowGroup, leaf));
+  }
+  private async readPageStatistics(rowGroup: number, leaf: number): Promise<PageStatistics | null> {
     const rg = this.rowGroups[rowGroup], m = rg?.meta.columns[leaf];
     if (rg === undefined || m === undefined || m.columnIndexOffset === null || m.columnIndexLength === null) return null;
     const oi = await this.offsetIndex(rowGroup, leaf), r = this.range(m.columnIndexOffset, m.columnIndexLength, 'Column index');
@@ -269,13 +274,13 @@ export async function readMetadata(source: ByteSource, sizeHint = 512 * 1024, ke
   const { size } = source;
   if (size < FOOTER) throw parquetErr(size === 0 ? 'Invalid Parquet file. Corrupt footer' : `Invalid Parquet file. Size is smaller than footer`);
   const want = Math.min(size, Math.max(FOOTER, sizeHint));
-  let tail = await source.read(size - want, want);
+  const tail = await source.read(size - want, want);
   const f = tail.subarray(tail.length - FOOTER), magic = String.fromCharCode(...f.subarray(4));
   if (magic !== 'PAR1' && magic !== 'PARE') throw parquetErr('Invalid Parquet file. Corrupt footer');
   const length = (f[0]! | (f[1]! << 8) | (f[2]! << 16) | (f[3]! << 24)) >>> 0;
   if (length + FOOTER > size) throw parquetErr(`Invalid Parquet file. Reported metadata length of ${length} + ${FOOTER} byte footer, but file is only ${size} bytes`);
-  if (length + FOOTER > want) tail = await source.read(size - length - FOOTER, length + FOOTER);
-  try { return { meta: readSealedFileMeta(tail.subarray(tail.length - FOOTER - length, tail.length - FOOTER), magic === 'PARE', keys), length }; }
+  const bytes = length + FOOTER > want ? await source.read(size - length - FOOTER, length) : tail.subarray(want - FOOTER - length, want - FOOTER);
+  try { return { meta: readSealedFileMeta(bytes, magic === 'PARE', keys), length }; }
   catch (e) { throw e instanceof DataFusionError ? e : parquetErr(`Invalid Parquet file. ${(e as Error).message}`); }
 }
 /** Opens a Parquet file: reads its metadata and works out its Arrow schema. */

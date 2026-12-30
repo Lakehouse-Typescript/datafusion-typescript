@@ -22,7 +22,12 @@ export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> 
   readonly #make: () => Promise<DataFrame<T>>;
   private frame: Promise<DataFrame<T>> | null = null;
   constructor(make: () => Promise<DataFrame<T>>) { this.#make = make; }
-  private get(): Promise<DataFrame<T>> { return (this.frame ??= this.#make()); }
+  private get(signal?: AbortSignal): Promise<DataFrame<T>> {
+    signal?.throwIfAborted();
+    // Other readers can still use the same plan after this reader leaves.
+    const plan = (this.frame ??= this.#make());
+    return signal ? unlessAborted(plan, signal) : plan;
+  }
   then<A = DataFrame<T>, B = never>(done?: ((df: DataFrame<T>) => A | PromiseLike<A>) | null, failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> { return this.get().then(done, failed); }
   catch<B = never>(failed?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<DataFrame<T> | B> { return this.get().catch(failed); }
   finally(f?: (() => void) | null): Promise<DataFrame<T>> { return this.get().finally(f); }
@@ -89,48 +94,44 @@ export class Query<T extends object = Row> implements PromiseLike<DataFrame<T>> 
 
   // ---- running ----
   /** Runs the query and gives all rows. */
-  async toRows<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<RowsAs<T, O>[]> { return (await this.get()).toRows(options); }
+  async toRows<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<RowsAs<T, O>[]> { return (await this.get(options?.signal)).toRows(options); }
   /** Runs the query and gives the first row, or undefined if there is none. */
-  async first<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<RowsAs<T, O> | undefined> { return (await this.get()).first(options); }
+  async first<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<RowsAs<T, O> | undefined> { return (await this.get(options?.signal)).first(options); }
   /** Runs the query and gives the values of every column. */
-  async toColumns<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> { return (await this.get()).toColumns(options); }
+  async toColumns<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): Promise<{ [K in keyof RowsAs<T, O>]: RowsAs<T, O>[K][] }> { return (await this.get(options?.signal)).toColumns(options); }
   /** Runs the query and gives all rows in Arrow batches. */
-  async collect(options?: RunOptions): Promise<RecordBatch[]> { return (await this.get()).collect(options); }
+  async collect(options?: RunOptions): Promise<RecordBatch[]> { return (await this.get(options?.signal)).collect(options); }
   /** Gives Arrow IPC stream bytes, starting with the schema. Leaving the loop stops the query. */
   async *arrowStream(options?: RunOptions): AsyncGenerator<Uint8Array, void, undefined> {
-    const signal = options?.signal;
-    signal?.throwIfAborted();
-    // Other readers can still use the same plan after this reader leaves.
-    const plan = this.get();
-    yield* (await (signal ? unlessAborted(plan, signal) : plan)).arrowStream(options);
+    yield* (await this.get(options?.signal)).arrowStream(options);
   }
   /** Runs the query and gives the rows in Arrow's own format. */
-  async toArrow(options?: RunOptions & { readonly format?: 'stream' | 'file' | undefined }): Promise<Uint8Array> { return (await this.get()).toArrow(options); }
+  async toArrow(options?: RunOptions & { readonly format?: 'stream' | 'file' | undefined }): Promise<Uint8Array> { return (await this.get(options?.signal)).toArrow(options); }
   /** Runs the query and gives the number of rows. */
-  async count(options?: RunOptions): Promise<number> { return (await this.get()).count(options); }
+  async count(options?: RunOptions): Promise<number> { return (await this.get(options?.signal)).count(options); }
   /** Runs the query and gives the first rows as a table of text. */
-  async toText(limit?: number, options?: RunOptions): Promise<string> { return (await this.get()).toText(limit, options); }
+  async toText(limit?: number, options?: RunOptions): Promise<string> { return (await this.get(options?.signal)).toText(limit, options); }
   /** Runs the query and prints the first rows. */
-  async show(limit?: number, options?: RunOptions): Promise<void> { return (await this.get()).show(limit, options); }
+  async show(limit?: number, options?: RunOptions): Promise<void> { return (await this.get(options?.signal)).show(limit, options); }
   /** Text of the logical and the physical plan. */
-  async explain(options?: ExplainOptions): Promise<string> { return (await this.get()).explain(options); }
+  async explain(options?: ExplainOptions): Promise<string> { return (await this.get(options?.signal)).explain(options); }
   /** Runs the query and keeps the rows in memory for queries that build on the result. */
-  async cache(options?: RunOptions): Promise<DataFrame<T>> { return (await this.get()).cache(options); }
+  async cache(options?: RunOptions): Promise<DataFrame<T>> { return (await this.get(options?.signal)).cache(options); }
   /** Statistics of every column: number of values and nulls, mean, deviation, smallest, largest and median. */
-  async describe(options?: RunOptions): Promise<DataFrame<Row & { describe: string }>> { return (await this.get()).describe(options); }
+  async describe(options?: RunOptions): Promise<DataFrame<Row & { describe: string }>> { return (await this.get(options?.signal)).describe(options); }
   /** Runs the query and gives its rows in Arrow batches, as they are computed. */
-  async *batches(options?: RunOptions): AsyncGenerator<RecordBatch, void, undefined> { yield* (await this.get()).batches(options); }
+  async *batches(options?: RunOptions): AsyncGenerator<RecordBatch, void, undefined> { yield* (await this.get(options?.signal)).batches(options); }
   /** Runs the query and gives its rows one by one, as they are computed. Leaving the loop stops the query. */
-  async *rows<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): AsyncGenerator<RowsAs<T, O>, void, undefined> { yield* (await this.get()).rows(options); }
+  async *rows<T extends object, const O extends Reading = {}>(this: Query<T>, options?: Only<O, Reading>): AsyncGenerator<RowsAs<T, O>, void, undefined> { yield* (await this.get(options?.signal)).rows(options); }
   [Symbol.asyncIterator](): AsyncGenerator<Members<T>, void, undefined> { return this.rows() as AsyncGenerator<Members<T>, void, undefined>; }
   /** Writes the rows to Parquet files and gives their number. */
-  async writeParquet<T extends object>(this: Query<T>, path: string, options?: ParquetWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get()).writeParquet(path, options); }
+  async writeParquet<T extends object>(this: Query<T>, path: string, options?: ParquetWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get(options?.signal)).writeParquet(path, options); }
   /** Writes the rows to CSV files and gives their number. */
-  async writeCsv<T extends object>(this: Query<T>, path: string, options?: CsvWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get()).writeCsv(path, options); }
+  async writeCsv<T extends object>(this: Query<T>, path: string, options?: CsvWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get(options?.signal)).writeCsv(path, options); }
   /** Writes the rows to files with one JSON object in each line and gives their number. */
-  async writeJson<T extends object>(this: Query<T>, path: string, options?: JsonWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get()).writeJson(path, options); }
+  async writeJson<T extends object>(this: Query<T>, path: string, options?: JsonWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get(options?.signal)).writeJson(path, options); }
   /** Writes the rows to Arrow files and gives their number. */
-  async writeArrow<T extends object>(this: Query<T>, path: string, options?: ArrowWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get()).writeArrow(path, options); }
+  async writeArrow<T extends object>(this: Query<T>, path: string, options?: ArrowWriteOptions<Name<T>> & RunOptions): Promise<number> { return (await this.get(options?.signal)).writeArrow(path, options); }
   /** Adds the rows to a table and gives their number. Columns are matched by position. `overwrite` replaces what the table has. */
-  async writeTable(name: string, options?: RunOptions & { readonly mode?: 'append' | 'overwrite' | undefined }): Promise<number> { return (await this.get()).writeTable(name, options); }
+  async writeTable(name: string, options?: RunOptions & { readonly mode?: 'append' | 'overwrite' | undefined }): Promise<number> { return (await this.get(options?.signal)).writeTable(name, options); }
 }

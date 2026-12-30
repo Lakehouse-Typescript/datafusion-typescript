@@ -18,14 +18,13 @@ const TYPES = new Set(['PARQUET', 'CSV', 'JSON', 'NDJSON', 'AVRO', 'ARROW']);
 export async function createExternalTable(op: CreateExternalTable, state: SessionState): Promise<TableProvider> {
   if (!TYPES.has(op.fileType.toUpperCase())) throw execErr(`Unable to find factory for ${op.fileType}`);
   if (op.unbounded || Object.entries(op.options).some(([k, v]) => k.toLowerCase() === 'unbounded' && v.toLowerCase() === 'true')) return StreamTable.create(op, state);
-  return listingTable(op, state);
+  return listingTable(op, state, op.locations.map((l) => TableUrl.parse(l)));
 }
 const sameFields = (a: Schema, b: Schema): boolean => a.fields.length === b.fields.length && a.fields.every((f, i) => { const g = b.fields[i]!; return f.name === g.name && f.nullable === g.nullable && typeEquals(f.type, g.type); });
 
-async function listingTable(op: CreateExternalTable, state: SessionState): Promise<ListingTable> {
+export async function listingTable(op: CreateExternalTable, state: SessionState, urls: TableUrl[]): Promise<ListingTable> {
   const format = formatFor(op.fileType, withCompression(op.fileType, op.options, op.locations), state);
   if (format === null) throw configErr(`Unable to create table with format ${op.fileType}! Could not find FileFormat.`);
-  let urls = op.locations.map((l) => TableUrl.parse(l));
   const first = urls[0];
   if (first === undefined) throw planErr('CREATE EXTERNAL TABLE requires at least one location');
   const twice = urls.find((u, i) => urls.findIndex((x) => x.href === u.href && x.glob === u.glob) < i), elsewhere = urls.find((u) => u.origin !== first.origin);

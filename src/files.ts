@@ -8,5 +8,5 @@ export {
   type BloomFilter, type Codec, type ColumnChunkMeta, type ColumnStatistics, type ColumnWriteOptions, type Compression as ParquetCompression, type Encoding, type EncryptionKey, type FileDecryption, type FileEncryption, type FileMeta, type LeafColumn, type LogicalType, type OpenOptions, type PageStatistics, ParquetFile, ParquetWriter,
   type ParquetWriteOptions, type PhysicalType, type ReadOptions as ParquetReadOptions, type RowGroup, type RowGroupMeta, type RowRange, type SchemaNode, arrowSchemaOf, openParquet, parseCompression as parseParquetCompression, toParquetSchema, writeParquet,
 } from './datasource/parquet/index.ts';
-export { type ByteSink, type ByteSource, FileSink, FileSource, MemorySink, MemorySource } from './datasource/source.ts';
+export { type ByteSink, type ByteSource, type RangeSource, FileSink, FileSource, MemorySink, MemorySource } from './datasource/source.ts';
 export { type FileInfo, type FileStore, LocalStore } from './datasource/store.ts';
