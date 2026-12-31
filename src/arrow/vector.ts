@@ -487,6 +487,11 @@ export function take(v: Vector, idx: Int32Array, nullable = false): Vector {
 
 /** What tells dictionaries apart: codes mean the same in all dictionaries with the same one, as far as these go. */
 export const seriesOf = (dict: Vector): object => dict.series ?? dict;
+/** Copy 64-bit columns in bulk. Wider decimals use plain bigint arrays. */
+function copyBig(out: BigData, values: BigData, at: number): void {
+  if (!Array.isArray(out)) { out.set(values, at); return; }
+  for (let i = 0; i < values.length; i++) { out[at + i] = values[i]!; }
+}
 /** Joins vectors of one type end to end. */
 export function concat(parts: readonly Vector[], type?: DT): Vector {
   const t = type ?? parts[0]!.type;
@@ -534,7 +539,11 @@ export function concat(parts: readonly Vector[], type?: DT): Vector {
       if (ps.some((p) => isBig(p.data))) {
         const out = allocBig(t, n);
         let at = 0;
-        for (const p of ps) { const b = p.big(); for (let i = 0; i < b.length; i++) out[at++] = b[i]!; }
+        for (const p of ps) {
+          const b = p.big();
+          copyBig(out, b, at);
+          at += b.length;
+        }
         return new Vector(t, n, out, validity);
       }
       const out = new Float64Array(n);

@@ -34,6 +34,15 @@ test('take, slice, concat and plain', () => {
   }
 });
 
+test('concat keeps exact values across numeric and bigint slices', () => {
+  for (const [type, value] of [[D.Int64, -(1n << 63n)], [D.UInt64, (1n << 64n) - 1n], [D.Decimal128(38, 0), 1n << 96n]] as const) {
+    const small = Vector.from(type, [42, 0, null]).slice(1);
+    const large = Vector.from(type, [0, value, value + (value < 0n ? 1n : -1n), null]).slice(1, 2);
+    const parts = [small, large, small, large];
+    assert.deepEqual(canon(concat(parts)), parts.flatMap(canon));
+  }
+});
+
 test('dictionaries stay small however often rows are joined and cut', () => {
   const type = D.Dictionary(D.Int32, D.Utf8);
   const fresh = (n: number): Vector => { const { codes, dict, validity } = encoded(randomVector(r, D.Utf8, n, true)); return Vector.encoded(type, codes!, dict!, validity); };

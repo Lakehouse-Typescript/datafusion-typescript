@@ -486,14 +486,14 @@ function wide(type: DataType, w: Int32Array, n: number, width: number, valid: Ui
     else if (valid === null || valid[k] === 1) break;
   }
   if (k === n) return new Vector(type, n, out, valid);
-  const big = allocBig(type, n);
   if (width === 2) {
-    // Copy the words, as the source may be shared or not aligned for BigInt arrays.
-    const typed = big as BigInt64Array | BigUint64Array;
-    new Int32Array(typed.buffer, typed.byteOffset, n * 2).set(w.subarray(0, n * 2));
+    // Reuse the abandoned double buffer. The source may be shared or unaligned.
+    new Int32Array(out.buffer).set(w.subarray(0, n * 2));
+    const typed = unsigned ? new BigUint64Array(out.buffer) : new BigInt64Array(out.buffer);
     if (valid !== null) for (let i = 0; i < n; i++) if (valid[i] === 0) typed[i] = 0n;
     return new Vector(type, n, typed, valid);
   }
+  const big = allocBig(type, n);
   for (let i = 0; i < n; i++) {
     if (valid !== null && valid[i] === 0) continue;
     let v = BigInt(w[i * width + width - 1]!);

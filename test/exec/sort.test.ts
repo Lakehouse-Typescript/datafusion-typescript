@@ -51,6 +51,30 @@ test('sortIndices looks through slices and dictionaries', () => {
   assert.deepEqual([...sortIndices(col(v.slice(1, 4)), 4)], [2, 3, 0, 1]);
   assert.deepEqual([...sortIndices(col(Vector.encoded(D.Dictionary(D.Int32, D.Utf8), Int32Array.of(2, 0, 1, 0), Vector.from(D.Utf8, ['b', null, 'a']))), 4)], [0, 1, 3, 2]);
 });
+test('64-bit radix keys preserve sliced values, ties and null payloads', () => {
+  const high = 1n << 63n, base = 1n << 53n;
+  for (const [type, range] of [
+    [D.Int64, [-high, -base - 1n, -1n, 0n, base, base + 1n, high - 1n]],
+    [D.UInt64, [0n, base, base + 1n, high, high + 1n, 2n * high - 1n]],
+    [D.Int64, [base, base + 1n, base + 0x80000000n, base + 0xffffffffn]],
+  ] as const) {
+    const n = 257;
+    const storage = type.kind === 'UInt64' ? new BigUint64Array(n + 5) : new BigInt64Array(n + 5);
+    for (let i = 0; i < storage.length; i++) { storage[i] = range[i % range.length]!; }
+    const tie = Vector.from(D.Int32, Array.from({ length: n }, (_, i) => i % 5));
+    for (const validity of [null, Uint8Array.from({ length: storage.length }, (_, i) => Number(i % 11 !== 0))]) {
+      const values = new Vector(type, storage.length, storage, validity).slice(3, n);
+      for (const descending of [false, true]) {
+        for (const nullsFirst of [false, true]) {
+          const order = Array.from({ length: n }, (_, i) => i).sort((a, b) =>
+            expected(values.get(a), values.get(b), descending, nullsFirst) || (b % 5) - (a % 5));
+          const sorted = sortIndices([{ values, descending, nullsFirst }, { values: tie, descending: true, nullsFirst: false }], n);
+          assert.deepEqual([...sorted], order);
+        }
+      }
+    }
+  }
+});
 test('SortedNumbers keeps ranks while numbers come and go', () => {
   const s = new SortedNumbers(), all: number[] = [], pool = [NaN, -0, 0, 1, Infinity, -Infinity, 2.5];
   for (let i = 0; i < 6000; i++) {

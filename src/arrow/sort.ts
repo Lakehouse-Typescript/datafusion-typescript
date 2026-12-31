@@ -1,5 +1,5 @@
 import { valueType } from './datatype.ts';
-import { Vector, type WideData, storageOf, isBig } from './vector.ts';
+import { Vector, storageOf, isBig } from './vector.ts';
 import { cmpRaw, cmpStr } from './compare.ts';
 import { radix } from './radix.ts';
 import { manyDistinct, orderStrings } from './sort-strings.ts';
@@ -10,6 +10,8 @@ export interface SortOptions { descending: boolean; nullsFirst: boolean }
 export interface SortColumn extends SortOptions { values: Vector }
 
 const buf = new Float64Array(1), words = new Uint32Array(buf.buffer);
+const LOW_WORD = new Uint32Array(BigUint64Array.of(1n).buffer)[0] === 1 ? 0 : 1;
+const HIGH_WORD = 1 - LOW_WORD;
 const SURROGATE = /[\ud800-\udfff]/;
 
 /** Sort keys as unsigned words, least significant first; comparing words compares values. */
@@ -36,10 +38,9 @@ function keyWords(c: SortColumn, n: number): Uint32Array[] | null {
     case 'i8': case 'i16': case 'i32': { const d = v.data as Int32Array, o = new Uint32Array(n); for (let i = 0; i < n; i++) o[i] = valid !== null && valid[i] === 0 ? 0 : d[i]! ^ 0x80000000 ^ flip; return [o, ...tail]; }
     case 'wide': {
       if (isBig(v.data)) {
-        if (v.type.kind === 'Decimal128' || v.type.kind === 'Decimal256') return null;
-        const d = v.data as WideData, lo = new Uint32Array(n), hi = new Uint32Array(n), bias = v.type.kind === 'UInt64' ? 0 : 0x80000000;
-        for (let i = 0; i < n; i++) { if (valid !== null && valid[i] === 0) continue; const b = d[i] as bigint; lo[i] = Number(b & 0xffffffffn) ^ flip; hi[i] = Number(BigInt.asUintN(32, b >> 32n)) ^ bias ^ flip; }
-        return [lo, hi, ...tail];
+        if (Array.isArray(v.data)) { return null; } // Decimal128 and Decimal256
+        const bias = v.type.kind === 'UInt64' ? 0 : 0x80000000;
+        return [...integerWords(v.data, n, valid, flip, bias), ...tail];
       }
       // Exact integers: subtracting the minimum often leaves a single word.
       const d = v.data as Float64Array;
@@ -57,6 +58,24 @@ function keyWords(c: SortColumn, n: number): Uint32Array[] | null {
     }
     default: return null;
   }
+}
+/** Read both words directly from the slice. Only the high word carries the sign. */
+function integerWords(data: BigInt64Array | BigUint64Array, n: number, valid: Uint8Array | null, flip: number, bias: number): Uint32Array[] {
+  const d = new Uint32Array(data.buffer, data.byteOffset, 2 * n);
+  const lo = new Uint32Array(n), first = d[HIGH_WORD]!;
+  let changed = 0;
+  for (let i = 0; i < n; i++) {
+    if (valid !== null && valid[i] === 0) { continue; }
+    lo[i] = d[2 * i + LOW_WORD]! ^ flip;
+    changed |= d[2 * i + HIGH_WORD]! ^ first;
+  }
+  // Nearby IDs and timestamps often share the upper 32 bits.
+  if (changed === 0) { return [lo]; }
+  const hi = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (valid === null || valid[i] === 1) { hi[i] = d[2 * i + HIGH_WORD]! ^ bias ^ flip; }
+  }
+  return [lo, hi];
 }
 function doubles(d: Float64Array, n: number, valid: Uint8Array | null, flip: number, tail: Uint32Array[]): Uint32Array[] {
   const lo = new Uint32Array(n), hi = new Uint32Array(n);

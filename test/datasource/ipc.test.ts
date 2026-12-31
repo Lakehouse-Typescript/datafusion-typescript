@@ -84,6 +84,23 @@ test('wide integers stay exact', async () => {
   assert.ok(back!.columns[0]!.data instanceof BigInt64Array);
 });
 
+test('a late wide integer preserves earlier rows and skips null payloads', async () => {
+  const n = 4097, last = (1n << 64n) - 1n;
+  const data = BigUint64Array.from({ length: n }, (_, i) => BigInt(i));
+  data[0] = last;
+  data[n - 1] = last;
+  const valid = new Uint8Array(n).fill(1);
+  valid[0] = 0;
+  const s = new Schema([new Field('id', D.UInt64)]);
+  const column = new Vector(D.UInt64, n, data, valid);
+  const bytes = write(s, [new RecordBatch(s, [column])], { format: 'stream' });
+  const [back] = (await read(bytes, 'stream', {}, 127)).batches;
+  const ids = back!.columns[0]!;
+  assert.ok(ids.data instanceof BigUint64Array);
+  assert.equal(ids.data[0], 0n);
+  assert.deepEqual([...ids], [...column]);
+});
+
 test('growing dictionaries are sent as deltas', async () => {
   const s = new Schema([new Field('d', D.Dictionary(D.Int8, D.Utf8))]), dict = (...x: string[]): Vector => Vector.from(D.Utf8, x), type = s.fields[0]!.type;
   const a = dict('x', 'y'), col = (codes: number[], d: Vector): RecordBatch => new RecordBatch(s, [Vector.encoded(type, Int32Array.from(codes), d)], codes.length);
