@@ -3,6 +3,7 @@ import { columnAt } from '../logical/builder.ts';
 import { AliasExpr, type Expr, literal } from '../logical/expr.ts';
 import { EmptyRelation, type Join, type LogicalPlan, Projection, Union } from '../logical/plan.ts';
 import type { OptimizerRule } from './rule.ts';
+import { hasTotal } from './utils.ts';
 
 const isEmpty = (p: LogicalPlan): boolean => p.kind === 'empty' && !p.oneRow;
 const nothing = (p: LogicalPlan): LogicalPlan => new EmptyRelation(false, p.schema);
@@ -32,11 +33,6 @@ function union(p: Union): LogicalPlan {
   if (plans.length > 1) return new Union(plans, s);
   return only.schema.equals(s) ? only : new Projection(s.fields.map((f, i) => new AliasExpr(columnAt(only.schema, i), f.field.name, f.qualifier)), only);
 }
-/** Whether an aggregate returns a row even without input. */
-const hasTotal = (group: readonly Expr[]): boolean => {
-  const g = group[0];
-  return g === undefined || (g.kind === 'groupingSet' && (g.type !== 'GROUPING SETS' || g.sets.some((s) => s.length === 0)));
-};
 /** Replaces nodes that cannot return rows because an input returns none. */
 export const propagateEmptyRelation: OptimizerRule = {
   name: 'propagate_empty_relation',

@@ -10,7 +10,7 @@ import { DataFusionError, internalErr } from '../util/errors.ts';
 import { isExtraction } from './leaf-expressions.ts';
 import { reorderPredicates, sameSet, simplifyPredicates } from './predicates.ts';
 import type { OptimizeContext, OptimizerRule } from './rule.ts';
-import { columnMap, firstMatch, isFalseOnNull, nameMap, placementOf, preservedInOn, preservedInputs, readsOnly, replaceColumns, replaceNames, withFilters } from './utils.ts';
+import { columnMap, firstMatch, hasTotal, isFalseOnNull, nameMap, placementOf, preservedInOn, preservedInputs, readsOnly, replaceColumns, replaceNames, withFilters } from './utils.ts';
 
 function split<T>(xs: readonly T[], f: (x: T) => boolean): [yes: T[], no: T[]] {
   const yes: T[] = [], no: T[] = [];
@@ -23,9 +23,24 @@ function pushFilter(f: Filter, ctx: OptimizeContext): LogicalPlan {
   const p = f.input, e = f.predicate;
   if (e.kind === 'literal' && e.value.type.kind === 'Boolean' && e.value.value === false) return new EmptyRelation(false, p.schema);
   if (countsRows(p)) return f;
+  // Keep the scan's inexact checks and the remaining conditions in one filter.
+  if (p.kind === 'tableScan') { return intoScan(f, p); }
+  // A volatile call belongs to the rows at this point in the plan. Moving it can
+  // sample inputs instead of groups, joined pairs or individual list elements.
+  if (!isVolatile(e)) { return pushNonVolatile(f, ctx); }
+  const [keep, push] = split(conjuncts(e), isVolatile);
+  if (push.length === 0) { return f; }
+  const movable = new Filter(andAll(push)!, p), moved = pushNonVolatile(movable, ctx);
+  return moved === movable ? f : withFilters(keep, moved);
+}
+
+function pushNonVolatile(f: Filter, ctx: OptimizeContext): LogicalPlan {
+  const p = f.input, e = f.predicate;
   const under = (x: LogicalPlan): Filter => new Filter(e, x);
   switch (p.kind) {
-    case 'filter': return pushFilter(new Filter(andAll(dedupe([...conjuncts(p.predicate), ...conjuncts(e)]))!, p.input), ctx);
+    case 'filter':
+      if (isVolatile(p.predicate)) { return f; }
+      return pushFilter(new Filter(andAll(dedupe([...conjuncts(p.predicate), ...conjuncts(e)]))!, p.input), ctx);
     case 'repartition': case 'distinct': case 'distinctOn': case 'sort': return mapInputs(p, under);
     case 'subqueryAlias': case 'union': return mapInputs(p, (x) => new Filter(replaceNames(e, nameMap(p.schema, x.schema)), x));
     case 'projection': return throughProjection(f, p);
@@ -34,7 +49,6 @@ function pushFilter(f: Filter, ctx: OptimizeContext): LogicalPlan {
     case 'unnest': return throughUnnest(f, p);
     case 'join': return pushJoin(p, conjuncts(e), ctx) ?? f;
     case 'asofJoin': return throughAsOf(f, p);
-    case 'tableScan': return intoScan(f, p);
     case 'materializedCte': return new MaterializedCte(p.id, p.name, p.cte, under(p.body));
     default: return f;
   }
@@ -68,6 +82,8 @@ const bare = (e: Expr): Expr => { while (e.kind === 'alias') e = e.expr; return 
 
 /** Predicates that only read group keys hold for all rows of a group or none. */
 function throughAggregate(f: Filter, a: Aggregate): LogicalPlan {
+  // Filtering every input row still produces a total. HAVING can remove that row.
+  if (hasTotal(a.group)) { return f; }
   const name = (e: Expr): string => exprKey(outputColumn(e)), keys = new Set(a.group.filter((e) => !isVolatile(e)).map(name)), by = new Map(a.group.map((e) => [name(e), bare(e)]));
   const [push, keep] = split(conjuncts(f.predicate), (e) => !some(e, (x) => x.kind === 'column' && !keys.has(exprKey(x))));
   return below(f, a, push.map((e) => replaceColumns(e, by)), keep);
@@ -85,7 +101,7 @@ function throughWindow(f: Filter, w: Window): LogicalPlan {
     });
     return ok;
   };
-  const [push, keep] = split(conjuncts(f.predicate), (e) => !isVolatile(e) && onlyKeys(e));
+  const [push, keep] = split(conjuncts(f.predicate), onlyKeys);
   return below(f, w, push, keep);
 }
 function throughUnnest(f: Filter, u: Unnest): LogicalPlan {
@@ -94,7 +110,7 @@ function throughUnnest(f: Filter, u: Unnest): LogicalPlan {
   return below(f, u, push, keep);
 }
 function throughAsOf(f: Filter, j: AsOfJoin): LogicalPlan {
-  const ls = j.left.schema, [push, keep] = split(conjuncts(f.predicate), (e) => !isVolatile(e) && !some(e, (x) => x.kind === 'column' && firstMatch(ls, x) < 0));
+  const ls = j.left.schema, [push, keep] = split(conjuncts(f.predicate), (e) => !some(e, (x) => x.kind === 'column' && firstMatch(ls, x) < 0));
   if (push.length === 0) return f;
   const twin = new Map(j.on.flatMap(([l, r]) => (l.kind === 'column' && r.kind === 'column' ? [[exprKey(l), r] as const] : [])));
   const right = push.filter((e) => { const c = columnsOf(e); return c.length > 0 && c.every((x) => twin.has(exprKey(x))); }).map((e) => replaceColumns(e, twin));
@@ -113,7 +129,9 @@ function intoScan(f: Filter, scan: TableScan): LogicalPlan {
 // ---- joins ----
 /** Pushes the predicates above a join, and those of its ON clause, into its inputs. Null when none can move. */
 function pushJoin(j: Join, above: readonly Expr[], ctx: OptimizeContext): LogicalPlan | null {
-  const on = j.filter === null ? [] : conjuncts(j.filter), implied = impliedPredicates(j, above, on, ctx);
+  // Only repeatable ON conditions can imply filters on the inputs.
+  const [pinned, on] = split(j.filter === null ? [] : conjuncts(j.filter), isVolatile);
+  const implied = impliedPredicates(j, above, on, ctx);
   if (above.length === 0 && on.length === 0 && implied.length === 0) return null;
   const ls = j.left.schema, rs = j.right.schema, inner = j.type === 'Inner';
   let [lKeeps, rKeeps] = preservedInputs(j.type), [lOn, rOn] = preservedInOn(j.type);
@@ -132,7 +150,7 @@ function pushJoin(j: Join, above: readonly Expr[], ctx: OptimizeContext): Logica
   if (lOn) left.push(...weaker(restOn, ls));
   if (rOn) right.push(...weaker(restOn, rs));
   if (conditions.length === 0 && left.length === 0 && right.length === 0) return null;
-  return withFilters(keep, withSchema(j.with({ left: withFilters(left, j.left), right: withFilters(right, j.right), filter: andAll([...conditions, ...restOn]) }), j.schema));
+  return withFilters(keep, withSchema(j.with({ left: withFilters(left, j.left), right: withFilters(right, j.right), filter: andAll([...conditions, ...restOn, ...pinned]) }), j.schema));
 }
 const canJoinOn = (e: Expr): boolean => !some(e, (x) => {
   switch (x.kind) {

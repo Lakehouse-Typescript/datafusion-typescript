@@ -15,7 +15,7 @@ import { BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts';
 import { NotIn, type SeenByNotIn } from './join-not-in.ts';
 import { marks, matched, range, rowsWhere, unmatched, withUnmatched } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
-import { type ColumnIndex, type JoinMetrics, combine, emitsLeftAtEnd, emptyLeftEndsJoin, filterPairs, isExistence, joinMetrics, noKeysEndJoin } from './join-utils.ts';
+import { type ColumnIndex, type JoinMetrics, combine, emitsLeftAtEnd, emptyLeftEndsJoin, isExistence, joinMetrics, matchPairs, noKeysEndJoin } from './join-utils.ts';
 import { gatherMarks, leaveMarks, mergeMarks, partitionsHere } from './parallel/marks.ts';
 
 interface Metrics extends JoinMetrics { readonly byPosition: Metric }
@@ -148,13 +148,18 @@ class Probe {
   }
   get isDone(): boolean { return this.batch === null; }
   /** The next part of the result, null if it has no rows. */
-  next(): RecordBatch | null {
-    const { type, filter, schema, columns } = this.plan, b = this.batch!, n = b.numRows, { batch, visited, table } = this.build;
+  next(ctx: TaskContext): RecordBatch | null | Promise<RecordBatch | null> {
+    const { type, filter } = this.plan, b = this.batch!, n = b.numRows, { batch, table } = this.build;
     if (filter === null && isExistence(type)) return this.existence(b);
     const m = table.pairs(this.found, this.at, this.li, this.ri), last = this.at.row === n;
     if (this.m !== null) this.count(this.ri.subarray(0, m));
-    let li = this.li.subarray(0, m), ri = this.ri.subarray(0, m);
-    if (filter !== null) ({ li, ri } = filterPairs(filter, batch, li, b, ri));
+    const li = this.li.subarray(0, m), ri = this.ri.subarray(0, m);
+    if (filter === null) { return this.finishPairs(li, ri, last); }
+    const kept = matchPairs(filter, batch, li, b, ri, ctx);
+    return kept instanceof Promise ? kept.then((p) => this.finishPairs(p.li, p.ri, last)) : this.finishPairs(kept.li, kept.ri, last);
+  }
+  private finishPairs(li: Int32Array, ri: Int32Array, last: boolean): RecordBatch | null {
+    const { type, schema, columns } = this.plan, b = this.batch!, n = b.numRows, { batch, visited } = this.build;
     if (visited !== null) for (let k = 0; k < li.length; k++) visited[li[k]!] = 1;
     const { from } = this, joined = ri.length === 0 ? null : ri[ri.length - 1]!, to = last ? n : (joined ?? -1) + 1;
     if (joined !== null) this.from = joined + 1;
@@ -225,12 +230,12 @@ async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: Tas
     let stop = m?.joinTime.time();
     await probe.start(batch, ctx);
     while (!probe.isDone) {
-      const part = probe.next();
+      const next = probe.next(ctx), part = next instanceof Promise ? await next : next;
       stop?.();
       if (part !== null) out.push(part);
       if (plan.right.isUnbounded) out.finish();
       for (let r = out.take(); r !== null; r = out.take()) yield r;
-      if (out.isFull) { out.finish(); for (let r = out.take(); r !== null; r = out.take()) yield r; return; }
+      if (out.isFull) { out.finish(); yield* out.drain(); return; }
       await ctx.breathe();
       stop = m?.joinTime.time();
     }
@@ -247,5 +252,5 @@ async function* joined(plan: HashJoinExec, b: Build, partition: number, ctx: Tas
     }
   }
   out.finish();
-  for (let r = out.take(); r !== null; r = out.take()) yield r;
+  yield* out.drain();
 }

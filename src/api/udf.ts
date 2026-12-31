@@ -65,9 +65,11 @@ function complete(vs: readonly Vector[], n: number): Uint8Array | null {
   for (const v of vs) if (v.nullCount > 0) { out ??= new Uint8Array(n).fill(1); for (let i = 0; i < n; i++) if (v.isNull(i)) out[i] = 0; }
   return out;
 }
-/** Runs a function over columns, or once if all arguments are constant. */
-function over(args: readonly Datum[], n: number, type: DataType, run: (vs: readonly Vector[], n: number) => Vector): Datum {
-  if (args.length === 0 || !args.every((a) => a instanceof Scalar)) return run(args.map((a) => toVector(a, n)), n);
+// Only repeatable functions can share one result across rows with constant arguments.
+function over(args: readonly Datum[], n: number, type: DataType, volatility: Volatility, run: (vs: readonly Vector[], n: number) => Vector): Datum {
+  if (volatility === 'volatile' || args.length === 0 || !args.every((a) => a instanceof Scalar)) {
+    return run(args.map((a) => toVector(a, n)), n);
+  }
   return new Scalar(type, run(args.map((a) => toVector(a, 1)), 1).get(0));
 }
 
@@ -77,7 +79,7 @@ export interface UdfOptions<A extends Types, R extends DataType, N extends boole
   readonly nulls?: N | undefined;
   /**
    * `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out.
-   * `stable`: that is so within a query. `volatile`: every call counts, as for random numbers.
+   * `stable`: that is so within a query. A `volatile` function runs for each row even when all arguments are constants.
    */
   readonly volatility?: Volatility | undefined;
   /** Computes the result of one row. */
@@ -93,10 +95,10 @@ export interface UdfOptions<A extends Types, R extends DataType, N extends boole
  * ```
  */
 export function udf<const A extends Types, const R extends DataType, const N extends boolean = false, const I extends RowOptions['integers'] = undefined, const D extends RowOptions['decimals'] = undefined, const X extends RowOptions['dates'] = undefined>(options: UdfOptions<A, R, N, Shown<I, D, X>> & Shows<I, D, X>): UserFunction<A, R, ScalarFunction> {
-  const { returns, name, nulls = false } = options, run = options.run as (...args: unknown[]) => unknown;
+  const { returns, name, nulls = false, volatility = 'immutable' } = options, run = options.run as (...args: unknown[]) => unknown;
   return scalarCall({
-    ...common(options, options.volatility ?? 'immutable'), strict: !nulls, returnType: () => returns,
-    invoke: (args, ctx) => over(args, ctx.n, returns, (vs, n) => {
+    ...common(options, volatility), strict: !nulls, returnType: () => returns,
+    invoke: (args, ctx) => over(args, ctx.n, returns, volatility, (vs, n) => {
       const cols = vs.map((v) => vectorValues(v, options, name)), live = nulls ? null : complete(vs, n), out: unknown[] = new Array(n);
       try {
         const [a, b] = cols;
@@ -146,6 +148,7 @@ export function asyncUdf<const A extends Types, const R extends DataType, const 
 }
 /** Defines a function of whole columns, for `columnUdf`. */
 export interface ColumnUdfOptions<A extends Types, R extends DataType> extends FunctionInfo<A, R> {
+  /** A `volatile` function receives the full batch even when all arguments are constants. */
   readonly volatility?: Volatility | undefined;
   /**
    * Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. `column.data` has the values
@@ -155,10 +158,10 @@ export interface ColumnUdfOptions<A extends Types, R extends DataType> extends F
 }
 /** A function that gets whole columns. This is the fastest kind, and has to take care of nulls itself. */
 export function columnUdf<const A extends Types, const R extends DataType>(options: ColumnUdfOptions<A, R>): UserFunction<A, R, ScalarFunction> {
-  const { returns, name } = options, run = options.run as (columns: readonly Vector[], rows: number) => Vector | ArrayLike<unknown>;
+  const { returns, name, volatility = 'immutable' } = options, run = options.run as (columns: readonly Vector[], rows: number) => Vector | ArrayLike<unknown>;
   return scalarCall({
-    ...common(options, options.volatility ?? 'immutable'), returnType: () => returns,
-    invoke: (args, ctx) => over(args, ctx.n, returns, (vs, n) => {
+    ...common(options, volatility), returnType: () => returns,
+    invoke: (args, ctx) => over(args, ctx.n, returns, volatility, (vs, n) => {
       let r: Vector | ArrayLike<unknown>;
       try { r = run(vs.map((v) => v.plain()), n); } catch (e) { throw failed(name, e); }
       if (r.length !== n) throw failed(name, new Error(`it returned ${r.length} values for ${n} rows`));

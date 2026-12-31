@@ -76,10 +76,16 @@ export function preservedInOn(t: JoinType): readonly [left: boolean, right: bool
 export function splitJoinKeys(filter: Expr, l: DFSchema, r: DFSchema, op: '=' | 'IS NOT DISTINCT FROM' = '='): { keys: JoinPair[]; rest: Expr | null } {
   const keys: JoinPair[] = [], rest: Expr[] = [];
   for (const e of conjuncts(filter)) {
-    const p = e.kind === 'binary' && e.op === op ? equiPair(e.left, e.right, l, r) : null;
+    const p = e.kind === 'binary' && e.op === op && !isVolatile(e) ? equiPair(e.left, e.right, l, r) : null;
     if (p !== null && canHash(typeOf(p[0], l)) && canHash(typeOf(p[1], r))) keys.push(p); else rest.push(e);
   }
   return { keys, rest: andAll(rest) };
+}
+
+/** Whether an aggregate returns a row even without input. */
+export function hasTotal(group: readonly Expr[]): boolean {
+  const g = group[0];
+  return g === undefined || (g.kind === 'groupingSet' && (g.type !== 'GROUPING SETS' || g.sets.some((s) => s.length === 0)));
 }
 
 // ---- duplicates and nulls ----

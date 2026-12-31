@@ -6,14 +6,13 @@ import { scalarEq } from '../arrow/scalar.ts';
 import { Scalar, Vector } from '../arrow/vector.ts';
 import { planShow } from '../catalog/information-schema.ts';
 import { planCopy } from '../datasource/copy.ts';
-import { AsyncFuncExec, extractAsync } from '../exec/async.ts';
+import { AsyncFuncExec, extractAsync, projectWithAsync } from '../exec/async.ts';
 import { EmptyExec, PlaceholderRowExec } from '../exec/basic.ts';
 import { MaterializedCteExec, MaterializedCteScanExec, ScalarSubqueryExec } from '../exec/cte.ts';
 import { AnalyzeExec, ExplainExec, type PlanStage } from '../exec/explain.ts';
 import { FilterExec } from '../exec/filter.ts';
 import { GlobalLimitExec, LocalLimitExec } from '../exec/limit.ts';
 import { RepartitionExec } from '../exec/partition.ts';
-import { ProjectionExec } from '../exec/project.ts';
 import { RecursiveQueryExec } from '../exec/recursive.ts';
 import { SortExec } from '../exec/sort.ts';
 import { DataSourceExec, MemorySource } from '../exec/source.ts';
@@ -207,8 +206,8 @@ function valuesPlan(p: Values, ctx: ExprContext): ExecutionPlan {
 }
 function projectionPlan(p: Projection, input: ExecutionPlan, ctx: ExprContext): ExecutionPlan {
   const s = p.input.schema, name = (e: Expr): string => (e.kind === 'column' && s.has(e.relation, e.name) ? input.schema.fields[s.indexOf(e.relation, e.name)]!.name : physicalName(e));
-  const exprs: ProjectionExpr[] = p.exprs.map((e) => ({ expr: planExpr(e, s, ctx), name: name(e) })), later = extractAsync(exprs.map((e) => e.expr), input);
-  return later === null ? new ProjectionExec(exprs, input, p.schema.toArrow()) : new ProjectionExec(exprs.map((e, i) => ({ expr: later.exprs[i]!, name: e.name })), new AsyncFuncExec(later.calls, input), p.schema.toArrow());
+  const exprs: ProjectionExpr[] = p.exprs.map((e) => ({ expr: planExpr(e, s, ctx), name: name(e) }));
+  return projectWithAsync(exprs, input, p.schema.toArrow());
 }
 function partitioningOf(p: LogicalPartitioning, { schema }: LogicalPlan, ctx: ExprContext): Partitioning {
   switch (p.k) {

@@ -16,6 +16,7 @@ import { type Emission, type ExecutionPlan, PlanProperties, type TaskContext, bo
 import { ProjectionMapping } from '../physical/projection.ts';
 import { type ColumnStatistics, type Precision, type Statistics, UNKNOWN_COLUMN, exactly, inexact, inexactColumn, least, most, plus, roughly, times, unknownStatistics } from '../physical/statistics.ts';
 import { ProjectionExec, asColumns } from './project.ts';
+import { asyncPredicate } from './async.ts';
 
 export type JoinOn = readonly (readonly [left: PhysicalExpr, right: PhysicalExpr])[];
 export type Side = 'left' | 'right';
@@ -28,7 +29,11 @@ export class JoinFilter {
   readonly expr: PhysicalExpr;
   readonly columns: readonly ColumnIndex[];
   readonly schema: Schema;
-  constructor(expr: PhysicalExpr, columns: readonly ColumnIndex[], schema: Schema) { this.expr = expr; this.columns = columns; this.schema = schema; }
+  readonly evaluateAsync: ReturnType<typeof asyncPredicate>;
+  constructor(expr: PhysicalExpr, columns: readonly ColumnIndex[], schema: Schema) {
+    this.expr = expr; this.columns = columns; this.schema = schema;
+    this.evaluateAsync = asyncPredicate(expr, schema);
+  }
   /** The same condition for a join with its inputs exchanged. */
   swap(): JoinFilter { return new JoinFilter(this.expr, this.columns.map((c) => ({ side: other(c.side), index: c.index })), this.schema); }
   evaluate(columns: readonly Vector[], n: number): Datum { return this.expr.evaluate(new RecordBatch(this.schema, columns, n)); }
@@ -329,9 +334,18 @@ export function passingPairs(f: JoinFilter, left: RecordBatch, li: Int32Array, r
   return li.length === 0 ? null : passing(f.evaluate(f.columns.map((c) => (c.side === 'left' ? left.columns[c.index]!.take(li) : right.columns[c.index]!.take(ri))), li.length));
 }
 /** Keeps the pairs of rows for which the filter is true. */
-export function filterPairs(f: JoinFilter, left: RecordBatch, li: Int32Array, right: RecordBatch, ri: Int32Array): { readonly li: Int32Array; readonly ri: Int32Array } {
-  const rows = passingPairs(f, left, li, right, ri);
+export function filterPairs(f: JoinFilter, left: RecordBatch, li: Int32Array, right: RecordBatch, ri: Int32Array): Pairs {
+  return keepPairs(li, ri, passingPairs(f, left, li, right, ri));
+}
+interface Pairs { readonly li: Int32Array; readonly ri: Int32Array }
+function keepPairs(li: Int32Array, ri: Int32Array, rows: Int32Array | null): Pairs {
   return rows === null || rows.length === li.length ? { li, ri } : { li: pick(li, rows), ri: pick(ri, rows) };
+}
+/** Only suspend the caller when a filter needs an asynchronous function. */
+export function matchPairs(f: JoinFilter, left: RecordBatch, li: Int32Array, right: RecordBatch, ri: Int32Array, ctx: TaskContext): Pairs | Promise<Pairs> {
+  if (f.evaluateAsync === null || li.length === 0) { return filterPairs(f, left, li, right, ri); }
+  const batch = combine(f.schema, f.columns, left, li, right, ri, li.length);
+  return f.evaluateAsync(batch, ctx).then((d) => keepPairs(li, ri, passing(d)));
 }
 const NO_ROWS = new Int32Array(0);
 /** Positions where a condition is true; null for all of them. */

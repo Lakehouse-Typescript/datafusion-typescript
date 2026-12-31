@@ -13,10 +13,12 @@ class RowTest {
   private readonly fixed: readonly { readonly at: number; readonly from: number }[];
   private readonly schema: Schema;
   private readonly columns: readonly number[];
-  /** Lambdas find their parameters behind the columns: then the one row is repeated instead of filled in. */
+  private readonly evaluateAsync: JoinFilter['evaluateAsync'];
+  /** Lambdas and extracted async calls need the original column positions. */
   private readonly repeats: boolean;
   constructor(f: JoinFilter, one: Side) {
-    this.repeats = some(f.expr, (x) => x.kind === 'lambda');
+    this.evaluateAsync = f.evaluateAsync;
+    this.repeats = this.evaluateAsync !== null || some(f.expr, (x) => x.kind === 'lambda');
     if (this.repeats) { this.expr = f.expr; this.schema = f.schema; this.fixed = f.columns.flatMap((c, i) => (c.side === one ? [{ at: i, from: c.index }] : [])); this.columns = f.columns.map((c) => (c.side === one ? -1 : c.index)); return; }
     const { fields } = f.schema, position = new Map<number, number>(), fixed: { at: number; from: number }[] = [], columns: number[] = [];
     f.columns.forEach((c, i) => { if (c.side === one) fixed.push({ at: i, from: c.index }); else { position.set(i, columns.length); columns.push(c.index); } });
@@ -28,11 +30,12 @@ class RowTest {
   view(b: RecordBatch): RecordBatch { return new RecordBatch(this.schema, this.columns.map((i, at) => (i < 0 ? Vector.empty(this.schema.fields[at]!.type) : b.columns[i]!)), b.numRows); }
   use(b: RecordBatch, row: number): void { for (const { at, from } of this.fixed) this.values.set(at, Scalar.fromVector(b.columns[from]!, row)); }
   /** Positions of the rows that pass; null for all. */
-  test(view: RecordBatch): Int32Array | null {
+  test(view: RecordBatch, ctx: TaskContext): Int32Array | null | Promise<Int32Array | null> {
     if (!this.repeats) return passing(this.expr.evaluate(view));
     const columns = view.columns.slice();
     for (const { at } of this.fixed) columns[at] = this.values.get(at)!.toVector(view.numRows);
-    return passing(this.expr.evaluate(new RecordBatch(this.schema, columns, view.numRows)));
+    const batch = new RecordBatch(this.schema, columns, view.numRows);
+    return this.evaluateAsync === null ? passing(this.expr.evaluate(batch)) : this.evaluateAsync(batch, ctx).then(passing);
   }
 }
 /** Receives pairs of rows in order: by left row, then by right row. The arrays are used again afterwards. */
@@ -92,7 +95,7 @@ export class PairFinder {
       if (sink === null && left !== null && left[i] === 1) continue;
       if ((i & 15) === 15) await ctx.breathe();
       t.use(this.left, i);
-      const rows = t.test(view), n = rows === null ? r : rows.length;
+      const result = t.test(view, ctx), rows = result instanceof Promise ? await result : result, n = rows === null ? r : rows.length;
       if (n === 0) continue;
       if (left !== null) left[i] = 1;
       if (right !== null) {
@@ -111,18 +114,31 @@ export class PairFinder {
         if (sink === null && right !== null && right[j] === 1) continue;
         if ((j & 15) === 15) await ctx.breathe();
         t.use(b, j);
-        const rows = (found[j] = t.test(view));
+        const result = t.test(view, ctx), rows = (found[j] = result instanceof Promise ? await result : result);
         if (rows === null || rows.length > 0) { if (right !== null) right[j] = 1; }
         if (left !== null) { if (rows === null) left.fill(1, base, base + n); else for (let k = 0; k < rows.length; k++) left[base + rows[k]!] = 1; }
         if (sink !== null) { if (rows === null) for (let i = 0; i < n; i++) counts[i + 1]!++; else for (let k = 0; k < rows.length; k++) counts[rows[k]! + 1]!++; }
       }
-      if (sink === null) continue;
-      // The pairs are sorted by right row now; sort them by left row.
-      for (let i = 0; i < n; i++) counts[i + 1]! += counts[i]!;
-      const total = counts[n]!, ri = new Int32Array(total), next = counts.slice();
-      for (let j = 0; j < r; j++) { const rows = found[j]!; if (rows === null) for (let i = 0; i < n; i++) ri[next[i]!++] = j; else for (let k = 0; k < rows.length; k++) ri[next[rows[k]!]!++] = j; }
-      for (let i = 0; i < n; i++) if (counts[i + 1]! > counts[i]!) this.add(base + i, ri.subarray(counts[i]!, counts[i + 1]!), counts[i + 1]! - counts[i]!, sink);
+      if (sink !== null) { this.emitByLeft(found, base, counts, sink); }
     }
     if (sink !== null) this.flush(sink);
+  }
+  /** The pairs are sorted by right row. Emit them in left row order. */
+  private emitByLeft(found: readonly (Int32Array | null)[], base: number, counts: Int32Array, sink: PairSink): void {
+    const n = counts.length - 1;
+    for (let i = 0; i < n; i++) { counts[i + 1]! += counts[i]!; }
+    const ri = new Int32Array(counts[n]!), next = counts.slice();
+    for (let j = 0; j < found.length; j++) {
+      const rows = found[j]!;
+      if (rows === null) {
+        for (let i = 0; i < n; i++) { ri[next[i]!++] = j; }
+      } else {
+        for (let k = 0; k < rows.length; k++) { ri[next[rows[k]!]!++] = j; }
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const from = counts[i]!, to = counts[i + 1]!;
+      if (to > from) { this.add(base + i, ri.subarray(from, to), to - from, sink); }
+    }
   }
 }

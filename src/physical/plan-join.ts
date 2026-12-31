@@ -2,7 +2,7 @@
 /* Chooses the operator for a join. */
 import { Schema } from '../arrow/datatype.ts';
 import type { Config } from '../session/config.ts';
-import { AsyncFuncExec, extractAsync } from '../exec/async.ts';
+import { projectWithAsync } from '../exec/async.ts';
 import { AsOfJoinExec } from '../exec/join-asof.ts';
 import { CrossJoinExec } from '../exec/join-cross.ts';
 import { HashJoinExec } from '../exec/join-hash.ts';
@@ -11,7 +11,7 @@ import { NestedLoopJoinExec } from '../exec/join-nested.ts';
 import { PiecewiseMergeJoinExec, type RangeOp } from '../exec/join-piecewise.ts';
 import { type ColumnIndex, JoinFilter } from '../exec/join-utils.ts';
 import { ProjectionExec } from '../exec/project.ts';
-import { type ColumnExpr, type Expr, columnsOf, conjuncts, dedupe, exprKey, unalias } from '../logical/expr.ts';
+import { type ColumnExpr, type Expr, columnsOf, conjuncts, dedupe, exprKey, isVolatile, unalias } from '../logical/expr.ts';
 import type { AsOfJoin, Join, JoinType } from '../logical/plan.ts';
 import { DFSchema } from '../logical/schema.ts';
 import { fieldOf } from '../logical/types.ts';
@@ -32,9 +32,8 @@ function withKeys(plan: ExecutionPlan, s: DFSchema, keys: readonly Expr[], ctx: 
   // Casts have no name of their own.
   const named = keys.map((k) => (k.kind === 'cast' ? k.alias(k.toString()) : k)), added = dedupe(named.filter((k) => k.kind !== 'column'));
   const schema = new DFSchema([...s.fields, ...added.map((e) => ({ qualifier: null, field: fieldOf(e, s) }))], s.metadata);
-  const exprs = [...passOn(plan.schema), ...added.map((e) => ({ expr: planExpr(e, s, ctx), name: e.outName }))], later = extractAsync(exprs.map((e) => e.expr), plan);
-  const input = later === null ? plan : new AsyncFuncExec(later.calls, plan);
-  const below = new ProjectionExec(later === null ? exprs : exprs.map((e, i) => ({ expr: later.exprs[i]!, name: e.name })), input, schema.toArrow());
+  const exprs = [...passOn(plan.schema), ...added.map((e) => ({ expr: planExpr(e, s, ctx), name: e.outName }))];
+  const below = projectWithAsync(exprs, plan, schema.toArrow());
   return { plan: below, schema, keys: named.map((k) => (k.kind === 'column' ? planExpr(k, s, ctx) : new Column(k.outName, s.length + added.findIndex((a) => exprKey(a) === exprKey(k))))), added: added.length };
 }
 function joinFilter(e: Expr, l: JoinInput, r: JoinInput, ctx: ExprContext): JoinFilter {
@@ -49,7 +48,7 @@ const REVERSED: Record<RangeOp, RangeOp> = { '<': '>', '<=': '>=', '>': '<', '>=
 const isRange = (op: string): op is RangeOp => op in REVERSED;
 /** The comparison of a column on the left with one on the right, if the whole condition is that. */
 function rangeCondition(e: Expr, l: DFSchema, r: DFSchema): { readonly left: Expr; readonly op: RangeOp; readonly right: Expr } | null {
-  if (e.kind !== 'binary' || !isRange(e.op)) return null;
+  if (e.kind !== 'binary' || !isRange(e.op) || isVolatile(e)) { return null; }
   const reads = (x: Expr, s: DFSchema): boolean => columnsOf(x).some((c) => find(s, c) >= 0), side = (x: Expr): string => (reads(x, l) ? 'l' : '') + (reads(x, r) ? 'r' : '');
   const a = side(e.left), b = side(e.right);
   return a === 'l' && b === 'r' ? { left: e.left, op: e.op, right: e.right } : a === 'r' && b === 'l' ? { left: e.right, op: REVERSED[e.op], right: e.left } : null;
@@ -68,13 +67,16 @@ function operator(join: Join, l: JoinInput, r: JoinInput, config: Config, ctx: E
   const { type, nullEqualsNull, nullAware, nullAwareKeys } = join, filter = join.filter === null ? null : joinFilter(join.filter, l, r, ctx), on = l.keys.map((k, i) => [k, r.keys[i]!] as const);
   const partitions = config.num('execution.target_partitions'), split = partitions > 1 && config.bool('optimizer.repartition_joins') && !nullAware;
   if (on.length > 0) {
-    if (split && !config.bool('optimizer.prefer_hash_join')) return new SortMergeJoinExec(l.plan, r.plan, on, { filter, type, nullEqualsNull });
+    // Sort-merge filters are synchronous. Hash joins can await each batch of candidate pairs.
+    if (split && !config.bool('optimizer.prefer_hash_join') && (filter === null || filter.evaluateAsync === null)) {
+      return new SortMergeJoinExec(l.plan, r.plan, on, { filter, type, nullEqualsNull });
+    }
     return new HashJoinExec(l.plan, r.plan, on, { filter, type, mode: split ? 'Auto' : 'CollectLeft', nullEqualsNull, nullAware, nullAwareKeys });
   }
   if (nullAware) throw planErr(`null_aware ${type} join requires equi-join keys, but the join has none`);
   if (filter === null && type === 'Inner') return new CrossJoinExec(l.plan, r.plan);
   const parts = join.filter === null ? [] : conjuncts(join.filter), range = parts.length === 1 && config.bool('optimizer.enable_piecewise_merge_join') ? rangeCondition(unalias(parts[0]!), l.schema, r.schema) : null;
-  if (range === null) return new NestedLoopJoinExec(l.plan, r.plan, filter, type);
+  if (range === null || (filter !== null && filter.evaluateAsync !== null)) { return new NestedLoopJoinExec(l.plan, r.plan, filter, type); }
   return new PiecewiseMergeJoinExec(l.plan, r.plan, [planExpr(range.left, l.schema, ctx), planExpr(range.right, r.schema, ctx)], range.op, type, partitions);
 }
 export function planAsOfJoin(join: AsOfJoin, left: ExecutionPlan, right: ExecutionPlan, ctx: ExprContext): ExecutionPlan {

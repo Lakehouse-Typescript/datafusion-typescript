@@ -1,8 +1,9 @@
 // Ported from Apache DataFusion's physical-optimizer/projection_pushdown.rs (Apache-2.0).
 /* Moves projections down, and lets joins compare values computed once per input row instead of once per pair. */
 import { type ColumnIndex, JoinFilter, type Side, isExistence } from '../../exec/join-utils.ts';
+import { projectWithAsync } from '../../exec/async.ts';
 import { NestedLoopJoinExec } from '../../exec/join-nested.ts';
-import { ProjectionExec, simplifyProjection } from '../../exec/project.ts';
+import { simplifyProjection } from '../../exec/project.ts';
 import { Schema } from '../../arrow/datatype.ts';
 import { internalErr } from '../../util/errors.ts';
 import { Column, LambdaVariable, type PhysicalExpr, columnsOf, isVolatile, mapChildren, mapUp, some } from '../expr.ts';
@@ -36,7 +37,7 @@ function precompute(input: ExecutionPlan, other: Schema, side: Side, f: JoinFilt
   };
   const e = rewrite(f.expr);
   if (columns.length === width) return null;
-  const plan = new ProjectionExec(exprs, input), of = (c: ColumnIndex): Schema => (c.side === side ? plan.schema : other);
+  const plan = projectWithAsync(exprs, input), of = (c: ColumnIndex): Schema => (c.side === side ? plan.schema : other);
   return { plan, filter: new JoinFilter(remap(e, width, columns.length, (c) => c), columns, new Schema(columns.map((c) => of(c).fields[c.index]!))) };
 }
 /** Leaves out columns that the condition no longer reads. */

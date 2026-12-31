@@ -15,7 +15,7 @@ import { splitBatch } from './batches.ts';
 import { keyOrder } from './join-keys.ts';
 import { rowsWhere } from './join-rows.ts';
 import { type SymmetricHashJoinExec, sortedPart } from './join-symmetric.ts';
-import { type Side, combine, emitsLeftAtEnd, filterPairs, isExistence, swapType } from './join-utils.ts';
+import { type Side, combine, emitsLeftAtEnd, isExistence, matchPairs, swapType } from './join-utils.ts';
 
 /** Whether rows of a side come out, or are left out, when it is known that no further match can appear. */
 const emitsAtEnd = (side: Side, type: JoinType): boolean => emitsLeftAtEnd(side === 'left' ? type : swapType(type));
@@ -174,13 +174,13 @@ class Join {
     this.pruner = leftOrder !== null && rightOrder !== null && filter !== null ? new Pruner(plan) : null;
   }
   /** Joins a batch of one side with the rows of the other. */
-  add(b: RecordBatch, side: Side): RecordBatch | null {
+  async add(b: RecordBatch, side: Side, ctx: TaskContext): Promise<RecordBatch | null> {
     const own = this.halves[side], other = this.halves[side === 'left' ? 'right' : 'left'], from = own.count, parts: RecordBatch[] = [];
     own.add(b);
     if (other.count > 0) {
       const { type, filter, shape } = this.plan, { rows } = other, found = other.pairs(own.keys.map((k) => k.column(b)), b.numRows), left = side === 'left' ? b : rows, right = side === 'left' ? rows : b;
       let li = side === 'left' ? found.other : found.own, ri = side === 'left' ? found.own : found.other;
-      if (filter !== null) ({ li, ri } = filterPairs(filter, left, li, right, ri));
+      if (filter !== null) { ({ li, ri } = await matchPairs(filter, left, li, right, ri, ctx)); }
       own.visit(side === 'left' ? li : ri, from);
       other.visit(side === 'left' ? ri : li, 0);
       if (li.length > 0 && !isExistence(type)) parts.push(combine(shape.schema, shape.columns, left, li, right, ri, li.length));
@@ -237,7 +237,7 @@ export async function* runSymmetricJoin(plan: SymmetricHashJoinExec, partition: 
       }
       if (r.value.numRows === 0) continue;
       if (counts !== null) { counts[side][0].value++; counts[side][1].value += r.value.numRows; }
-      const out = join.add(r.value, side);
+      const out = await join.add(r.value, side, ctx);
       keep(null);
       if (out !== null) yield* put(out);
       const next: Side = side === 'left' ? 'right' : 'left';

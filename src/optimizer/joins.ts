@@ -1,6 +1,6 @@
 // Ported from Apache DataFusion's extract_equijoin_predicate.rs, eliminate_cross_join.rs, filter_null_join_keys.rs and eliminate_outer_join.rs (Apache-2.0).
 import { canHash, columnsIn, equiPair } from '../logical/builder.ts';
-import { BinaryExpr, type ColumnExpr, type Expr, andAll, exprEquals, exprKey, unalias } from '../logical/expr.ts';
+import { BinaryExpr, type ColumnExpr, type Expr, andAll, exprEquals, exprKey, isVolatile, unalias } from '../logical/expr.ts';
 import { Filter, Join, type JoinPair, type JoinType, type LogicalPlan, Projection, mapInputs, mapPlanExprs, mapSubqueries, planSome, recompute, subqueriesOf, withSchema } from '../logical/plan.ts';
 import type { DFSchema } from '../logical/schema.ts';
 import { nullableOf, typeOf } from '../logical/types.ts';
@@ -46,6 +46,11 @@ const isInner = (p: LogicalPlan): p is Join => p.kind === 'join' && p.type === '
 /** Reorder each group of inner joins with the same key comparison independently. */
 function flatten(p: LogicalPlan, keys: JoinKeys, inputs: LogicalPlan[], filters: Expr[]): void {
   if (!isInner(p) || comparison(p) !== keys.op) { inputs.push(p); return; }
+  // Evaluate this condition before another join can multiply the matching pairs.
+  if (p.filter !== null && isVolatile(p.filter)) {
+    inputs.push(new Filter(p.filter, altered(p, { filter: null })));
+    return;
+  }
   if (p.filter !== null) filters.push(p.filter);
   for (const [l, r] of p.on) keys.add(l, r);
   flatten(p.left, keys, inputs, filters);
@@ -54,7 +59,7 @@ function flatten(p: LogicalPlan, keys: JoinKeys, inputs: LogicalPlan[], filters:
 /** Equalities that hold whenever the predicate does: those of both sides of an AND, or common to both sides of an OR. */
 function impliedKeys(e: Expr, out: JoinKeys): void {
   if (e.kind !== 'binary') return;
-  if (e.op === out.op) out.add(e.left, e.right);
+  if (e.op === out.op && !isVolatile(e)) { out.add(e.left, e.right); }
   else if (e.op === 'AND') { impliedKeys(e.left, out); impliedKeys(e.right, out); }
   else if (e.op === 'OR') {
     const l = new JoinKeys(out.op), r = new JoinKeys(out.op);

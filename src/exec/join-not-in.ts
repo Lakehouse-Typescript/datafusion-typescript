@@ -8,7 +8,7 @@ import type { HashJoinExec } from './join-hash.ts';
 import { type BuildMemory, bitmapBytes, hashTableBytes } from './join-memory.ts';
 import { rowsWhere } from './join-rows.ts';
 import { type Cursor, JoinTable } from './join-table.ts';
-import { type JoinFilter, filterPairs, pick } from './join-utils.ts';
+import { type JoinFilter, matchPairs, pick } from './join-utils.ts';
 import { mergeMarks } from './parallel/marks.ts';
 
 /** Rows where one of the columns is null; null if there are none. */
@@ -108,7 +108,7 @@ export class NotIn {
     const li = new Int32Array(ctx.batchSize), ri = new Int32Array(ctx.batchSize), c: Cursor = { row: 0, at: -1 };
     while (c.row < n) {
       const m = table.pairs(found, c, li, ri), l = li.subarray(0, m);
-      this.settle(b, keys, rows === null ? l : pick(rows, l), ri.subarray(0, m), out);
+      await this.settle(b, keys, rows === null ? l : pick(rows, l), ri.subarray(0, m), out, ctx);
       if (keepsRight && c.at >= 0 && out[c.row] === 1) { c.row++; c.at = -1; }
       await ctx.breathe();
     }
@@ -124,7 +124,7 @@ export class NotIn {
       for (let from = 0; from < open.length; from += ctx.batchSize) {
         const part = open.subarray(from, from + ctx.batchSize), m = part.length, mine = new Int32Array(m * k), theirs = new Int32Array(m * k);
         for (let j = 0; j < k; j++) { mine.set(part, j * m); theirs.fill(others[at + j]!, j * m, (j + 1) * m); }
-        if (this.keepsRight) this.settle(b, keys, theirs, mine, out); else this.settle(b, keys, mine, theirs, out);
+        await this.settle(b, keys, this.keepsRight ? theirs : mine, this.keepsRight ? mine : theirs, out, ctx);
         await ctx.breathe();
       }
       at += k;
@@ -132,12 +132,12 @@ export class NotIn {
     }
   }
   /** Marks the pairs whose other values do not differ and which pass the filter. */
-  private settle(b: RecordBatch, keys: readonly Vector[], li: Int32Array, ri: Int32Array, out: Uint8Array): void {
+  private async settle(b: RecordBatch, keys: readonly Vector[], li: Int32Array, ri: Int32Array, out: Uint8Array, ctx: TaskContext): Promise<void> {
     for (let k = 0; this.valueKeys > 1 && k < this.valueKeys && li.length > 0; k++) {
       const rows = maybeEqual(this.keys[k]!.take(li), keys[k]!.take(ri));
       if (rows.length < li.length) { li = pick(li, rows); ri = pick(ri, rows); }
     }
-    if (this.filter !== null) ({ li, ri } = filterPairs(this.filter, this.batch, li, b, ri));
+    if (this.filter !== null) { ({ li, ri } = await matchPairs(this.filter, this.batch, li, b, ri, ctx)); }
     const rows = this.keepsRight ? ri : li;
     for (let i = 0; i < rows.length; i++) out[rows[i]!] = 1;
   }

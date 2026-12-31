@@ -5,7 +5,7 @@ import { zeroOf } from '../../arrow/scalar.ts';
 import { Scalar } from '../../arrow/vector.ts';
 import type { SimplifyInfo } from '../../functions/types.ts';
 import { compareColumns } from '../../logical/builder.ts';
-import { BinaryExpr, CaseExpr, type Expr, InSubqueryExpr, LikeExpr, LiteralExpr, andAll, conjuncts, dedupe, exprEquals, exprKey, isVolatile, mapUp } from '../../logical/expr.ts';
+import { BinaryExpr, CaseExpr, type Expr, InSubqueryExpr, LikeExpr, LiteralExpr, andAll, conjuncts, exprEquals, exprKey, isVolatile, mapUp } from '../../logical/expr.ts';
 import type { DFSchema } from '../../logical/schema.ts';
 import { DataFusionError } from '../../util/errors.ts';
 import type { OptimizeContext } from '../rule.ts';
@@ -131,17 +131,22 @@ function simplifyLogic(e: BinaryExpr, or: boolean, info: SimplifyInfo): Expr | n
   if (neutral(l)) return r;
   if (dominates(r)) return r;
   if (neutral(r)) return l;
-  if ((isNotOf(r, l) && !info.nullable(l)) || (isNotOf(l, r) && !info.nullable(r))) return boolLit(or);
+  if (((isNotOf(r, l) && !info.nullable(l)) || (isNotOf(l, r) && !info.nullable(r))) && !isVolatile(l)) { return boolLit(or); }
   if (chainHas(l, r, op)) return l;
   if (chainHas(r, l, op)) return r;
   if (isOpWith(inner, r, l)) return l;
   if (isOpWith(inner, l, r)) return r;
-  if (or) { const c = commonConditions(l, r); if (c !== null) return c; } else {
-    if (l.kind === 'binary' && r.kind === 'binary' && l.op === '>=' && r.op === '<=' && exprEquals(l.left, r.left) && exprEquals(l.right, r.right)) return l.left.eq(l.right);
-    if (isEqAndOtherNe(l, r)) return l;
-    if (isEqAndOtherNe(r, l)) return r;
+  return (or ? commonConditions(l, r) : combineComparisons(l, r)) ?? joinLists(e, info);
+}
+/** Two bounds on the same value can share an evaluation only if it is repeatable. */
+function combineComparisons(l: Expr, r: Expr): Expr | null {
+  if (l.kind !== 'binary' || r.kind !== 'binary') { return null; }
+  if (l.op === '>=' && r.op === '<=' && exprEquals(l.left, r.left) && exprEquals(l.right, r.right) && !isVolatile(l)) {
+    return l.left.eq(l.right);
   }
-  return joinLists(e, info);
+  if (isEqAndOtherNe(l, r) && !isVolatile(l)) { return l; }
+  if (isEqAndOtherNe(r, l) && !isVolatile(r)) { return r; }
+  return null;
 }
 /** `(a AND b) OR (a AND c)` is `a AND (b OR c)`. */
 function commonConditions(l: Expr, r: Expr): Expr | null {
@@ -150,7 +155,7 @@ function commonConditions(l: Expr, r: Expr): Expr | null {
   const has = left.length === 1 ? (x: Expr) => exprEquals(x, left[0]!) : ((keys) => (x: Expr) => keys.has(exprKey(x)))(new Set(left.map(exprKey)));
   const common = right.filter((x) => has(x) && !isVolatile(x));
   if (common.length === 0) return null;
-  const shared = new Set(common.map(exprKey)), restL = andAll(dedupe(left).filter((x) => !shared.has(exprKey(x)))), restR = andAll(right.filter((x) => !shared.has(exprKey(x)))), both = andAll(common)!;
+  const shared = new Set(common.map(exprKey)), restL = andAll(left.filter((x) => !shared.has(exprKey(x)))), restR = andAll(right.filter((x) => !shared.has(exprKey(x)))), both = andAll(common)!;
   return restL === null || restR === null ? both : both.and(restL.or(restR));
 }
 

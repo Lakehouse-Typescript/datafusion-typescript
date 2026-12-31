@@ -485,7 +485,6 @@ Spark to SQL.
 
 - **`failed(name, e)`** Says in which function an error happened.
 - **`complete(vs, n)`** The rows in which every argument has a value.
-- **`over(args, n, type, run)`** Runs a function over columns, or once if all arguments are constant.
 - **`udf(options)`** A function of one row.
 - **`asyncUdf(options)`** A function of one row that has to be awaited, such as a call to a service.
 - **`columnUdf(options)`** A function that gets whole columns. This is the fastest kind, and has to take care of nulls itself.
@@ -505,7 +504,7 @@ Spark to SQL.
 **UdfOptions**: Defines a function of single rows, for `udf`.
 
 - **`nulls`** Enable to pass null arguments to `run`. By default, a null argument returns null directly.
-- **`volatility`** `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out. `stable`: that is so within a query. `volatile`: every call counts, as for random numbers.
+- **`volatility`** `immutable` (the default): equal arguments always give equal results, so calls can be computed early or left out. `stable`: that is so within a query. A `volatile` function runs for each row even when all arguments are constants.
 - **`run`** Computes the result of one row.
 
 **AsyncUdfOptions**: Defines a function that is awaited, for `asyncUdf`.
@@ -516,6 +515,7 @@ Spark to SQL.
 
 **ColumnUdfOptions**: Defines a function of whole columns, for `columnUdf`.
 
+- **`volatility`** A `volatile` function receives the full batch even when all arguments are constants.
 - **`run`** Computes the results of `rows` rows from whole columns: a column of the type `returns`, or its values. `column.data` has the values as they are stored: 250 for the decimal 2.50, days since 1970 for a date. `column.isNull(i)` tells which are null.
 
 **UdafOptions**: Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group.
