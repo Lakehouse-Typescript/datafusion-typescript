@@ -313,3 +313,11 @@ test('recursive queries and symmetric joins count what they keep', async () => {
     assert.deepEqual([left.log.closed, right.log.closed, remains().memory], [[true], [true], 0]);
   }
 });
+
+test('sort merge outer filters evaluate unmatched rows until the buffered input ends', async () => {
+  const t = new TestSession({ 'execution.target_partitions': 4, 'execution.batch_size': 7, 'optimizer.prefer_hash_join': false, 'optimizer.filter_null_join_keys': true });
+  const sql = (key: number) => `SELECT x FROM (VALUES (${key},'bad'),(2,'2')) AS a(x,s)
+    LEFT JOIN (VALUES (2)) AS b(y) ON a.x=b.y AND CAST(a.s AS INT) > b.y`;
+  await assert.rejects(t.rows(sql(1)), /cast/i);
+  assert.deepEqual(await t.rows(sql(3)), [[2], [3]]);
+});

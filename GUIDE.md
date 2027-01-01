@@ -99,6 +99,9 @@ The installed command is `datafusion`. Its aliases are `datafusion-ts` and
   option and setting.
 - `datafusion-typescript/arrow` has columns, types, casts and other functions on Arrow data, and Arrow's file format.
 - `datafusion-typescript/files` reads and writes Parquet, CSV, JSON, Avro and Arrow files directly.
+  Use `writeJson(path, { rejectNonFinite: true })` or pass the same option to
+  `JsonWriter` to report NaN and infinities with the column name and row in
+  the current batch. The default writes these values as JSON `null`.
 - `datafusion-typescript/engine` has plans, operators and catalogs for those who extend the engine.
 - [Compatibility](docs/COMPATIBILITY.md) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md).
 - To compare random queries with the Python package `datafusion` 56 (and `pyarrow`), in a checkout of the repository:

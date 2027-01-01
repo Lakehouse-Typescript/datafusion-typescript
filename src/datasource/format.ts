@@ -128,7 +128,9 @@ export class JsonFormat extends TextFormat {
   inferSchema(files: readonly FileInfo[], store: FileStore, state: SessionState): Promise<Schema> { return this.inferred(files, store, state, (_, p) => p); }
   protected infer(chunks: AsyncIterable<Uint8Array>, max: number): Promise<{ readonly schema: Schema; readonly rows: number }> { return inferJsonSchema(chunks, { newlineDelimited: this.options.newlineDelimited, strictArray: true, wideIntegers: this.options.wideIntegers }, max); }
   source(table: TableSchema): FormatSource { return new JsonSource(table, this.options.newlineDelimited, null, this.options.wideIntegers); }
-  protected writer(schema: Schema): (sink: ByteSink) => RowWriter { return (sink) => encoding(new JsonWriter(schema), this.compressed(sink)); }
+  protected writer(schema: Schema): (sink: ByteSink) => RowWriter {
+    return (sink) => encoding(new JsonWriter(schema, { rejectNonFinite: this.options.rejectNonFinite }), this.compressed(sink));
+  }
 }
 export class ArrowFormat extends FileFormat {
   readonly extension = 'arrow';

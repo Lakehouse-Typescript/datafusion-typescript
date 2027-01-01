@@ -1,6 +1,6 @@
 import { type DataType, type StructType, type UnionType, type TimeUnit, debugStr, typeToString, unitPerSecond } from './datatype.ts';
 import { Vector, Scalar, type Raw, UnionValue } from './vector.ts';
-import { formatDecimal, ryuFloat, rustF16 } from '../util/num.ts';
+import { formatDecimal, I64_MIN, ryuFloat, rustF16 } from '../util/num.ts';
 import { IntervalValue, formatDate, formatTime, strftime, getZone, formatOffset } from '../util/time.ts';
 import { castErr } from '../util/errors.ts';
 
@@ -57,6 +57,7 @@ const pad9 = (n: bigint | number, w: number): string => String(n).padStart(w, '0
 function formatDuration(v0: number | bigint, unit: TimeUnit, style: 'pretty' | 'iso8601'): string {
   const v = BigInt(v0);
   if (unit === 'Second' && (v > 9223372036854775n || v < -9223372036854775n)) return '<invalid>';
+  if (unit === 'Millisecond' && v === I64_MIN) return '<invalid>';
   const scale = unit === 'Second' ? 0 : unit === 'Millisecond' ? 3 : unit === 'Microsecond' ? 6 : 9;
   const k = 10n ** BigInt(scale);
   if (style === 'iso8601') {
@@ -89,7 +90,14 @@ export function formatInterval(iv: IntervalValue, unit: 'YearMonth' | 'DayTime' 
   }
   return parts.join(' ');
 }
-export const toHex = (b: Uint8Array): string => { let s = ''; for (let i = 0; i < b.length; i++) s += (b[i]! < 16 ? '0' : '') + b[i]!.toString(16); return s; };
+const hexBytes = Array.from({ length: 256 }, (_, n) => n.toString(16).padStart(2, '0'));
+export function toHex(b: Uint8Array): string {
+  // A buffer view costs more than a few lookups for short binary keys.
+  if (b.length >= 16) return Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('hex');
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += hexBytes[b[i]!]!;
+  return s;
+}
 
 type Fmt = (v: Raw) => string;
 /** Builds a formatter for non-null values of a type; nested nulls print as `opts.null`. */

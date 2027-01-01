@@ -10,7 +10,7 @@ import { type KeyOrder, keyOrder } from './join-keys.ts';
 import { Part, PartMemory, existenceOnDisk, gather, partsOf, putExisting } from './join-merge-spill.ts';
 import type { SortMergeJoinExec } from './join-merge.ts';
 import { rowsWhere } from './join-rows.ts';
-import { type JoinShape, combine, filterPairs, isExistence, passingPairs, pick } from './join-utils.ts';
+import { type JoinShape, combine, filterPairs, isExistence, passing } from './join-utils.ts';
 
 interface Metrics { readonly joinTime: Metric; readonly inputBatches: Metric; readonly inputRows: Metric; readonly memory: Metric }
 function metricsOf(plan: ExecutionPlan, partition: number, ctx: TaskContext): Metrics | null {
@@ -273,9 +273,11 @@ class Merge {
     if (filter !== null && !this.outer) {
       const kept = this.leftStreams ? filterPairs(filter, l, si, r, bi) : filterPairs(filter, l, bi, r, si);
       [si, bi] = this.leftStreams ? [kept.li, kept.ri] : [kept.ri, kept.li];
-    } else if (filter !== null) {
-      const real = rowsWhere(Uint8Array.from(bi, (i) => (i < 0 ? 1 : 0)), 0), pass = this.test(l, r, pick(si, real), pick(bi, real));
-      if (this.full) for (let k = 0; k < real.length; k++) { const i = was[real[k]!]!; if (this.tested[i] !== 2) this.tested[i] = 1 + pass[k]!; }
+    } else if (filter !== null && !this.bufferEnded) {
+      // DataFusion evaluates the whole candidate batch, including null-extended rows.
+      // Once the buffered side ends, the remaining streamed rows pass through directly.
+      const pass = this.test(l, r, si, bi);
+      if (this.full) for (let k = 0; k < n; k++) { const i = was[k]!; if (i >= 0 && this.tested[i] !== 2) this.tested[i] = 1 + pass[k]!; }
       [si, bi] = this.settle(si, bi, pass);
     }
     if (this.existence) { for (let k = 0; k < si.length; k++) this.matched[si[k]!] = 1; return; }
@@ -284,7 +286,11 @@ class Merge {
   }
   /** One byte for each pair: whether it passes the filter. */
   private test(l: RecordBatch, r: RecordBatch, si: Int32Array, bi: Int32Array): Uint8Array {
-    const out = new Uint8Array(si.length), [li, ri] = this.leftStreams ? [si, bi] : [bi, si], rows = passingPairs(this.plan.filter!, l, li, r, ri);
+    const out = new Uint8Array(si.length), filter = this.plan.filter!;
+    const [li, ri] = this.leftStreams ? [si, bi] : [bi, si];
+    const missing = bi.includes(-1);
+    const batch = combine(filter.schema, filter.columns, l, li, r, ri, si.length, this.leftStreams ? { right: missing } : { left: missing });
+    const rows = passing(filter.expr.evaluate(batch));
     if (rows === null) return out.fill(1);
     for (let k = 0; k < rows.length; k++) out[rows[k]!] = 1;
     return out;
@@ -293,10 +299,10 @@ class Merge {
   private settle(si: Int32Array, bi: Int32Array, pass: Uint8Array): [Int32Array, Int32Array] {
     const n = si.length, s = new Int32Array(n), b = new Int32Array(n), open = this.from < this.to && this.at > this.from && this.at < this.to;
     let m = 0;
-    for (let k = 0, p = 0; k < n; k++) {
+    for (let k = 0; k < n; k++) {
       const alone = bi[k]! < 0, last = alone || (k + 1 < n ? si[k + 1] !== si[k] : !open);
       if (alone) this.passed = false;
-      if (alone || pass[p++] === 1) { s[m] = si[k]!; b[m++] = bi[k]!; this.passed = true; } else if (last && !this.passed) { s[m] = si[k]!; b[m++] = -1; }
+      if (alone || pass[k] === 1) { s[m] = si[k]!; b[m++] = bi[k]!; this.passed = true; } else if (last && !this.passed) { s[m] = si[k]!; b[m++] = -1; }
       if (last) this.passed = false;
     }
     return [s.subarray(0, m), b.subarray(0, m)];

@@ -83,6 +83,8 @@ export interface CsvWriteOptions<C extends string = string> extends WriteOptions
 }
 /** How JSON files are written: one object in each line. */
 export interface JsonWriteOptions<C extends string = string> extends WriteOptions<C> {
+  /** Reject NaN and infinities, including nested values. The default emits JSON null. */
+  readonly rejectNonFinite?: boolean | undefined;
   /** The default is what the name of the file says: `gzip` for `orders.json.gz`, for example. */
   readonly compression?: FileCompression | undefined;
 }
@@ -97,6 +99,7 @@ export interface ParquetWriteOptions<C extends string = string> extends WriteOpt
 export interface ArrowWriteOptions<C extends string = string> extends WriteOptions<C> { readonly compression?: 'uncompressed' | 'lz4_frame' | 'zstd' | undefined }
 
 const NAMES: Record<string, string> = {
+  rejectNonFinite: 'reject_non_finite',
   header: 'has_header', wideIntegers: 'wide_integers', inferRows: 'schema_infer_max_rec', nullRegex: 'null_regex', newlinesInValues: 'newlines_in_values', truncatedRows: 'truncated_rows', nullValue: 'null_value', rowGroupRows: 'max_row_group_size',
   compression: 'compression', delimiter: 'delimiter', quote: 'quote', escape: 'escape', comment: 'comment',
 };

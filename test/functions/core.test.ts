@@ -71,6 +71,15 @@ test('greatest and least', () => {
   check('least', 'Float64, Float64', 'Float64', { '1 | NaN': '1.0', '-0.0 | 0': '-0.0', '0 | -0.0': '-0.0', 'NaN | null': 'NaN' });
   check('least', 'Date32, Date32', 'Date32', { '2024-01-01 | 1969-12-31': '1969-12-31' });
 });
+test('least and greatest order negative NaN below numbers and positive NaN above them', () => {
+  for (const type of ['Float32', 'Float64']) {
+    const types = type + ', ' + type;
+    check('least', types, type, { '-NaN | 0': 'NaN', '1 | -NaN': 'NaN', 'NaN | -1': '-1.0' });
+    check('greatest', types, type, { '-NaN | 0': '0.0', '1 | -NaN': '1.0', 'NaN | -1': 'NaN' });
+    check('least', types, type, { 'null | -NaN': 'NaN', '-NaN | -inf': 'NaN' });
+    check('greatest', types, type, { 'null | -NaN': 'NaN', '-inf | -NaN': '-inf' });
+  }
+});
 test('casts to a named type', () => {
   check('arrow_cast', 'Int64, Utf8', 'Int16', { '300 | Int16': '300', 'null | Int16': null }, [1]);
   fails('arrow_cast', 'Int64, Utf8', '300 | Int8', "Arrow error: Cast error: Can't cast value 300 to type Int8", [1]);

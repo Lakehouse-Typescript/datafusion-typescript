@@ -138,6 +138,15 @@ test('compression follows the names of the files', async () => {
   await ctx.sql(`CREATE EXTERNAL TABLE z STORED AS CSV LOCATION '${csv}'`);
   assert.equal(await ctx.table('z').count(), 1);
 });
+test('JSON export can require finite floats', async () => {
+  const ctx = new SessionContext();
+  const query = ctx.sql<{ value: number }>("SELECT CAST('Infinity' AS DOUBLE) AS value");
+  const path = join(dir, 'float.json');
+  await query.writeJson(path);
+  assert.equal(readFileSync(path, 'utf8'), '{"value":null}\n');
+  await assert.rejects(query.writeJson(join(dir, 'strict.json'), { rejectNonFinite: true }),
+    /Non-finite number Infinity in column "value"/);
+});
 test('memory limits in bytes', async () => {
   for (const x of ['1048576', '1MB', '1M', '1024KB']) {
     const ctx = new SessionContext({ settings: { 'runtime.memory_limit': x } });

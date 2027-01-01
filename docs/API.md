@@ -593,6 +593,7 @@ Spark to SQL.
 
 **JsonWriteOptions**: How JSON files are written: one object in each line.
 
+- **`rejectNonFinite`** Reject NaN and infinities, including nested values. The default emits JSON null.
 - **`compression`** The default is what the name of the file says: `gzip` for `orders.json.gz`, for example.
 
 **ParquetWriteOptions**: How Parquet files are written.

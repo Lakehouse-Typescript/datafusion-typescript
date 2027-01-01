@@ -133,6 +133,20 @@ test('writer', () => {
   assert.throws(() => write([randomBatch(schemaOf([TYPES.at(-1)!]), 1, random(1))], schemaOf([TYPES.at(-1)!])), /Json error: Unsupported data type for JSON encoding: Union/);
 });
 
+test('strict JSON checks nested floats before starting an array and honors null parents', () => {
+  for (const type of [D.Float16, D.Float32, D.Float64]) {
+    const list = D.List(type), schema = new Schema([new Field('samples', list)]);
+    const writer = new JsonWriter(schema, { rejectNonFinite: true, newlineDelimited: false, explicitNulls: true });
+    for (const value of [NaN, Infinity, -Infinity]) {
+      const column = Vector.from(list, [[1, null], [value]]);
+      assert.throws(() => writer.encode(new RecordBatch(schema, [column], 2)), /Non-finite number .* in column "samples", batch row 2/);
+    }
+    const valid = Vector.from(list, [[1, null], [NaN]]).withValidity(Uint8Array.of(1, 0));
+    const bytes = writer.encode(new RecordBatch(schema, [valid], 2));
+    assert.equal(Buffer.concat([bytes, writer.finish()]).toString(), '[{"samples":[1.0,null]},{"samples":null}]');
+  }
+});
+
 test('what is written can be read back', async () => {
   const types = [...TYPES.filter((t) => !['Null', 'Float16', 'Union', 'Interval', 'Duration', 'FixedSizeBinary', 'Dictionary', 'RunEndEncoded', 'Map', 'Date64'].includes(t.kind) && !(t.kind === 'List' && ['Struct', 'Dictionary'].includes(t.item.type.kind)) && !(t.kind === 'FixedSizeList' && t.size === 0) && !(t.kind === 'Decimal128' && t.scale < 0)), D.Map(D.Utf8, D.Int64), D.List(D.Struct([new Field('a', D.List(D.Int32)), new Field('b', D.Utf8)]))];
   const schema = schemaOf(types), r = random(5), batch = randomBatch(schema, 150, r);

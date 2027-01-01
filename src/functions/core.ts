@@ -267,8 +267,17 @@ function masked(v: Vector, keep: Uint8Array | null): Vector {
 
 // ---------------------------------------------------------------------------------------------- greatest and least
 
-/** Orders floats like IEEE 754's totalOrder: -0.0 is below 0.0, and NaN above everything. */
-const cmpFloat = (a: number, b: number): number => (a < b ? -1 : a > b ? 1 : a !== a ? (b !== b ? 0 : 1) : b !== b ? -1 : a === 0 ? (1 / a === 1 / b ? 0 : 1 / a < 0 ? -1 : 1) : 0);
+// Arrow extrema use the sign bit even for computed NaNs, such as infinity times zero.
+const bits = new DataView(new ArrayBuffer(8));
+function nanRank(value: number): number {
+  if (!Number.isNaN(value)) return 0;
+  bits.setFloat64(0, value);
+  return bits.getInt8(0) < 0 ? -1 : 1;
+}
+function cmpFloat(a: number, b: number): number {
+  if (a === b) return a === 0 && !Object.is(a, b) ? (1 / a < 0 ? -1 : 1) : 0;
+  return a < b ? -1 : a > b ? 1 : nanRank(a) - nanRank(b);
+}
 /** Orders nested values. `nulls` is the sign of a null element compared with any other. */
 function cmpNested(t: DataType, a: Raw, b: Raw, nulls: number): number {
   if (a === null || b === null) return a === b ? 0 : a === null ? nulls : -nulls;
@@ -283,13 +292,26 @@ function cmpNested(t: DataType, a: Raw, b: Raw, nulls: number): number {
   }
   return isFloat(t) ? cmpFloat(a as number, b as number) : cmpRaw(t, a, b);
 }
-const keepGreater = perKey((out: NumData, y: NumData): void => { for (let i = 0; i < out.length; i++) { const a = out[i]!, b = y[i]!; if (b > a || b !== b || (b === 0 && a === 0 && 1 / b > 0)) out[i] = b; } });
-const keepLesser = perKey((out: NumData, y: NumData): void => { for (let i = 0; i < out.length; i++) { const a = out[i]!, b = y[i]!; if (b < a || a !== a || (b === 0 && a === 0 && 1 / b < 0)) out[i] = b; } });
+const keepInteger = perKey((out: NumData, y: NumData, step: number, choose: (a: number, b: number) => number): void => {
+  for (let i = 0; i < out.length; i++) out[i] = choose(out[i]!, y[i * step]!);
+});
+const keepGreater = perKey((out: NumData, y: NumData, step: number, rank: typeof nanRank): void => {
+  for (let i = 0; i < out.length; i++) {
+    const a = out[i]!, b = y[i * step]!;
+    if (b > a || (b === 0 && a === 0 && 1 / b > 0) || ((a !== a || b !== b) && rank(b) > rank(a))) out[i] = b;
+  }
+});
+const keepLesser = perKey((out: NumData, y: NumData, step: number, rank: typeof nanRank): void => {
+  for (let i = 0; i < out.length; i++) {
+    const a = out[i]!, b = y[i * step]!;
+    if (b < a || (b === 0 && a === 0 && 1 / b < 0) || ((a !== a || b !== b) && rank(b) < rank(a))) out[i] = b;
+  }
+});
 
 const NUMBERS: ReadonlySet<Storage> = new Set<Storage>(['i8', 'i16', 'i32', 'u8', 'u16', 'u32', 'f16', 'f32', 'f64', 'wide']);
 
 function extreme(name: 'greatest' | 'least', d: FunctionDoc): ScalarFunction {
-  const sign = name === 'greatest' ? 1 : -1, keep = name === 'greatest' ? keepGreater : keepLesser;
+  const sign = name === 'greatest' ? 1 : -1;
   return {
     name, doc: d,
     signature: signature(sig.userDefined),
@@ -308,10 +330,17 @@ function extreme(name: 'greatest' | 'least', d: FunctionDoc): ScalarFunction {
       if (args.length === 1) return args[0]!;
       const t = ctx.returnType, vt = valueType(t), float = isFloat(vt), s = storageOf(t);
       if (NUMBERS.has(s) && !allScalar(args) && !args.some((a) => a instanceof Scalar && a.isNull)) {
-        const cols = args.map((a) => toVector(a, ctx.n).plain());
+        const cols = args.map((a) => a instanceof Scalar ? a.toVector(1) : a.plain());
         if (cols.every((c) => c.nullCount === 0 && (s !== 'wide' || c.data instanceof Float64Array))) {
-          const out = (cols[0]!.data as Float64Array).slice();
-          for (const c of cols.slice(1)) keep(cls(out))(out, c.data as NumData);
+          const first = args.findIndex((a) => a instanceof Vector);
+          const out = (cols[first]!.data as NumData).slice();
+          // Broadcast scalars at stride zero instead of allocating a full column per literal.
+          for (let i = 0; i < cols.length; i++) {
+            if (i === first) continue;
+            const y = cols[i]!.data as NumData, step = args[i] instanceof Scalar ? 0 : 1;
+            if (float) (sign > 0 ? keepGreater : keepLesser)(cls(out))(out, y, step, nanRank);
+            else keepInteger(name + cls(out))(out, y, step, sign > 0 ? Math.max : Math.min);
+          }
           return new Vector(t, ctx.n, out);
         }
       }

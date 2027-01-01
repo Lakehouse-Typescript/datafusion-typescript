@@ -3,7 +3,7 @@ import type { Operator } from '../arrow/coercion.ts';
 import { cmpRaw, cmpStr } from '../arrow/compare.ts';
 import { type DataType, isNested, typeEquals, valueType } from '../arrow/datatype.ts';
 import { Scalar } from '../arrow/vector.ts';
-import { BinaryExpr, type ColumnExpr, type Expr, LiteralExpr, andAll, conjuncts, disjuncts, exprKey, isVolatile, orAll, some } from '../logical/expr.ts';
+import { BinaryExpr, type ColumnExpr, type Expr, LiteralExpr, andAll, conjuncts, disjuncts, exprEquals, exprKey, isVolatile, orAll, some } from '../logical/expr.ts';
 import { DataFusionError, internalErr } from '../util/errors.ts';
 
 /** `column op literal`, the only shape whose bounds are compared. */
@@ -47,9 +47,18 @@ function simplifyOr(e: Expr, context: readonly Expr[], depth: number, work: { le
 }
 /** Whether two lists hold the same predicates in any order. */
 export function sameSet(a: readonly Expr[], b: readonly Expr[]): boolean {
+  if (a === b) return true;
   if (a.length !== b.length) return false;
-  const x = new Set(a.map(exprKey)), y = new Set(b.map(exprKey));
-  return x.size === y.size && b.every((e) => x.has(exprKey(e)));
+  // Simplification often keeps the original conjuncts in order.
+  for (let i = 0; i < a.length; i++) {
+    if (exprEquals(a[i]!, b[i]!)) continue;
+    if (a.length === 1) return false;
+    const keys = new Set(a.map(exprKey)), other = new Set(b.map(exprKey));
+    if (keys.size !== other.size) return false;
+    for (const key of other) if (!keys.has(key)) return false;
+    break;
+  }
+  return true;
 }
 const comparesColumn = (e: Expr): boolean => e.kind === 'binary' && SWAPPED[e.op] !== undefined && ((e.left.kind === 'column' && e.right.kind === 'literal') || (e.right.kind === 'column' && e.left.kind === 'literal'));
 

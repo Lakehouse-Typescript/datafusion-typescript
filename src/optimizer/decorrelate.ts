@@ -221,6 +221,8 @@ export class PullUp {
         return this.passThrough(p);
       }
       case 'unnest': return this.passThrough(p);
+      // Lifting a filter can add correlation keys to a join input, including a numbered set operation.
+      case 'join': return (p.type.endsWith('Semi') || p.type.endsWith('Anti')) && this.joinFilters.length > 0 ? recompute(p) : p;
       default: return p;
     }
   }

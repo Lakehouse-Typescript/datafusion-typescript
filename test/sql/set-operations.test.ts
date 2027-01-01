@@ -64,3 +64,14 @@ test('DuckDB resolves a common output type before matching copies', async () => 
   assert.deepEqual(await standard.rows("SELECT 1 AS x EXCEPT ALL SELECT '01'"), []);
   assert.deepEqual(await standard.rows("SELECT 1 AS x INTERSECT ALL SELECT '1'"), [[1]]);
 });
+
+test('correlated set operations retain hidden keys and number duplicates per outer value', async () => {
+  const ctx = new TestSession();
+  const rows = (op: string) => ctx.rows(`SELECT a FROM (VALUES (1),(2),(3)) t(a) WHERE EXISTS (
+    SELECT x FROM (VALUES (1,1),(1,2),(1,2)) u(x,b) WHERE b = t.a ${op} SELECT 1
+  ) ORDER BY a`);
+  assert.deepEqual(await rows('INTERSECT'), [[1], [2]]);
+  assert.deepEqual(await rows('INTERSECT ALL'), [[1], [2]]);
+  assert.deepEqual(await rows('EXCEPT'), []);
+  assert.deepEqual(await rows('EXCEPT ALL'), [[2]]);
+});

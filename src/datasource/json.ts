@@ -859,6 +859,8 @@ export async function inferJsonSchema(chunks: Chunks, options: JsonInputOptions 
 
 /** How a JSON file is written. */
 export interface JsonWriteOptions extends JsonOptions {
+  /** Reject NaN and infinities, including nested values. The default emits JSON null. */
+  rejectNonFinite?: boolean;
   /** Writes fields that are null, which are left out otherwise. */
   explicitNulls?: boolean;
   dateFormat?: string | null;
@@ -957,15 +959,28 @@ class ColumnWriter {
   }
 }
 
+// Walk the values visible in each row. A dictionary can contain unused entries,
+// and a null parent can hide arbitrary values in its children.
+function checkFinite(value: Raw, column: string, row: number): void {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw jsonErr(`Non-finite number ${value} in column ${JSON.stringify(column)}, batch row ${row + 1}`);
+  }
+  if (value instanceof Vector || Array.isArray(value)) {
+    for (const child of value) checkFinite(child, column, row);
+  }
+}
+
 /** Turns batches into the text of a JSON file. */
 export class JsonWriter {
   private readonly schema: Schema;
   private readonly writer: ColumnWriter;
   private readonly array: boolean;
+  private readonly rejectNonFinite: boolean;
   private started = false;
   constructor(schema: Schema, options: JsonWriteOptions = {}) {
     this.schema = schema;
     this.array = options.newlineDelimited === false;
+    this.rejectNonFinite = options.rejectNonFinite ?? false;
     this.writer = new ColumnWriter(options.explicitNulls ?? false, {
       ...DEFAULT_FORMAT, durationFormat: 'iso8601', dateFormat: options.dateFormat ?? null, datetimeFormat: options.datetimeFormat ?? null,
       timestampFormat: options.timestampFormat ?? null, timestampTzFormat: options.timestampTzFormat ?? null, timeFormat: options.timeFormat ?? null,
@@ -973,6 +988,12 @@ export class JsonWriter {
   }
   encode(batch: RecordBatch): Uint8Array {
     if (batch.numRows === 0) return new Uint8Array(0);
+    if (this.rejectNonFinite) {
+      for (const [index, column] of batch.columns.entries()) {
+        const name = this.schema.fields[index]!.name;
+        for (let row = 0; row < batch.numRows; row++) checkFinite(column.get(row), name, row);
+      }
+    }
     const rows = this.writer.objects(this.schema.names(), batch.columns.map((c) => this.writer.column(c)), batch.numRows, null), first = !this.started;
     this.started = true;
     return Buffer.from(this.array ? (first ? '[' : ',') + rows.join(',') : rows.join('\n') + '\n');
