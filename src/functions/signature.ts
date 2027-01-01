@@ -77,7 +77,9 @@ export type TypeSignature =
   | { readonly kind: 'array'; readonly args: readonly ArrayArg[]; readonly fixedToList: boolean }
   | { readonly kind: 'recursiveArray' | 'mapArray' | 'nullary' };
 
+/** For equal inputs, `immutable` results stay constant across queries, `stable` results within one query, and `volatile` results may vary per call. */
 export type Volatility = 'immutable' | 'stable' | 'volatile';
+/** The argument types a function accepts, its volatility and optional parameter names for named calls. */
 export interface Signature { readonly types: TypeSignature; readonly volatility: Volatility; /** Enables `f(name => value)` calls and better error messages. */ readonly names?: readonly string[] }
 
 /** Builders for signatures. */
@@ -99,6 +101,7 @@ export const sig = Object.freeze({
   mapArray: { kind: 'mapArray' } as TypeSignature,
   nullary: { kind: 'nullary' } as TypeSignature,
 });
+/** Builds a signature from argument types, optional volatility (default `immutable`) and optional argument names. */
 export const signature = (types: TypeSignature, volatility: Volatility = 'immutable', names?: readonly string[]): Signature => (names ? { types, volatility, names } : { types, volatility });
 
 export const TIMEZONE_WILDCARD = '+TZ';

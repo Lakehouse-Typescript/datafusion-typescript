@@ -82,21 +82,24 @@ engine to get the same result for this example.
 **Distinct pairs in a window.** Pass one expression to `COUNT(DISTINCT ...)` in each frame. Use
 `COUNT(DISTINCT struct(k, v)) OVER (ORDER BY id ROWS 2 PRECEDING)` to count unique pairs across the
 current and previous two rows. The struct keeps both fields in the comparison, including null fields.
-For multiple arguments, TypeScript reports the same unsupported-call error across frame types.
+Every frame type checks for a single argument and reports an error for multiple arguments.
 DataFusion 56.0.0 counts only the first argument in a sliding frame.
 
-**Expressions that always fail**, such as `CAST('x' AS INT)`, fail a query only if a row gets to them. DataFusion sometimes computes them for
-a batch without rows too, for example above a join that finds nothing, or while it plans an `EXECUTE`, and then the query fails there.
+**Expression evaluation.** TypeScript evaluates `CAST('x' AS INT)` when a row reaches it, so an empty input
+can complete successfully. DataFusion can report the cast error earlier, for example on an empty batch above
+a join or while planning `EXECUTE`.
 
 **`min` and `max` of lists of structs or maps** compare their contents here. For portable moving-window queries, project
 a scalar sort key first. The reference engine may report an internal error or retain the first value in the window for
 these nested types.
 
-**`date_trunc` of a column without a type**, such as `last_value(NULL)`, is null here, as it is for a plain `NULL` in both engines. DataFusion fails
-once the column has rows.
+**`date_trunc` with nulls.** Both engines return null for a plain `NULL`. For an untyped column such as
+`last_value(NULL)`, TypeScript also returns null. Give the column an explicit timestamp type for portable
+queries, as DataFusion reports a type error once the column has rows.
 
-**Dictionaries with small keys.** `Dictionary(Int8, …)` can hold any number of different values while a query runs. DataFusion fails once
-there are more than its keys can count, 128 for `Int8`. Here, only writing them as Arrow data does.
+**Dictionaries with small keys.** TypeScript allows any number of distinct values during a query and
+enforces the key capacity when writing Arrow data. DataFusion enforces it during the query. Use a wider
+key for more than 128 distinct values with `Dictionary(Int8, …)`.
 
 **Floating point.** `+ - * /` and `round` give the same bits on one partition. Floating-point `sum` and `avg`
 keep the low bits of each contribution across batches, partitions and spills, then round the final result.
@@ -121,25 +124,27 @@ need the exact original values.
 **Time zones** come from the ICU data of Node, and in DataFusion from tables in the program. They can differ where the rules changed
 lately, and for the future where changes are only predicted, as in Morocco.
 
-**`EXPLAIN ANALYZE`.** The same metrics have the same names. Times differ, of course; memory metrics are computed from the same
-rules and mostly agree, but not to the byte. Plans with several partitions can swap the sides of a join, as tables in memory have
-other sizes in bytes. The `agg_expr_*_internal_*_time` metrics are missing.
+**`EXPLAIN ANALYZE`.** Shared metrics use the same names. Memory estimates follow the same rules and
+can vary between engines. Different table sizes in memory can swap the sides of a join across partitions.
+Use DataFusion for the additional `agg_expr_*_internal_*_time` metrics.
 
-**Files that name their compression.** `orders.csv.gz` is read and written as gzip without an option. DataFusion needs
+**Files that name their compression.** `orders.csv.gz` automatically uses gzip for reads and writes. DataFusion needs
 `OPTIONS ('format.compression' 'gzip')`, except in `SELECT … FROM 'orders.csv.gz'`.
 
 **Command line.** The exit code is 1 if a statement of a file or of standard input failed. `datafusion-cli` gives 0.
 
-**Nesting.** SQL can be nested as deeply as in DataFusion. Where that has no limit, as in a sum of thousands of numbers, a query that
-is too deep for the stack is an error with the code `RESOURCES`, while DataFusion can end the process.
+**Nesting.** SQL supports the same nesting depth as DataFusion. For expressions with unbounded nesting,
+such as a sum of thousands of numbers, TypeScript reports `RESOURCES` when the query exceeds the stack
+capacity. Split large expressions into smaller ones to keep the DataFusion process running as well.
 
-**Settings.** All settings exist with the same names, defaults and checks. `execution.sort_in_place_threshold_bytes` and
-settings about Tokio's threads have no effect.
+**Settings.** All settings use the same names, defaults and checks. The engine accepts
+`execution.sort_in_place_threshold_bytes` and Tokio thread settings for compatibility and keeps
+its own sorting and threading policies.
 
 **`SHOW FUNCTIONS`** lists the same functions with descriptions in other words.
 
-**Spark functions** (`functions: 'spark'`): `weekday` of a day outside the calendar of chrono is NULL and not 0, `collect_set`
-may give its values in another order.
+**Spark functions.** With `functions: 'spark'`, `weekday` returns NULL for dates beyond chrono's calendar
+range, where the reference returns 0. Sort the values from `collect_set` for a consistent order.
 
 ## Storage and query interfaces
 

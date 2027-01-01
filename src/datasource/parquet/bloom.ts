@@ -90,7 +90,7 @@ function countBits(words: Int32Array): number {
   return bits;
 }
 
-/** A split block Bloom filter: tells that a value is surely not in a column chunk, or that it may be. */
+/** A split block Bloom filter that identifies column chunks worth checking and conclusively rules out the rest. */
 export class BloomFilter {
   /** Blocks of 8 words. */
   private words: Int32Array;

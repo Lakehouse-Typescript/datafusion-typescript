@@ -57,7 +57,7 @@ export type Input<V> =
 export type InputRow<S extends SchemaLike> = S extends Schema ? object
   : { readonly [K in keyof S as S[K] extends NotNull ? K : never]: S[K] extends NotNull<infer D> ? Input<ValueOf<D>> : never } & { readonly [K in keyof S as S[K] extends NotNull ? never : K]?: Input<ValueOf<S[K]>> | null | undefined };
 
-/** How rows show values that JavaScript has no exact counterpart for. */
+/** Choose how JavaScript rows represent 64-bit integers, decimals, dates and timestamps. */
 export interface RowOptions {
   /**
    * Read 64-bit integers as `number` (the default) or `bigint`. The default checks the safe integer range.

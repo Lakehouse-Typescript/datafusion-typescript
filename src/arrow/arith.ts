@@ -379,7 +379,7 @@ function temporalArith(op: ArithOp, l: Datum, r: Datum, n: number, t: DataType, 
   throw internalErr(`no arithmetic for ${typeToString(lt)} ${op} ${typeToString(rt)}`);
 }
 
-/** Arithmetic negation. The least integer has no opposite: it stays the same in a column, and is an error as a single value. */
+/** Arithmetic negation. For the minimum signed integer, a column preserves the value and a scalar raises an overflow error. */
 export function negate(v: Datum): Datum {
   if (v instanceof Scalar) {
     if (v.isNull) return v;

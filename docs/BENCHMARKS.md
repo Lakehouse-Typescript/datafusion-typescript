@@ -48,9 +48,10 @@ Query 15 is three statements: it makes a view, reads it and drops it.
 
 ## What to expect
 
-- **Best:** window functions. 23 of the 29 queries are faster than in the original, up to 2.4 times; the slowest takes 3.1 times as long.
-- **Worst:** short queries over texts. The slowest of all against the original is `ORDER BY` a text with `LIMIT 10`, at 8.7 times (0.25 s
-  instead of 0.03 s).
+- **Window functions.** 23 of the 29 queries run faster than in the original, with speedups up to 2.4×.
+  At the other end of the range, one query takes 3.1 times as long.
+- **Short text queries.** Sorting text with `ORDER BY` and `LIMIT 10` takes 0.25 s here and 0.03 s in the original.
+  This 8.7× ratio is the largest timing difference in the suite.
 - **Threads** make large scans and aggregates faster, 1.6 times for TPC-H as a whole with four. 14 of the 109 queries get slower
   (up to 1.6 times for ClickBench's query 10), and all take more CPU time. Work goes to threads only where the engine expects a gain. Try it
   with your own queries: `new SessionContext({ threads: 4 })`.

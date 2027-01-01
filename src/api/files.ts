@@ -12,8 +12,8 @@ export type MoreOptions = Readonly<Record<string, string | number | boolean>>;
 /** What all formats have in common when files are read. */
 export interface ReadOptions {
   /**
-   * Supply a schema or let the reader discover one. Parquet, JSON, Arrow and Avro match columns by name and fill absent columns
-   * with nulls. CSV uses column positions, so include every column in file order.
+   * Supply a schema or let the reader infer one. Parquet, JSON, Arrow and Avro match columns by name and fill unmatched
+   * schema columns with nulls. CSV uses column positions, so include every column in file order.
    */
   readonly schema?: SchemaLike | undefined;
   /** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them. */
@@ -41,9 +41,9 @@ export interface CsvReadOptions extends TextReadOptions {
   readonly comment?: string | undefined;
   /** Texts that match this regular expression are null. */
   readonly nullRegex?: string | undefined;
-  /** Quoted values may contain line breaks. Files are then not read in parallel. */
+  /** Allows line breaks in quoted values. The reader processes each file as a single stream in this mode. */
   readonly newlinesInValues?: boolean | undefined;
-  /** Rows may have fewer values than there are columns. The missing ones are null. */
+  /** Accepts short rows and fills the remaining columns with nulls. */
   readonly truncatedRows?: boolean | undefined;
 }
 /** How JSON files are read. */
@@ -67,7 +67,7 @@ export interface JsonReadOptions extends TextReadOptions {
 export interface WriteOptions<C extends string = string> {
   /** Columns to divide the files by. Each value gets a folder such as `year=2024`, and the files leave the column out. */
   readonly partitionBy?: readonly C[] | undefined;
-  /** Write one file, or a folder with one file or more. Without it, a path with an ending such as `.csv` is one file. */
+  /** Choose a single file or a folder of files. By default, a path with an extension such as `.csv` selects a single file. */
   readonly singleFile?: boolean | undefined;
   readonly options?: MoreOptions | undefined;
 }

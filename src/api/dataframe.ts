@@ -240,7 +240,7 @@ export class DataFrame<T extends object = Row> {
     if (hasAggregate(e) || windowsIn([e]).length > 0) throw planErr(`A filter sees one row at a time, so it cannot have ${e}. Compute it in a step before`);
     return this.next(plans.filter(this.plan, e));
   }
-  /** One row for each element of the arrays in these columns. Rows with an empty array or null are left out, unless `keepEmpty` is set. */
+  /** Produces one row per array element. Set `keepEmpty` to retain rows with empty or null arrays. */
   unnest<T extends object, const K extends ListName<T>>(this: DataFrame<T>, names: K | readonly K[], { keepEmpty = false }: { readonly keepEmpty?: boolean | undefined } = {}): DataFrame<Unnested<T, K>> {
     const lists = this.named(typeof names === 'string' ? [names] : names);
     for (const c of lists) { const { type } = this.plan.schema.fieldOf(c.relation, c.name); if (!isList(type) && type.kind !== 'Null') throw planErr(`Column ${JSON.stringify(c.name)} holds ${type.kind}, not arrays, so it cannot be unnested`); }
@@ -253,7 +253,7 @@ export class DataFrame<T extends object = Row> {
     this.named(Object.keys(given));
     return this.next(this.project(plans.columnsIn(schema).map((c, i): Node => (Object.hasOwn(given, c.name) ? new AliasExpr(this.coalesce(c, literalNode(given[c.name], schema.field(i).type)), c.name) : c))));
   }
-  /** Leaves out rows with a null in one of these columns, or in any column if none is given. */
+  /** Keeps rows with a value in every selected column. By default, it checks all columns. */
   dropNulls<T extends object, const K extends Name<T> = Name<T>>(this: DataFrame<T>, ...names: readonly K[]): DataFrame<NoInfer<WithoutNulls<T, K>>> {
     const columns = names.length === 0 ? plans.columnsIn(this.plan.schema) : this.named(names), all = andAll(columns.map((c) => new UnaryExpr('isNotNull', c)));
     return this.next(all === null ? this.plan : plans.filter(this.plan, all));
@@ -274,7 +274,7 @@ export class DataFrame<T extends object = Row> {
     for (const n of [count, offset]) if (!Number.isInteger(n) || n < 0) throw planErr(`A limit must be a whole number of at least 0, not ${n}`);
     return this.next(Limit.of(this.plan, offset, count));
   }
-  /** Leaves out rows that are equal to another one. */
+  /** Returns each distinct row once. */
   distinct(): DataFrame<T> { return this.next(new Distinct(this.plan)); }
   /** The first row for each value of the given columns, in the order of `sort`. */
   distinctOn<T extends object>(this: DataFrame<T>, on: readonly Name<T>[] | ((columns: Columns<T>) => readonly Expr[]), sort?: (columns: Columns<T>) => SortKeys): DataFrame<T> {
@@ -355,7 +355,7 @@ export class DataFrame<T extends object = Row> {
   }
   /**
    * The closest earlier row of another query for each row, for example the last known price at the time of an order:
-   * `orders.joinAsOf(prices, { on: ['item'], match: (o, p) => o.time.gtEq(p.time) })`. Rows without one get nulls.
+   * `orders.joinAsOf(prices, { on: ['item'], match: (o, p) => o.time.gtEq(p.time) })`. Keeps every left row and fills unmatched right columns with nulls.
    */
   joinAsOf<T extends object, R extends Other, const K extends Name<T> & Name<RowIn<R>> = never, const S extends string = ''>(this: DataFrame<T>, right: R, options: AsOfOptions<T, RowIn<R>, K, S> & NeedsSuffix<T, RowIn<R>, K>): Together<R, NoInfer<JoinedOn<T, RowIn<R>, K, 'left', S>>> {
     return this.together(right, (r) => this.closest(r, options as unknown as AsOfOptions<any, any>)) as Together<R, NoInfer<JoinedOn<T, RowIn<R>, K, 'left', S>>>;
@@ -383,7 +383,7 @@ export class DataFrame<T extends object = Row> {
       return this.next(plans.union(this.plan, o.plan, distinct));
     }) as R;
   }
-  /** The rows of both queries. Columns are matched by name; those that one side lacks are null there. */
+  /** Combines rows by column name. A column unique to one query gets nulls for rows from the other query. */
   unionByName<T extends object, R extends Other>(this: DataFrame<T>, other: R): Together<R, JoinedByName<T, RowIn<R>>> { return this.together(other, (o) => this.next(plans.union(this.plan, planOf(o), false, true))) as Together<R, JoinedByName<T, RowIn<R>>>; }
   /** Returns each shared row once. With `all`, each copy matches one copy in the other query. */
   intersect<T extends object, R extends Other>(this: DataFrame<T>, other: R, { all = false }: { readonly all?: boolean | undefined } = {}): Together<R, T> { return this.together(other, (o) => this.next(plans.intersectOrExcept(this.plan, planOf(o), 'LeftSemi', all))) as Together<R, T>; }
@@ -419,7 +419,7 @@ export class DataFrame<T extends object = Row> {
     for await (const b of this.batches(options)) for (const r of batchRows(b, options)) out.push(r as RowsAs<T, O>);
     return out;
   }
-  /** Runs the query and gives the first row, or undefined if there is none. */
+  /** Returns the first row, or undefined for an empty result. */
   async first<T extends object, const O extends RowOptions & RunOptions = {}>(this: DataFrame<T>, options?: Only<O, RowOptions & RunOptions>): Promise<RowsAs<T, O> | undefined> {
     const [row] = await this.head(1).toRows(options);
     return row as RowsAs<T, O> | undefined;
@@ -485,7 +485,8 @@ export class DataFrame<T extends object = Row> {
     const inner = new Schema(this.schema.fields.map((f, i) => f.withName(names[i]!))), table = plans.scan(new TableRef('cache'), new MemTable(inner, parts.map((p) => p.map((b) => b.withSchema(inner)))));
     return this.next(plans.project(table, this.plan.schema.fields.map(({ qualifier, field }, i) => new AliasExpr(plans.columnAt(table.schema, i), field.name, qualifier))));
   }
-  /** Statistics of every column: number of values and nulls, mean, deviation, smallest, largest and median. Not of booleans, except the numbers. */
+  /** Counts values and nulls in every column, including booleans. Adds the minimum and maximum for non-boolean columns
+   * and the mean, standard deviation and median for numeric columns. */
   async describe(options: RunOptions = {}): Promise<DataFrame<Row & { describe: string }>> {
     const { fields } = this.schema, at = plans.columnsIn(this.plan.schema), numeric = (f: Field): boolean => isNumeric(f.type), ordered = (f: Field): boolean => f.type.kind !== 'Boolean';
     const wanted: readonly (readonly [string, (f: Field) => boolean, (e: Expr) => Expr])[] = [

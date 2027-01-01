@@ -16,13 +16,13 @@ export type Condition =
   | { readonly column: string; readonly op: 'is null' | 'is not null' };
 /** What a query wants from a table made with `defineTable`. */
 export interface TableScanRequest {
-  /** Names of the columns the query uses. Rows may have more; those are ignored. */
+  /** Names the columns the query uses. Rows can include extra columns, which the engine skips. */
   readonly columns: readonly string[];
-  /** Conditions that all rows of the result meet. Use them to read less, or ignore them: the engine checks every row again. */
+  /** You can apply these conditions to read fewer rows. The engine checks every row against them either way. */
   readonly where: readonly Condition[];
-  /** Enough rows, or null if all are needed. It is only set when no condition remains to be checked. */
+  /** Requested row count, or null for all rows. The engine can supply a count once all filter conditions are resolved. */
   readonly limit: number | null;
-  /** Aborted when nobody wants the rows any more: the query was aborted, failed or has all it needs. */
+  /** Signals when to stop producing rows because the query has enough data, was cancelled or ended with an error. */
   readonly signal: AbortSignal;
 }
 /** Rows of a table, one by one or many at a time. */
@@ -30,7 +30,7 @@ export type TableRows<T> = AsyncIterable<T | readonly T[] | RecordBatch> | Itera
 /** A table whose rows are made by code. */
 export interface TableDefinition<S extends SchemaLike> {
   readonly schema: S;
-  /** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more. */
+  /** Produces rows each time a query reads the table. The engine closes an async generator as soon as the query has enough rows. */
   readonly scan: (request: TableScanRequest) => TableRows<Partial<InputRow<S>>>;
   /**
    * Marks a continuous source. Filters and joins forward available rows immediately. Operators that require a final row,

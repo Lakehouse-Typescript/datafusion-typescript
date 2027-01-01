@@ -22,7 +22,7 @@ Everything here has types and the same comments in your editor. For how things f
 
 ### SQL
 
-- **`ctx.sql(text, parameters?)`** Runs a statement: ``ctx.sql`SELECT * FROM orders WHERE city = ${city}` `` or `ctx.sql('SELECT * FROM orders WHERE city = $1', [city])`. Values given either way are never read as SQL. A query runs when its rows are asked for. Statements that change something, such as CREATE TABLE, INSERT or SET, run at once. Names without quotes are read in lower case: write `"customerId"` for a column with capitals. An array can stand for a list: ``ctx.sql`SELECT * FROM orders WHERE city IN (${cities})` ``.
+- **`ctx.sql(text, parameters?)`** Runs a statement: ``ctx.sql`SELECT * FROM orders WHERE city = ${city}` `` or `ctx.sql('SELECT * FROM orders WHERE city = $1', [city])`. Both forms bind values as data and keep them separate from the SQL text. A query runs when its rows are asked for. Statements that change something, such as CREATE TABLE, INSERT or SET, run at once. SQL reads unquoted names in lower case. Use `"customerId"` to preserve capitals. Pass an array for a list, as in ``ctx.sql`SELECT * FROM orders WHERE city IN (${cities})` ``.
 - **`ctx.script(text)`** Runs statements separated by `;` one after the other, and gives the result of the last.
 
 ### Tables
@@ -36,10 +36,10 @@ Everything here has types and the same comments in your editor. For how things f
 
 ### Rows from JavaScript
 
-- **`ctx.fromRows(rows, schema)`** A table of row objects. Give a schema, `ctx.fromRows(rows, { id: DataType.Int64, note: DataType.Utf8 })`, if there may be no rows or no values in some column. Without it, columns and types are found in the values: numbers are `Int64` if all in the column are whole and `Float64` otherwise, and dates are timestamps in UTC.
+- **`ctx.fromRows(rows, schema)`** Creates a table from row objects. For empty input or columns that may be entirely null, supply a schema as in `ctx.fromRows(rows, { id: DataType.Int64, note: DataType.Utf8 })`. By default, the values determine the columns and types. Numeric columns use `Int64` for whole numbers and `Float64` when any value has a fraction. Dates become UTC timestamps.
 - **`ctx.fromColumns(columns, schema)`** A table of columns, which can be typed arrays: `ctx.fromColumns({ x: new Float64Array(1000) })`.
 - **`ctx.fromTable(table)`** A table of your own as a query: `ctx.fromTable(defineTable({ … }))`. To give it a name in SQL, use `register`.
-- **`ctx.fromBatches(batches, schema?)`** A table of Arrow batches, which must have the same schema. The schema is needed when there are none.
+- **`ctx.fromBatches(batches, schema?)`** Builds a table from Arrow batches with a shared schema. Supply the schema explicitly for an empty batch list.
 - **`ctx.fromArrow(data, options?)`** Reads an Arrow IPC file or stream. Seekable sources stay open for the caller.
 
 ### Files
@@ -57,12 +57,12 @@ Everything here has types and the same comments in your editor. For how things f
 
 ### Settings
 
-- **`ctx.get(setting)`** The value of a setting as text, or null if it has none.
+- **`ctx.get(setting)`** Returns the setting as text, or null for an unset value.
 - **`ctx.set(setting, value)`** Changes a setting: `ctx.set('execution.time_zone', 'Asia/Tokyo')`.
 
 ### End
 
-- **`ctx.close()`** Stops all queries of the session and refuses new ones. `await using` calls it at the end of the block.
+- **`ctx.close()`** Stops active queries and closes the session to new queries. `await using` calls it at the end of the block.
 
 ## DataFrame and Query
 
@@ -80,15 +80,15 @@ Await it for the `DataFrame`.
 - **`df.drop(...names)`** Leaves out columns: `drop('note', 'draft')`.
 - **`df.rename(names)`** Gives columns new names: `rename({ old: 'new' })`.
 - **`df.filter(condition)`** Keeps the rows for which a condition is true: `filter((o) => o.price.gt(10))`.
-- **`df.unnest(names, options)`** One row for each element of the arrays in these columns. Rows with an empty array or null are left out, unless `keepEmpty` is set.
+- **`df.unnest(names, options)`** Produces one row per array element. Set `keepEmpty` to retain rows with empty or null arrays.
 - **`df.fillNull(values)`** Replaces nulls: `fillNull({ city: 'unknown' })`.
-- **`df.dropNulls(...names)`** Leaves out rows with a null in one of these columns, or in any column if none is given.
+- **`df.dropNulls(...names)`** Keeps rows with a value in every selected column. By default, it checks all columns.
 
 ### Order and number of rows
 
 - **`df.sort(...args)`** Sorts by columns, smallest first, or by any keys: `sort((o) => [o.total.desc(), o.name])`.
 - **`df.limit(count, offset?)`** The first `count` rows, after leaving out `offset`.
-- **`df.distinct()`** Leaves out rows that are equal to another one.
+- **`df.distinct()`** Returns each distinct row once.
 - **`df.distinctOn(on, sort?)`** The first row for each value of the given columns, in the order of `sort`.
 
 ### Groups
@@ -99,10 +99,10 @@ Await it for the `DataFrame`.
 
 - **`df.join(right, options)`** Combines rows of two queries: `orders.join(customers, { on: 'customerId' })`, or with a condition `orders.join(customers, { on: (o, c) => o.customer.eq(c.id), how: 'left' })`.
 - **`df.crossJoin(right, ...options)`** Every row of this query with every row of another. `suffix` is the ending for the names of right columns that this query has too.
-- **`df.joinAsOf(right, options)`** The closest earlier row of another query for each row, for example the last known price at the time of an order: `orders.joinAsOf(prices, { on: ['item'], match: (o, p) => o.time.gtEq(p.time) })`. Rows without one get nulls.
+- **`df.joinAsOf(right, options)`** The closest earlier row of another query for each row, for example the last known price at the time of an order: `orders.joinAsOf(prices, { on: ['item'], match: (o, p) => o.time.gtEq(p.time) })`. Keeps every left row and fills unmatched right columns with nulls.
 - **`df.union(other)`** The rows of both queries. Columns are matched by position; if both have the same names, these must be in the same order.
 - **`df.unionDistinct(other)`** The rows of both queries, equal ones once.
-- **`df.unionByName(other)`** The rows of both queries. Columns are matched by name; those that one side lacks are null there.
+- **`df.unionByName(other)`** Combines rows by column name. A column unique to one query gets nulls for rows from the other query.
 - **`df.intersect(other, options)`** Returns each shared row once. With `all`, each copy matches one copy in the other query.
 - **`df.except(other, options)`** Returns distinct rows exclusive to this query. Use `all` to subtract matching occurrences and keep remaining duplicates.
 
@@ -117,7 +117,7 @@ Await it for the `DataFrame`.
 - **`df.batches(options?)`** Runs the query and gives its rows in Arrow batches, as they are computed. Leaving the loop stops the query.
 - **`df.rows(options?)`** Runs the query and gives its rows one by one, as they are computed. Leaving the loop stops the query.
 - **`df.toRows(options?)`** Runs the query and gives all rows.
-- **`df.first(options?)`** Runs the query and gives the first row, or undefined if there is none.
+- **`df.first(options?)`** Returns the first row, or undefined for an empty result.
 - **`df.toColumns(options?)`** Runs the query and gives the values of every column.
 - **`df.collect(options?)`** Runs the query and gives all rows in Arrow batches.
 - **`df.arrowStream(options?)`** Gives Arrow IPC stream bytes. The schema comes first, then each batch with its dictionaries, then the end marker. Leaving the loop stops the query.
@@ -126,7 +126,7 @@ Await it for the `DataFrame`.
 - **`df.toText(limit?, options?)`** Runs the query and gives the first rows as a table of text.
 - **`df.show(limit?, options?)`** Runs the query and prints the first rows, and says so if there are more.
 - **`df.cache(options?)`** Runs the query and keeps the rows in memory for queries that build on the result.
-- **`df.describe(options?)`** Statistics of every column: number of values and nulls, mean, deviation, smallest, largest and median. Not of booleans, except the numbers.
+- **`df.describe(options?)`** Counts values and nulls in every column, including booleans. Adds the minimum and maximum for non-boolean columns and the mean, standard deviation and median for numeric columns.
 - **`df.explain(options?)`** Text of the logical and the physical plan. With `analyze`, the query runs and the plan shows what every step did.
 - **`df.optimizedPlan()`** The logical plan after optimization.
 - **`df.physicalPlan()`** The operators the query would run as.
@@ -146,14 +146,14 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 
 - **`preceding(distance)`** So far before the current row: `preceding(2)`, or `preceding('1 day')` for a frame over dates.
 - **`following(distance)`** So far after the current row.
-- **`col(name, table?)`** A column by name: `col('price')`, or `col('price', 'orders')` if several tables have it. Capital letters matter. If no column has the name and there is a dot in it, what comes before the dot is the table: `col('orders.id')`. The callbacks of a frame give the same with types: `df.filter((r) => r.price.gt(5))`.
-- **`lit(value, type)`** A constant. Plain values can be used in place of expressions almost everywhere, so this is only needed to start an expression or to choose a type.
+- **`col(name, table?)`** Select a column by its case-sensitive name, as in `col('price')` or `col('price', 'orders')`. For `col('orders.id')`, the lookup checks the full name first, then tries column `id` in table `orders`. DataFrame callbacks give you typed columns, as in `df.filter((r) => r.price.gt(5))`.
+- **`lit(value, type)`** Use a constant to start an expression or choose its type. Most expressions also accept plain values directly.
 - **`interval(text)`** A span of time, such as `interval('1 month 2 days')`. Add it to a date or timestamp.
 - **`when(condition, value)`** `when(o.age.lt(18), 'child').otherwise('adult')`
-- **`and(...conditions)`** All of these conditions, for a list that is made at run time: `and(o.paid, city === undefined ? undefined : o.city.eq(city))`. Conditions that are `undefined` are left out. Without any, it is true.
-- **`or(...conditions)`** At least one of these conditions: `or(...words.map((w) => o.note.like(`%${w}%`)))`. Those that are `undefined` are left out. Without any, it is false.
+- **`and(...conditions)`** All of these conditions, for a list that is made at run time: `and(o.paid, city === undefined ? undefined : o.city.eq(city))`. Skips `undefined` conditions. An empty list gives true.
+- **`or(...conditions)`** At least one of these conditions: `or(...words.map((w) => o.note.like(`%${w}%`)))`. Skips `undefined` conditions. An empty list gives false.
 - **`exists(query)`** Whether a query has any rows.
-- **`scalarSubquery(query)`** The only value of a query that gives one row with one column. Null if it gives no row.
+- **`scalarSubquery(query)`** Returns the value of a single-row, single-column query, or null for an empty result.
 
 - **`e.node`** The expression in terms of a logical plan.
 - **`e.as(name)`** Names the column.
@@ -170,7 +170,7 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 - **`e.isNotDistinctFrom(other)`** Tests for equal values, treating two nulls as equal. The result is always a boolean.
 - **`e.between(low, high)`** From `low` to `high`, both included.
 - **`e.notBetween(low, high)`** Less than `low` or more than `high`.
-- **`e.in(values)`** Whether the value is in a list, or in the only column of a query.
+- **`e.in(values)`** Tests for membership in a list or a single-column query.
 - **`e.notIn(values)`** SQL `NOT IN`. Returns false for a match. An unmatched value gives null when the list includes null, or true otherwise.
 - **`e.isNull()`** Tests for null directly. `eq(null)` evaluates to SQL unknown.
 - **`e.isNotNull()`** True for any value but null.
@@ -188,8 +188,8 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 - **`e.add(other)`** `+`. Dates take `interval('1 day')`. Whole numbers wrap at the end of their range, as in DataFusion.
 - **`e.sub(other)`** `-`. The difference of two dates is a span of time.
 - **`e.mul(other)`** `*`
-- **`e.div(other)`** Division as in JavaScript: 7 divided by 2 is 3.5, also between columns of whole numbers. Unlike `/` in SQL, which leaves out the fraction there; see `intDiv`. Decimals stay decimals.
-- **`e.intDiv(other)`** `/` as in SQL: between whole numbers it leaves out the fraction, so 7 divided by 2 is 3. Dividing by 0 is then an error.
+- **`e.div(other)`** Divides as in JavaScript, so 7 divided by 2 is 3.5 even for integer columns. Decimals stay decimals. Use `intDiv` for SQL division.
+- **`e.intDiv(other)`** Uses SQL `/`. Integer division truncates toward zero, so 7 divided by 2 is 3. A zero integer divisor raises an error.
 - **`e.mod(other)`** Remainder of a division, with the sign of the first value.
 - **`e.neg()`** The value with the other sign.
 - **`e.bitAnd(other)`** `&`: the bits that both whole numbers have.
@@ -203,7 +203,7 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 - **`e.concat(other)`** `||`: joins texts, or arrays. Null if one of them is null; `f.concat` leaves nulls out.
 - **`e.like(pattern, options?)`** `%` stands for any text and `_` for one character.
 - **`e.notLike(pattern, options?)`** True where `like` is false.
-- **`e.ilike(pattern, options?)`** `like` without regard to upper and lower case.
+- **`e.ilike(pattern, options?)`** A case-insensitive version of `like`.
 - **`e.notIlike(pattern, options?)`** True where `ilike` is false.
 
 ### Types
@@ -220,10 +220,10 @@ What callbacks such as `(o) => o.price.gt(5)` get and return.
 ### Aggregates and windows
 
 - **`e.distinct()`** Lets an aggregate count equal values once: `f.count(o.city).distinct()`.
-- **`e.filter(condition)`** Gives an aggregate only the rows that pass: `f.sum(o.price).filter(o.paid)`.
+- **`e.filter(condition)`** Aggregates matching rows, as in `f.sum(o.price).filter(o.paid)`.
 - **`e.orderBy(...keys)`** Order in which an aggregate such as `f.arrayAgg` or `f.firstValue` sees the rows.
 - **`e.ignoreNulls()`** Skips nulls in functions such as `f.lag` and `f.firstValue`.
-- **`e.over(options?)`** Computes the function over a window of rows around each row, instead of once for a group.
+- **`e.over(options?)`** Computes one result per row using its window of rows.
 - **`e.pipe(change)`** Changes the expression with a function of your own, for example `price.pipe(withTax)`.
 - **`e.toString()`** How plans print the expression.
 
@@ -497,8 +497,8 @@ Spark to SQL.
 
 **FunctionInfo**: What all kinds of functions have.
 
-- **`name`** Name in SQL. It should be in lower case, since SQL reads names without quotes that way.
-- **`args`** Types of the arguments. Others are converted if that loses nothing: whole numbers of any size, text for a date. A number too large for its type is an error.
+- **`name`** Use a lower-case SQL name to match the way SQL reads unquoted identifiers.
+- **`args`** Argument types. The engine supports lossless conversions between integer widths and from text to dates. Choose a type large enough for each value. Out-of-range numbers raise an error.
 - **`argNames`** Names of the arguments, for calls such as `f(width => 3)`.
 
 **UdfOptions**: Defines a function of single rows, for `udf`.
@@ -521,10 +521,10 @@ Spark to SQL.
 **UdafOptions**: Defines an aggregate function, for `udaf`. `S` is the state it keeps for each group.
 
 - **`init`** The state of a group before its first row.
-- **`update`** Adds a row. Return the new state, or change the one given and return nothing. Rows with a null are left out, unless `nulls` is set.
-- **`result`** The result of a group. The state must not change, since windows ask for the result again after adding more rows.
+- **`update`** Adds a row. Return a new state or update the supplied state in place and return `void`. Enable `nulls` to include rows with null arguments.
+- **`result`** Computes the group result. Keep the state intact so windows can reuse it as more rows arrive.
 - **`nulls`** Call `update` for nulls too.
-- **`state`** Type of the state, if a column can hold it. Together with `merge`, partitions can then compute states of their own that are put together at the end. Without them, the engine sends all rows of a group to one place.
+- **`state`** By default, the engine processes all rows of a group together. If the state fits in a column, supply its type here and define `merge` so partitions can compute partial states and combine them at the end.
 - **`merge`** Adds the rows that went into another state.
 
 **UdwfOptions**: Defines a window function, for `udwf`.
@@ -538,19 +538,19 @@ Spark to SQL.
 
 **TableDefinition**: A table whose rows are made by code.
 
-- **`scan`** Makes the rows, every time a query reads the table. An async generator is stopped when the query needs no more.
+- **`scan`** Produces rows each time a query reads the table. The engine closes an async generator as soon as the query has enough rows.
 - **`unbounded`** Marks a continuous source. Filters and joins forward available rows immediately. Operators that require a final row, such as a full sort, report a planning error.
 
 **TableScanRequest**: What a query wants from a table made with `defineTable`.
 
-- **`columns`** Names of the columns the query uses. Rows may have more; those are ignored.
-- **`where`** Conditions that all rows of the result meet. Use them to read less, or ignore them: the engine checks every row again.
-- **`limit`** Enough rows, or null if all are needed. It is only set when no condition remains to be checked.
-- **`signal`** Aborted when nobody wants the rows any more: the query was aborted, failed or has all it needs.
+- **`columns`** Names the columns the query uses. Rows can include extra columns, which the engine skips.
+- **`where`** You can apply these conditions to read fewer rows. The engine checks every row against them either way.
+- **`limit`** Requested row count, or null for all rows. The engine can supply a count once all filter conditions are resolved.
+- **`signal`** Signals when to stop producing rows because the query has enough data, was cancelled or ended with an error.
 
 ## Options
 
-**RowOptions**: How rows show values that JavaScript has no exact counterpart for.
+**RowOptions**: Choose how JavaScript rows represent 64-bit integers, decimals, dates and timestamps.
 
 - **`integers`** Read 64-bit integers as `number` (the default) or `bigint`. The default checks the safe integer range. For `bigint` mode, TypeScript represents numeric columns as `number | bigint` to cover all integer widths.
 - **`decimals`** Decimals as text with all their digits (the default) or as the closest `number`.
@@ -558,7 +558,7 @@ Spark to SQL.
 
 **ReadOptions**: What all formats have in common when files are read.
 
-- **`schema`** Supply a schema or let the reader discover one. Parquet, JSON, Arrow and Avro match columns by name and fill absent columns with nulls. CSV uses column positions, so include every column in file order.
+- **`schema`** Supply a schema or let the reader infer one. Parquet, JSON, Arrow and Avro match columns by name and fill unmatched schema columns with nulls. CSV uses column positions, so include every column in file order.
 - **`partitionedBy`** Columns whose values are in the paths, as in `year=2024/part-0.parquet`. They hold text unless `schema` has another type for them.
 - **`sortedBy`** Declare the order of each file to skip sorting. Verify that order before setting this option, since the planner trusts it.
 
@@ -573,8 +573,8 @@ Spark to SQL.
 - **`delimiter`** Character between values. The default is a comma.
 - **`comment`** Lines that start with this character are left out.
 - **`nullRegex`** Texts that match this regular expression are null.
-- **`newlinesInValues`** Quoted values may contain line breaks. Files are then not read in parallel.
-- **`truncatedRows`** Rows may have fewer values than there are columns. The missing ones are null.
+- **`newlinesInValues`** Allows line breaks in quoted values. The reader processes each file as a single stream in this mode.
+- **`truncatedRows`** Accepts short rows and fills the remaining columns with nulls.
 
 **JsonReadOptions**: How JSON files are read.
 
@@ -584,7 +584,7 @@ Spark to SQL.
 **WriteOptions**: What all formats have in common when files are written. `C` are the names of the columns.
 
 - **`partitionBy`** Columns to divide the files by. Each value gets a folder such as `year=2024`, and the files leave the column out.
-- **`singleFile`** Write one file, or a folder with one file or more. Without it, a path with an ending such as `.csv` is one file.
+- **`singleFile`** Choose a single file or a folder of files. By default, a path with an extension such as `.csv` selects a single file.
 
 **CsvWriteOptions**: How CSV files are written.
 
@@ -783,7 +783,7 @@ For `settings` of a session, `ctx.set`, and `SET datafusion.…` in SQL. Names, 
 - **`Field`** A named, typed column slot.
 - **`formatBatches(batches, schema, opts?, types?)`** Prints batches as an ASCII table, the way DataFusion's `show()` does.
 - **`formatter(t, opts?)`** Builds a formatter for non-null values of a type; nested nulls print as `opts.null`.
-- **`formatValue(t, v, opts?)`** Text of one value; `opts.null` for null. With `safe`, unprintable values become `ERROR: ...` instead of throwing.
+- **`formatValue(t, v, opts?)`** Formats a value using `opts.null` for null. During table rendering, `safe` displays formatting exceptions as `ERROR: ...` and continues.
 - **`IntervalValue`** An Arrow interval. DayTime intervals keep their milliseconds in `nanos`.
 - **`IpcFileReader`** Reads the file format, which gives access to batches in any order.
 - **`IpcStreamReader`** Reads the streaming format.
@@ -797,7 +797,7 @@ For `settings` of a session, `ctx.set`, and `SET datafusion.…` in SQL. Names, 
 - **`isNumeric(t)`** Whether a type is an integer, a floating-point number or a decimal.
 - **`isString(t)`** Whether a type holds text, in any layout.
 - **`isTemporal(t)`** Whether a type is a date, time, timestamp, duration or interval.
-- **`negate(v)`** Arithmetic negation. The least integer has no opposite: it stays the same in a column, and is an error as a single value.
+- **`negate(v)`** Arithmetic negation. For the minimum signed integer, a column preserves the value and a scalar raises an overflow error.
 - **`not(v)`** SQL's `NOT`: null stays null.
 - **`or(l, r, n)`** Three-valued OR.
 - **`RecordBatch`** A slice of a table: equal-length columns plus their schema.
@@ -820,7 +820,7 @@ Types: `ArithOp`, `CastOptions`, `CmpOp`, `Data`, `DataType`, `Datum`, `FormatOp
 - **`AvroReader`** Reads an Avro object container file from pieces of its bytes. `AvroReader.open` reads the header.
 - **`avroSchemaOf(schema)`** The Avro schema of an Arrow schema, as DataFusion writes it.
 - **`AvroWriter`** Writes one block for each batch.
-- **`BloomFilter`** A split block Bloom filter: tells that a value is surely not in a column chunk, or that it may be.
+- **`BloomFilter`** A split block Bloom filter that identifies column chunks worth checking and conclusively rules out the rest.
 - **`CsvWriter`** Turns batches into the text of a CSV file.
 - **`decompress(chunks, kind)`** Decompresses a stream. Files made of several concatenated streams are read to the end.
 - **`FileSink`** Writes a file on disk, gathering small chunks.
@@ -874,7 +874,7 @@ For those who extend the engine. These follow the engine's own structure and may
 - **`StreamingTableExec`** Reads rows from code, one stream for each partition.
 - **`TableRef`** A possibly qualified table name.
 - **`TaskContext`** What a query needs while it runs. Every run of a plan has its own, which also holds the operators' working state.
-- **`TrackingPool`** Adds to a pool that errors name the largest users of memory.
+- **`TrackingPool`** Adds the largest memory consumers to the pool’s allocation error reports.
 - **`UnboundedMemoryPool`** Grants every memory reservation.
 - **`ViewTable`** A named query. The optimizer replaces scans of it with the query itself.
 

@@ -25,10 +25,11 @@ type Operands<A extends Types> = { readonly [I in keyof A]: Operand<ValueOf<A[I]
 
 /** What all kinds of functions have. */
 export interface FunctionInfo<A extends Types, R extends DataType> {
-  /** Name in SQL. It should be in lower case, since SQL reads names without quotes that way. */
+  /** Use a lower-case SQL name to match the way SQL reads unquoted identifiers. */
   readonly name: string;
   readonly aliases?: readonly string[] | undefined;
-  /** Types of the arguments. Others are converted if that loses nothing: whole numbers of any size, text for a date. A number too large for its type is an error. */
+  /** Argument types. The engine supports lossless conversions between integer widths and from text to dates.
+   * Choose a type large enough for each value. Out-of-range numbers raise an error. */
   readonly args: A;
   /** Names of the arguments, for calls such as `f(width => 3)`. */
   readonly argNames?: readonly string[] | undefined;
@@ -174,15 +175,15 @@ export function columnUdf<const A extends Types, const R extends DataType>(optio
 export interface UdafOptions<A extends Types, R extends DataType, S, O = {}> extends FunctionInfo<A, R>, RowOptions {
   /** The state of a group before its first row. */
   readonly init: () => S;
-  /** Adds a row. Return the new state, or change the one given and return nothing. Rows with a null are left out, unless `nulls` is set. */
+  /** Adds a row. Return a new state or update the supplied state in place and return `void`. Enable `nulls` to include rows with null arguments. */
   readonly update: (state: S, ...args: Values<A, O, never>) => S | void;
-  /** The result of a group. The state must not change, since windows ask for the result again after adding more rows. */
+  /** Computes the group result. Keep the state intact so windows can reuse it as more rows arrive. */
   readonly result: (state: S) => Result<R>;
   /** Call `update` for nulls too. */
   readonly nulls?: boolean | undefined;
   /**
-   * Type of the state, if a column can hold it. Together with `merge`, partitions can then compute states of their own
-   * that are put together at the end. Without them, the engine sends all rows of a group to one place.
+   * By default, the engine processes all rows of a group together. If the state fits in a column, supply its type
+   * here and define `merge` so partitions can compute partial states and combine them at the end.
    */
   readonly state?: DataType | undefined;
   /** Adds the rows that went into another state. */

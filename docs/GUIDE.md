@@ -8,7 +8,7 @@ function, option and setting is in the [API reference](API.md).
 [Groups and windows](#groups-and-windows)<br>
 **Values**: [Numbers](#numbers) · [Dates and times](#dates-and-times) · [Nulls](#nulls) · [Arrays, structs and maps](#arrays-structs-and-maps)<br>
 **Data**: [Tables](#tables) · [Files](#files) · [Files that are elsewhere](#files-that-are-elsewhere) ·
-[Tables made by code](#tables-made-by-code) · [Arrow](#arrow) · [Files without a session](#files-without-a-session)<br>
+[Tables made by code](#tables-made-by-code) · [Arrow](#arrow) · [Standalone file access](#standalone-file-access)<br>
 **More**: [Your own functions](#your-own-functions) · [Errors](#errors) · [Stopping and closing](#stopping-and-closing) ·
 [Memory](#memory) · [Plans](#plans) · [Adding to the engine](#adding-to-the-engine)
 
@@ -49,7 +49,7 @@ of its result. A function that takes the columns, for `filter` or `select`, has 
 
 ## Names
 
-SQL reads names without quotes in lower case, as PostgreSQL does. The methods of frames take names as they are.
+SQL reads unquoted names in lower case, as PostgreSQL does. The methods of frames take names as they are.
 
 ```ts
 import { SessionContext, col } from 'datafusion-typescript';
@@ -116,7 +116,7 @@ console.log(await ctx.sql('SELECT count(*) AS n FROM items WHERE id < $most', { 
 
 `on` takes the name of a column that both sides have, several names, or a condition. A column named in `on` is in the result once.
 If other names are on both sides, `suffix` is added to those of the right side. `how` is `'inner'`, `'left'`, `'right'`, `'full'`,
-`'semi'` (rows with a match) or `'anti'` (rows without one).
+`'semi'` (rows with a match) or `'anti'` (unmatched rows).
 
 ```ts
 import { SessionContext } from 'datafusion-typescript';
@@ -187,8 +187,8 @@ console.log(await runs.distinctOn(['who'], (r) => [r.who, r.km.desc()]).toColumn
 
 ## Numbers
 
-Rows without a schema get their types from the values: `Int64` if all numbers in a column are whole, `Float64` otherwise. If
-later rows could have fractions, or there may be no rows, give a schema.
+By default, the values determine each column's type. Whole numbers infer `Int64`, and fractions infer
+`Float64`. Give a schema for empty inputs or when later rows could contain fractions.
 
 ```ts
 import { DataType, SessionContext, f, notNull } from 'datafusion-typescript';
@@ -221,7 +221,7 @@ of its type. For example, `{ id: notNull(DataType.Int64) }` gives `id` the defau
 ## Dates and times
 
 A `Date` is a point in time. As a value it is a timestamp in UTC, and it can be compared with columns of any time zone.
-Timestamps without a time zone are read as UTC. `DATE` columns are a `Date` at midnight UTC.
+Timestamps default to UTC when the time zone is unspecified. `DATE` columns are a `Date` at midnight UTC.
 For dates outside the nanosecond timestamp range, use `DataType.Timestamp('Millisecond', 'UTC')`.
 This covers the full range of JavaScript dates and is the default for rows.
 
@@ -261,7 +261,7 @@ console.log(await people.fillNull({ age: -1 }).toColumns()); // { name: [ 'Ada',
 console.log(await people.dropNulls('age').count()); // 1
 ```
 
-A sum, a minimum or an average of no values is null, which is why their types have `| null`; `count` is 0.
+For empty input, sum, minimum and average return null, reflected in their `| null` types. `count` returns 0.
 
 ## Arrays, structs and maps
 
@@ -334,13 +334,13 @@ const open = new SessionContext({ filesAsTables: true });
 console.log(await open.sql(`SELECT max(id) AS id FROM 'events.csv.gz'`).first()); // { id: 3 }
 ```
 
-- A path that ends with `/`, or has no ending, is a folder: writing gives one file for each partition. Another path is one file.
+- A trailing `/` or an extensionless path selects a folder. Writes create one file per partition there. A path with a file extension selects a single file.
 - Reading a folder takes the files with the ending of the format. Files are looked up anew by each query.
-- With a schema, columns of Parquet, JSON, Arrow and Avro files are matched by name. Columns that a file lacks are null, or an
-  error if they are `notNull`. The columns of CSV files are matched by position, and it is an error if the names in the first line
-  are others than those of the schema.
+- With a schema, columns of Parquet, JSON, Arrow and Avro files are matched by name. The reader fills
+  absent columns with null and checks that every `notNull` column is present. For CSV files, match the header
+  names and column order to the schema.
 - Use an existing file or folder, or a pattern that matches at least one file. An empty match raises an error.
-- Writing adds files to a folder that has some already. A write that fails leaves none.
+- Writing adds files to an existing folder. The writer cleans up partial output after an error.
 
 ## Files that are elsewhere
 
@@ -394,7 +394,7 @@ await ctx.fromRows([{ id: 1 }, { id: 2 }]).writeParquet('mem://bucket/2026/ids.p
 console.log(await ctx.readParquet('mem://bucket/2026/*.parquet').count()); // 2
 ```
 
-Paths come without the URL's beginning: `2026/ids.parquet`. What a store throws reaches you as it is.
+Paths are relative to the URL prefix, for example `2026/ids.parquet`. What a store throws reaches you as it is.
 
 ## Tables made by code
 
@@ -464,7 +464,9 @@ console.log(await copy.count()); // 2
 For a network response, await each write in a `for await` loop over `rows.arrowStream({ signal })`.
 Breaking out of the loop closes the query. Aborting the signal also stops a pending read.
 
-## Files without a session
+<a id="files-without-a-session"></a>
+
+## Standalone file access
 
 `datafusion-typescript/files` has the readers and writers by themselves. They work on batches.
 
@@ -578,8 +580,8 @@ console.log(await ctx.sql('SELECT value AS id FROM generate_series(1, 100)').fil
 
 ## Stopping and closing
 
-A query stops when its loop is left, when its signal is aborted, or when the session closes. An aborted query fails with the
-reason of the signal, as `fetch` does.
+A query stops when its loop is left, when its signal is aborted, or when the session closes. On cancellation, a query reports its
+signal’s abort reason, just like `fetch`.
 
 ```ts
 import { SessionContext } from 'datafusion-typescript';
@@ -593,8 +595,9 @@ try {
 }
 ```
 
-`await using ctx = new SessionContext()` closes the session at the end of the block. Node.js 22 can only run that when TypeScript
-or a bundler has compiled it. A session holds nothing but memory unless it has `threads`, so programs that end need not close it.
+`await using ctx = new SessionContext()` closes the session at the end of the block. On Node.js 22, compile this syntax
+with TypeScript or a bundler first. Sessions using `threads` benefit from explicit cleanup. In-memory sessions
+release their resources automatically at process exit.
 
 Queries share the session thread with the rest of your program and yield about every 10 ms. Some operations run longer
 in one piece, such as sorting millions of numbers. To use more cores and keep the main thread responsive, see

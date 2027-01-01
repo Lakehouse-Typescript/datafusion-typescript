@@ -403,6 +403,7 @@ function wrapped(v: ArrayLike<unknown>): Vector | null {
   if (v instanceof BigInt64Array) return make(D.Int64);
   return v instanceof BigUint64Array ? make(D.UInt64) : null;
 }
+/** An iterable, array-like column for `fromColumns`, such as an array or a typed array. */
 export type ColumnValues = ArrayLike<unknown> & Iterable<unknown>;
 /** Makes batches of columns given as arrays. */
 export function columnsToBatches(columns: Readonly<Record<string, ColumnValues>>, schema: Schema | null): { readonly schema: Schema; readonly batches: RecordBatch[] } {

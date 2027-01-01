@@ -131,7 +131,7 @@ export function formatter(t: DataType, opts: FormatOptions = DEFAULT_FORMAT): Fm
     default: return (v) => String(v);
   }
 }
-/** Text of one value; `opts.null` for null. With `safe`, unprintable values become `ERROR: ...` instead of throwing. */
+/** Formats a value using `opts.null` for null. During table rendering, `safe` displays formatting exceptions as `ERROR: ...` and continues. */
 export function formatValue(t: DataType, v: Raw, opts: FormatOptions = DEFAULT_FORMAT): string {
   if (v === null) return opts.null;
   return formatter(t, opts)(v);

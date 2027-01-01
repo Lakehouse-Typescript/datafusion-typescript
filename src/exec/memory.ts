@@ -71,7 +71,7 @@ export class FairSpillPool implements MemoryPool {
   shrink(r: MemoryReservation, bytes: number): void { this.grow(r, -bytes); }
   toString(): string { return `fair(pool_size: ${readableSize(this.limit)})`; }
 }
-/** Adds to a pool that errors name the largest users of memory. */
+/** Adds the largest memory consumers to the pool’s allocation error reports. */
 export class TrackingPool implements MemoryPool {
   readonly inner: MemoryPool;
   /** How many of the largest reservations a refusal names. */

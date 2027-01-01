@@ -111,10 +111,10 @@ export class SessionContext implements AsyncDisposable {
   // ---- SQL ----
   /**
    * Runs a statement: ``ctx.sql`SELECT * FROM orders WHERE city = ${city}` `` or `ctx.sql('SELECT * FROM orders WHERE city = $1', [city])`.
-   * Values given either way are never read as SQL.
+   * Both forms bind values as data and keep them separate from the SQL text.
    *
    * A query runs when its rows are asked for. Statements that change something, such as CREATE TABLE, INSERT or SET, run at once.
-   * Names without quotes are read in lower case: write `"customerId"` for a column with capitals. An array can stand for a list:
+   * SQL reads unquoted names in lower case. Use `"customerId"` to preserve capitals. Pass an array for a list, as in
    * ``ctx.sql`SELECT * FROM orders WHERE city IN (${cities})` ``.
    */
   sql<T extends object = Row>(text: string, parameters?: Parameters): Query<T>;
@@ -204,9 +204,9 @@ export class SessionContext implements AsyncDisposable {
   // ---- rows from JavaScript ----
   private memory<T extends object>(schema: Schema, batches: readonly RecordBatch[]): DataFrame<T> { this.open(); return this.frame<T>(scan(new TableRef(PATHLESS), new MemTable(schema, [batches]))); }
   /**
-   * A table of row objects. Give a schema, `ctx.fromRows(rows, { id: DataType.Int64, note: DataType.Utf8 })`, if there may be no rows or
-   * no values in some column. Without it, columns and types are found in the values: numbers are `Int64` if all in the column are
-   * whole and `Float64` otherwise, and dates are timestamps in UTC.
+   * Creates a table from row objects. For empty input or columns that may be entirely null, supply a schema as in
+   * `ctx.fromRows(rows, { id: DataType.Int64, note: DataType.Utf8 })`. By default, the values determine the columns and types.
+   * Numeric columns use `Int64` for whole numbers and `Float64` when any value has a fraction. Dates become UTC timestamps.
    */
   fromRows<T extends object>(rows: readonly T[]): DataFrame<StoredRow<T>>;
   fromRows<const S extends SchemaLike>(rows: readonly InputRow<NoInfer<S>>[], schema: S): DataFrame<RowOf<S>>;
@@ -217,7 +217,7 @@ export class SessionContext implements AsyncDisposable {
   fromColumns(columns: Readonly<Record<string, ColumnValues>>, schema?: SchemaLike): DataFrame<any> { const r = columnsToBatches(columns, schema === undefined ? null : toSchema(schema)); return this.memory(r.schema, r.batches); }
   /** A table of your own as a query: `ctx.fromTable(defineTable({ … }))`. To give it a name in SQL, use `register`. */
   fromTable<T extends object = Row>(table: Table<T>): DataFrame<T> { this.open(); return this.frame<T>(scan(new TableRef(PATHLESS), table)); }
-  /** A table of Arrow batches, which must have the same schema. The schema is needed when there are none. */
+  /** Builds a table from Arrow batches with a shared schema. Supply the schema explicitly for an empty batch list. */
   fromBatches<T extends object = Row>(batches: readonly RecordBatch[], schema?: Schema): DataFrame<T> {
     const s = schema ?? batches[0]?.schema;
     if (s === undefined) throw planErr('A table without batches needs a schema');
@@ -300,13 +300,13 @@ export class SessionContext implements AsyncDisposable {
   registerAvro(name: string, paths: string | readonly string[], options?: ReadOptions): Query<any> { return this.named(name, this.readAvro<any>(paths, options)); }
 
   // ---- settings ----
-  /** The value of a setting as text, or null if it has none. */
+  /** Returns the setting as text, or null for an unset value. */
   get(setting: SettingKey): string | null { return this.state.config.get(setting); }
   /** Changes a setting: `ctx.set('execution.time_zone', 'Asia/Tokyo')`. */
   set(setting: SettingKey, value: string | number | boolean): this { this.state.config.set(setting.startsWith('datafusion.') ? setting : `datafusion.${setting}`, String(value)); return this; }
 
   // ---- end ----
-  /** Stops all queries of the session and refuses new ones. `await using` calls it at the end of the block. */
+  /** Stops active queries and closes the session to new queries. `await using` calls it at the end of the block. */
   async close(): Promise<void> {
     if (this.abort.signal.aborted) return;
     this.abort.abort(new DataFusionError('CANCELLED', 'The session was closed'));

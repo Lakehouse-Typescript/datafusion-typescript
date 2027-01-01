@@ -183,7 +183,7 @@ export class Expr<out T = any> {
   between<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, false, toNode(low), toNode(high))); }
   /** Less than `low` or more than `high`. */
   notBetween<V>(this: Expr<V>, low: Operand<V>, high: Operand<V>): Expr<boolean | null> { return new Expr(new BetweenExpr(this.node, true, toNode(low), toNode(high))); }
-  /** Whether the value is in a list, or in the only column of a query. */
+  /** Tests for membership in a list or a single-column query. */
   in<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, false); }
   /** SQL `NOT IN`. Returns false for a match. An unmatched value gives null when the list includes null, or true otherwise. */
   notIn<V>(this: Expr<V>, values: readonly NoInfer<Equal<V> | null>[] | Subquery): Expr<boolean | null> { return this.member(values, true); }
@@ -215,11 +215,11 @@ export class Expr<out T = any> {
   /** `*` */
   mul<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('*', other); }
   /**
-   * Division as in JavaScript: 7 divided by 2 is 3.5, also between columns of whole numbers. Unlike `/` in SQL, which leaves out the
-   * fraction there; see `intDiv`. Decimals stay decimals.
+   * Divides as in JavaScript, so 7 divided by 2 is 3.5 even for integer columns. Decimals stay decimals.
+   * Use `intDiv` for SQL division.
    */
   div<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { const e = this.op<Arith<V, Operated<U>>>('/', other); divisions.add(e.node); return e; }
-  /** `/` as in SQL: between whole numbers it leaves out the fraction, so 7 divided by 2 is 3. Dividing by 0 is then an error. */
+  /** Uses SQL `/`. Integer division truncates toward zero, so 7 divided by 2 is 3. A zero integer divisor raises an error. */
   intDiv<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('/', other); }
   /** Remainder of a division, with the sign of the first value. */
   mod<V extends Numeric, const U extends Operand<V>>(this: Expr<V>, other: U): Expr<Arith<V, Operated<U>>> { return this.op('%', other); }
@@ -243,7 +243,7 @@ export class Expr<out T = any> {
   like<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, false, options.escape); }
   /** True where `like` is false. */
   notLike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, false, options.escape); }
-  /** `like` without regard to upper and lower case. */
+  /** A case-insensitive version of `like`. */
   ilike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, false, true, options.escape); }
   /** True where `ilike` is false. */
   notIlike<V extends string | null, const U extends string | Expr<string | null>>(this: Expr<V>, pattern: U, options: LikeOptions = {}): Expr<boolean | NullOf<V> | NullOf<ValueIn<U>>> { return this.matches(pattern, true, true, options.escape); }
@@ -272,7 +272,7 @@ export class Expr<out T = any> {
   }
   /** Lets an aggregate count equal values once: `f.count(o.city).distinct()`. */
   distinct(): Expr<T> { return new Expr<T>(this.call('distinct()').with({ distinct: true })); }
-  /** Gives an aggregate only the rows that pass: `f.sum(o.price).filter(o.paid)`. */
+  /** Aggregates matching rows, as in `f.sum(o.price).filter(o.paid)`. */
   filter(condition: Expr<boolean | null>): Expr<T> { return new Expr<T>(this.call('filter()').with({ filter: condition.node })); }
   /** Order in which an aggregate such as `f.arrayAgg` or `f.firstValue` sees the rows. */
   orderBy(...keys: readonly (Expr | SortExpr)[]): Expr<T> {
@@ -285,7 +285,7 @@ export class Expr<out T = any> {
     const c = this.call('ignoreNulls()'), nulls: NullTreatment = 'IGNORE NULLS';
     return new Expr<T>(c.kind === 'window' ? c.with({ nullTreatment: nulls }) : new AggregateExpr(c.func, c.args, c.distinct, c.filter, c.orderBy, nulls));
   }
-  /** Computes the function over a window of rows around each row, instead of once for a group. */
+  /** Computes one result per row using its window of rows. */
   over(options: WindowOptions = {}): Expr<T> {
     const c = this.call('over()'), partition = list(options.partitionBy).map((e) => e.node), keys = list<Expr | SortExpr>(options.orderBy).map(sortKeyOf), frame = frameOf(options, keys);
     if (c.kind === 'window') return new Expr<T>(c.with({ partitionBy: partition, orderBy: keys, frame }));
@@ -331,12 +331,12 @@ export function literalNode(v: unknown, type?: DataType, what = 'A literal'): Li
 }
 
 /**
- * A column by name: `col('price')`, or `col('price', 'orders')` if several tables have it. Capital letters matter. If no column has
- * the name and there is a dot in it, what comes before the dot is the table: `col('orders.id')`. The callbacks of a frame give the
- * same with types: `df.filter((r) => r.price.gt(5))`.
+ * Select a column by its case-sensitive name, as in `col('price')` or `col('price', 'orders')`. For `col('orders.id')`,
+ * the lookup checks the full name first, then tries column `id` in table `orders`. DataFrame callbacks give you
+ * typed columns, as in `df.filter((r) => r.price.gt(5))`.
  */
 export const col = <T = any>(name: string, table?: string): Expr<T> => new Expr<T>(new ColumnExpr(table === undefined ? null : TableRef.parse(table), name));
-/** A constant. Plain values can be used in place of expressions almost everywhere, so this is only needed to start an expression or to choose a type. */
+/** Use a constant to start an expression or choose its type. Most expressions also accept plain values directly. */
 export function lit<const D extends DataType>(value: Literal | Date, type: D): Expr<ValueOf<D>>;
 export function lit<V extends Literal>(value: V): Expr<ValueIn<V>>;
 export function lit(value: unknown, type?: DataType): Expr { return new Expr(literalNode(value, type)); }
@@ -367,16 +367,16 @@ function combined(op: 'AND' | 'OR', conditions: Conditions): Expr<boolean | null
 }
 /**
  * All of these conditions, for a list that is made at run time: `and(o.paid, city === undefined ? undefined : o.city.eq(city))`.
- * Conditions that are `undefined` are left out. Without any, it is true.
+ * Skips `undefined` conditions. An empty list gives true.
  */
 export const and = (...conditions: Conditions): Expr<boolean | null> => combined('AND', conditions);
-/** At least one of these conditions: `or(...words.map((w) => o.note.like(`%${w}%`)))`. Those that are `undefined` are left out. Without any, it is false. */
+/** At least one of these conditions: `or(...words.map((w) => o.note.like(`%${w}%`)))`. Skips `undefined` conditions. An empty list gives false. */
 export const or = (...conditions: Conditions): Expr<boolean | null> => combined('OR', conditions);
 /** Whether a query has any rows. */
 export const exists = (query: Subquery): Expr<boolean> => new Expr(new ExistsExpr(new SubqueryPlan(planOf(query)), false));
 /** The type of the columns of a query, all together. */
 type InColumns<Q> = Q extends { readonly rowType: Typed<infer T> } ? (string extends keyof T ? any : T[keyof T]) : any;
-/** The only value of a query that gives one row with one column. Null if it gives no row. */
+/** Returns the value of a single-row, single-column query, or null for an empty result. */
 export function scalarSubquery<const Q extends Subquery>(query: Q): Expr<InColumns<Q> | null>;
 export function scalarSubquery<T>(query: Subquery): Expr<T | null>;
 export function scalarSubquery(query: Subquery): Expr { return new Expr(new ScalarSubqueryExpr(new SubqueryPlan(planOf(query)))); }
