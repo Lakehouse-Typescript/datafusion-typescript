@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DataFusionError, DataType as D, type Expr, SessionContext, asyncUdf, col, columnUdf, defineTable, f, udaf, udf, udtf, udwf } from '../../src/index.ts';
-import { Vector } from '../../src/arrow/vector.ts';
+import { Scalar, Vector, sig, signature, type ScalarFunction } from '../../src/index.ts';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const same = <A, B>(_: Equal<A, B>): void => {};
 const parallel = { settings: { 'execution.target_partitions': 4, 'execution.batch_size': 3 } } as const;
 const rejects = (p: PromiseLike<unknown>, message: RegExp, code: string): Promise<void> => assert.rejects(async () => { await p; }, (e: unknown) => { assert(e instanceof DataFusionError, String(e)); assert.match(e.message, message); assert.equal(e.code, code); return true; });
+
+test('register a scalar function with a public signature', async () => {
+  await using ctx = new SessionContext();
+  const definition: ScalarFunction = {
+    name: 'answer',
+    signature: signature(sig.nullary),
+    returnType: () => D.Int32,
+    invoke: () => Scalar.int32(42),
+  };
+  ctx.register({ definition });
+  assert.deepEqual(await ctx.sql('SELECT answer() AS value').toRows(), [{ value: 42 }]);
+});
 
 test('functions of a row', async () => {
   const ctx = new SessionContext(), df = ctx.fromRows([{ s: 'Ada Lovelace', n: 3 }, { s: null, n: 1 }, { s: 'Bob', n: null }]);

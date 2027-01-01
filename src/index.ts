@@ -9,7 +9,8 @@ export { type Condition, type Table, type TableDefinition, type TableRows, type 
 export { type Flat, type Input, type InputRow, type NotNull, type Row, type RowOf, type RowOptions, type RowsAs, type SchemaLike, type Stored, type StoredRow, decimal, notNull } from './api/types.ts';
 export { type AnyFunction, type AsyncCallInfo, type AsyncUdfOptions, type ColumnUdfOptions, type FunctionInfo, type UdafOptions, type UdfOptions, type UdwfOptions, type UserFunction, type WindowRowsOf, asyncUdf, columnUdf, udaf, udf, udtf, udwf } from './api/udf.ts';
 export { RecordBatch } from './arrow/batch.ts';
-export { Vector } from './arrow/vector.ts';
+export { Scalar, Vector, type Datum } from './arrow/vector.ts';
+export type { ColumnValues } from './api/rows.ts';
 export { IntervalValue } from './util/time.ts';
 export type { CatalogProvider, SchemaProvider } from './catalog/catalog.ts';
 export type { TableProvider } from './catalog/provider.ts';
@@ -19,8 +20,9 @@ export { FairSpillPool, GreedyMemoryPool, type MemoryPool } from './exec/memory.
 export type { LogicalPlan } from './logical/plan.ts';
 export type { ExecutionPlan } from './physical/plan.ts';
 export type { TableFunction } from './functions/registry.ts';
-export type { AggregateFunction, ScalarFunction, WindowFunction } from './functions/types.ts';
-export { DataType, type Decimal, Field, type Interval, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
+export { sig, signature, type Signature, type TypeSignature, type Volatility } from './functions/signature.ts';
+export type { AggregateFunction, CallContext, FunctionDoc, FunctionSession, ReturnArgs, ScalarFunction, WindowFunction } from './functions/types.ts';
+export { DataType, type Decimal, Field, type Interval, type Metadata, Schema, type TimeUnit, type ValueOf } from './arrow/datatype.ts';
 export { DataFusionError, type ErrorCode } from './util/errors.ts';
 export type { SettingKey } from './session/config.ts';
 export { isDataFusionError } from './error-catalog.ts';
