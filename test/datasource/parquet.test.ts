@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { decodeValues } from '../../src/datasource/parquet/values.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { RecordBatch } from '../../src/arrow/batch.ts';
@@ -47,6 +48,31 @@ test('reader options change types', async () => {
   assert.equal(await types('int96.parquet', { coerceInt96: 'ms', coerceInt96Tz: 'UTC' }), 'ts_ns: Timestamp(ms, "UTC")');
   const f = await openParquet(new MemorySource(fixture('int96.parquet')), { coerceInt96: 'us' });
   assert.deepEqual(canonBatches(await readAll(f), 1)[0], ['0', '-1', 'null', '1700000000000000', '0', '0']);
+});
+
+test('INT96 coercion agrees across day splits and preserves distant microseconds', async () => {
+  const file = await openBytes(fixture('int96.parquet'));
+  const leaf = file.metadata.leaves[0]!;
+  const day = 86_400_000_000_000n;
+  const read = (ticks: bigint[], normalized: boolean, unit: 'Second' | 'Millisecond' | 'Microsecond') => {
+    const bytes = Buffer.alloc(12 * ticks.length);
+    ticks.forEach((value, i) => {
+      const remainder = normalized ? (value % day + day) % day : value % day;
+      bytes.writeBigInt64LE(remainder, 12 * i);
+      bytes.writeInt32LE(Number((value - remainder) / day) + 2440588, 12 * i + 8);
+    });
+    const data = decodeValues(leaf, D.Timestamp(unit), 'PLAIN', bytes, 0, ticks.length, ticks.length, false);
+    return Array.from(data as ArrayLike<bigint | number>, BigInt);
+  };
+  const small = [-day - 1n, -1001n, -1000n, -1n, 0n, 1001n];
+  for (const normalized of [true, false]) {
+    for (const [unit, scale] of [['Second', 1000000000n], ['Millisecond', 1000000n], ['Microsecond', 1000n]] as const) {
+      for (const ticks of [small, [...small, -30610224000000001000n, 32503680000000001000n]]) {
+        const expected = ticks.map(n => n / scale - (n % scale < 0n ? 1n : 0n));
+        assert.deepEqual(read(ticks, normalized, unit), expected);
+      }
+    }
+  }
 });
 
 // ---- round trips ----

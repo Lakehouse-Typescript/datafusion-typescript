@@ -68,6 +68,8 @@
     "docs"
   ],
   "scripts": {
+    "demo": "npm run build && node --experimental-strip-types examples/quickstart.mts",
+    "cli": "node dist/cli/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json --emitDeclarationOnly && node scripts/bundle.mjs",
     "test": "node --test \"test/**/*.test.ts\"",

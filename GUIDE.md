@@ -1,6 +1,8 @@
 # DataFusion files, types and performance
 
-[Quick start](README.md) · [DataFrames](#dataframes) · [SQL values](#values) · [CLI](#command-line) · [Threads](#threads)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI quick reference](README.md#command-line) · [Features](FEATURES.md)
+
+[DataFrames](#dataframes) · [SQL values](#values) · [CLI](#command-line) · [Threads](#threads)
 
 ## Files
 

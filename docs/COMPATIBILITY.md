@@ -1,5 +1,7 @@
 # Apache DataFusion compatibility
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The yardstick is Apache DataFusion **56.0.0**: its own test suite, and its Python package run side by side with this one.
 
 ## DataFusion's test suite

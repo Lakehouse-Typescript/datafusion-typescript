@@ -1,5 +1,9 @@
 # How the engine is put together
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[From a query to rows](#from-a-query-to-rows) · [Conventions](#conventions) · [Vectors](#vectors) · [Memory limits and spilling](#memory-limits-and-spilling) · [Worker threads](#worker-threads) · [Speed](#speed)
+
 `datafusion-typescript` follows Apache DataFusion 56.0.0 closely: same SQL dialect, types, coercion rules, function
 names, column names, plan text and error text. When a behaviour is in doubt, DataFusion's source and its `sqllogictest`
 suite decide.

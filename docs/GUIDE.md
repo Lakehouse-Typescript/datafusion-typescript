@@ -1,7 +1,9 @@
 # Guide
 
-What there is to know beyond the [README](../README.md). All examples run as they are; comments show what they print. Every method,
-function, option and setting is in the [API reference](API.md).
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+Run the examples below to explore queries, data types and files. Compare your results with the comments in each example.
+Use the [API reference](API.md) to look up methods, functions, options and settings.
 
 **Queries**: [How they work](#queries) · [Names](#names) · [Columns and conditions](#columns-and-conditions) ·
 [Values in SQL](#values-in-sql) · [Joins](#joins) · [Other ways to combine queries](#other-ways-to-combine-queries) ·

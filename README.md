@@ -6,11 +6,13 @@ Node.js 22.18+ · [`datafusion-typescript` on npm](https://www.npmjs.com/package
 
 ## Quick start
 
+Use the same three orders for two reports. Group sales by city with a DataFrame, then calculate a running total for Paris with SQL.
+
 ```sh
 npm install datafusion-typescript
 ```
 
-Save this as `orders.mts` and run `node orders.mts`. The same three orders feed two reports. A DataFrame groups sales by city, and a SQL query tracks the running total for Paris.
+Save this as `orders.mts` and run `node orders.mts`.
 
 ```ts
 import { SessionContext, f } from 'datafusion-typescript';
@@ -189,13 +191,28 @@ This project is independent of the Apache Software Foundation. See the notices f
 
 ## Command line
 
-Use `npx datafusion --help` for options and `npx datafusion --version` to check the installed version.
+Run `npx datafusion --help` to see available options. Run `npx datafusion --version` to check the installed version.
 
 Try `npx datafusion -q --format json -c "SELECT 42 AS answer"` for a one-row JSON result. To compare two execution engines, run the [same query plan in Velox and DataFusion](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/portable-orders.md).
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mts). The running total for Paris reaches `27.75`.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `datafusion` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `datafusion`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `datafusion` from that project.
 
 ```sh
 npm install

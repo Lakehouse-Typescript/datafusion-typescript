@@ -1,6 +1,6 @@
 # DataFusion TypeScript features
 
-[Quick start](README.md#quick-start) · [Project overview](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
 
 - **[Query files](README.md#files)** Run SQL over Parquet, CSV, JSON, Arrow, and Avro sources.
 - **[Build DataFrames](README.md#dataframes)** Compose typed expressions and transformations.

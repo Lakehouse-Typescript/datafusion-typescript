@@ -1,5 +1,7 @@
 # How fast it is
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Compared with Apache DataFusion 56.0.0 from its Python package, which is compiled Rust. Both read the same Parquet files on the same
 machine, one after the other.
 

@@ -39,8 +39,8 @@ const OPTIONS: readonly Option[] = [
   { long: 'disk-limit', short: 'd', value: 'SIZE', help: "Disk space for queries that do not fit in memory, such as '10g' [default: 100g]" },
   { long: 'threads', short: 't', value: 'N', help: "Worker threads that run queries, or 'auto' for one per core [default: 1]" },
   { long: 'spark', help: 'Use the SQL dialect and the functions of Apache Spark' },
-  { long: 'help', short: 'h', help: 'Print this help' },
-  { long: 'version', short: 'V', help: 'Print the version' },
+  { long: 'help', short: 'h', help: 'Show this help' },
+  { long: 'version', short: 'V', help: 'Print the installed version' },
 ];
 export function usage(program = 'datafusion'): string {
   const names = OPTIONS.map((o) => `  ${o.short === undefined ? '    ' : `-${o.short}, `}--${o.long}${o.value === undefined ? '' : ` <${o.value}>${o.many ? '...' : ''}`}`), width = Math.max(...names.map((n) => n.length));

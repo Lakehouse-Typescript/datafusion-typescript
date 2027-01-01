@@ -112,9 +112,13 @@ function fromInt96(w: Int32Array, n: number, unit: TimeUnit): Data {
     const out = new Float64Array(n);
     let i = 0;
     for (; i < n; i++) {
-      const hi = w[3 * i + 1]! >>> 0, day = w[3 * i + 2]! - 2440588;
-      if (hi >= 0x200000 || day > 1e8 || day < -1e8) break;
-      out[i] = day * perDay + Math.floor((hi * 4294967296 + (w[3 * i]! >>> 0)) / nanos);
+      // Writers may encode pre-epoch values with a signed remainder or the previous day.
+      const hi = w[3 * i + 1]!, day = w[3 * i + 2]! - 2440588;
+      const inDay = hi * 4294967296 + (w[3 * i]! >>> 0);
+      if (!Number.isSafeInteger(inDay)) break;
+      const ticks = day * perDay + Math.floor(inDay / nanos);
+      if (!Number.isSafeInteger(ticks)) break;
+      out[i] = ticks;
     }
     if (i === n) return out;
   }
@@ -129,7 +133,8 @@ function fromInt96(w: Int32Array, n: number, unit: TimeUnit): Data {
       half[2 * i + 1] = day * DAY_HI + (w[3 * i + 1]! >>> 0) + Math.floor(low / 4294967296);
     } else {
       const inDay = BigInt.asIntN(64, (BigInt(w[3 * i + 1]! >>> 0) << 32n) | BigInt(w[3 * i]! >>> 0));
-      out[i] = BigInt(day) * BigInt(perDay) + inDay / BigInt(nanos);
+      const divisor = BigInt(nanos);
+      out[i] = BigInt(day) * BigInt(perDay) + inDay / divisor - (inDay % divisor < 0n ? 1n : 0n);
     }
   }
   return out;
