@@ -9,7 +9,7 @@ import { DataFusionError } from '../util/errors.ts';
 import type { MemoryReservation } from './memory.ts';
 import { mergeSpills } from './merge-spills.ts';
 import { sortInSteps } from './sort-steps.ts';
-import { sortColumns } from './sort.ts';
+import { sortColumns } from './sort-columns.ts';
 import type { SpillFile, Spiller } from './spill.ts';
 
 const ADVICE = "Not enough memory to continue external sort. Consider increasing the memory limit config: 'datafusion.runtime.memory_limit', or decreasing the config: 'datafusion.execution.sort_spill_reservation_bytes'.";

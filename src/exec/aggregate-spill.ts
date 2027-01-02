@@ -9,7 +9,7 @@ import type { PhysicalSortKey } from '../physical/expr.ts';
 import type { TaskContext } from '../physical/plan.ts';
 import type { MemoryReservation } from './memory.ts';
 import { mergeSpills } from './merge-spills.ts';
-import { sortColumns } from './sort.ts';
+import { sortColumns } from './sort-columns.ts';
 import { type SpillFile, Spiller } from './spill.ts';
 
 /** Batches on disk are not much larger than this, so that several files can be read at once. */

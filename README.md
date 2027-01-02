@@ -1,4 +1,4 @@
-# DataFusion TypeScript
+# DataFusion TypeScript - Query Parquet and Arrow with SQL and DataFrames
 
 Query Parquet, CSV, JSON, Arrow and Avro files with SQL or typed DataFrames in Node.js. This independent TypeScript port of [Apache DataFusion](https://datafusion.apache.org) streams results as they’re ready. With a memory limit set, sorts, joins and aggregations can use temporary files.
 

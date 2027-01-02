@@ -14,7 +14,7 @@ import { mixPartitions } from './batches.ts';
 import { limited } from './limit.ts';
 import type { MemoryReservation } from './memory.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
-import { keysThroughProjection } from './sort.ts';
+import { keysThroughProjection } from './sort-columns.ts';
 import { type RawOrder, rawOrder, sortNumbers } from './topk.ts';
 
 /** A batch of one input, with its sort keys and the row to read next. */

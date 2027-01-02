@@ -3,36 +3,27 @@
 import { type RecordBatch, concatBatches } from '../arrow/batch.ts';
 import { DataType as D } from '../arrow/datatype.ts';
 import { runMarks, runStarts } from '../arrow/runs.ts';
-import { type SortColumn, sortIndices } from '../arrow/sort.ts';
+import { sortIndices } from '../arrow/sort.ts';
 import { Vector } from '../arrow/vector.ts';
 import type { Config } from '../session/config.ts';
 import { type Ordering, orderingText } from '../physical/equivalence.ts';
-import { DynamicFilter, type PhysicalExpr, type PhysicalSortKey, conjoin } from '../physical/expr.ts';
+import { DynamicFilter, type PhysicalExpr, conjoin } from '../physical/expr.ts';
 import { type InputDistributions, UnknownPartitioning } from '../physical/partitioning.ts';
 import { type Cardinality, type ChildFilters, type DisplayFormat, ExecutionPlan, type FilterAnswer, type FilterOutcome, type FilterPhase, PlanProperties, type TaskContext, answerIfAll, passFilters, refuseFilters } from '../physical/plan.ts';
-import { throughProjection } from '../physical/projection.ts';
 import { type Statistics, type StatisticsOf, limitEach } from '../physical/statistics.ts';
 import { ExternalSorter } from './external-sort.ts';
 import { FilterExec } from './filter.ts';
 import { limited } from './limit.ts';
 import { type ProjectionExec, projectionOver } from './project.ts';
 import { type SharedThreshold, sharedThreshold, topK } from './topk.ts';
+import { keysThroughProjection, sortColumns } from './sort-columns.ts';
+export { keysThroughProjection, sortColumns } from './sort-columns.ts';
 
 /** `prefix` is the part of the order that the input already has. */
 interface PrefixInfo { readonly prefix: Ordering; readonly whole: boolean }
 export interface SortOptions { readonly preserve?: boolean; readonly fetch?: number | null; readonly filter?: DynamicFilter | null }
 
-/** Sort keys in terms of the input of a projection's output, or null where the projection drops what they need. */
-export function keysThroughProjection(keys: Ordering, p: ProjectionExec): PhysicalSortKey[] | null {
-  if (p.exprs.length >= p.input.schema.fields.length) return null;
-  const out: PhysicalSortKey[] = [];
-  for (const k of keys) { const e = throughProjection(k.expr, p.exprs, false); if (e === null) return null; out.push(k.withExpr(e)); }
-  return out;
-}
 const sortTree = (keys: Ordering, fetch: number | null): string => `${orderingText(keys)}\n${fetch === null ? '' : `limit=${fetch}\n`}`;
-/** Sort columns of a batch. */
-export const sortColumns = (keys: Ordering, b: RecordBatch): SortColumn[] => keys.map((k) => ({ values: k.expr.column(b), descending: k.descending, nullsFirst: k.nullsFirst }));
-
 /** Sorts its input, or with `fetch` finds its first rows. */
 export class SortExec extends ExecutionPlan {
   get name(): string { return this.fetch === null ? 'SortExec' : 'SortExec(TopK)'; }
